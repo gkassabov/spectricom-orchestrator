@@ -3,7 +3,7 @@
 ## STATUS: DONE
 
 - Repo: orchestrator · branch `orch-orch-000001052-prefire-ask-not-go-1` · base `0982583` (`git merge-base --is-ancestor 0982583 HEAD` → true; HEAD was `0982583`)
-- Commit: see `git log -1` on this branch (subject `PREFIRE-ASK-NOT-GO-1 (1052; …)`)
+- Commit: `4eee94c` (code + test + this handback; this line amended in a follow-up commit)
 - **Daemon restart needed (rule #12):** `queue_daemon.py` imports prefire at start; author / enqueue runs pick the change up at once.
 
 ## A0 at HEAD (before any edit) — all match
