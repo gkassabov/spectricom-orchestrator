@@ -529,12 +529,22 @@ def rule8_grants(filepath: Path) -> tuple[list[str], list[str]]:
         if not _GRANT_GIVEN.search(_MD.sub("", raw).replace("_", "")) or _GRANT_NOT_YET.search(raw):
             pending.append(raw.strip()[:120])
             continue
+        words = []
         for span in _SPAN.findall(raw):
             for w in span.split():
                 w = re.sub(r":\d[\d,\-–]*$", "", w.strip("\"'“”‘’,;").rstrip(".:"))
                 w = w[2:] if w.startswith("./") else w
                 if w and ("/" in w or re.search(r"\.[A-Za-z]\w{0,5}$", w)) and w not in granted:
-                    granted.append(w)
+                    words.append(w)
+        if _E1_STANDING.search(raw):                    # [PREFIRE-ASK-NOT-GO-1] (b) the never-list is never granted
+            try:
+                never = e1_standing_never(words)
+            except ValueError as e:
+                never = ["(the protected list cannot be read: %s)" % e]
+            if never:
+                pending.append("(the E1 standing go does not cover %s — George's go by name) %s" % (_list(never), raw.strip()[:100]))
+                continue
+        granted.extend(w for w in words if w not in granted)
     return granted, pending
 
 
@@ -1171,6 +1181,25 @@ GO_WORDS = ("go", "approve", "approved", "approves", "agree", "agreed", "agrees"
 _GO_PLACEHOLDER = re.compile(r'\b(?:%s)\b' % "|".join(
     r"\s+".join(map(re.escape, w.split())) for w in sorted(GO_PLACEHOLDERS, key=len, reverse=True)), re.IGNORECASE)
 _GO_TEMPLATE = re.compile(r'<[^<>\n]*>|\{[^{}\n]*\}')
+# [PREFIRE-ASK-NOT-GO-1] Kanban 1052, L-584, rule (p): an ask is not a go — "ASK OPX3-MN … Rec: go" passed 1050's prefire.
+# Outside George's quoted words, code spans and ids, an ask word refuses a go text that carries no timed quote of George;
+# a go that quotes George with a time ("… 12:38 "go on 690", in reply to Gemma's ask …") still passes.
+GO_ASK_WORDS = ("ASK", "ASKED", "ASKING", "NOT GIVEN")
+_GO_ASK = re.compile(r'\b(?:%s)\b' % "|".join(
+    r"\s+".join(map(re.escape, w.split())) for w in sorted(GO_ASK_WORDS, key=len, reverse=True)), re.IGNORECASE)
+# An upper-case hyphenated id (PREFIRE-ASK-NOT-GO-1, OPX3-MN, a date) names a thing; an ask word inside it is no ask.
+_GO_ID = re.compile(r'(?<![\w-])[A-Z0-9]+(?:-[A-Z0-9]+)+(?![\w-])')
+# [PREFIRE-ASK-NOT-GO-1] (b) George 2026-11-28 10:13 ET "yes on ra 1-8": on E1 the standing go (D-S7CORE57-01) covers
+# OPX-3 paths and RULE #8 grants without a per-route go. A go line or grant line is a standing go when it says
+# "E1 standing go", cites D-S7CORE57-01 or quotes the ruling. It never covers the never-list — real-patient data,
+# Dr K's stack (:3002 / :8112, Practitioner/824403cc, her ~/scp-review/ worktrees), promotion out of E1 and
+# irreversible steps (secrets, deploy / IaC: the protected '*' globs), the live member AccessPolicy apply — so a
+# standing go naming one is refused (George's go by name), and an OPX-3 standing go must quote George with a time.
+_E1_STANDING = re.compile(r'\bE1\s+standing\s+go\b|\bD-S7CORE57-01\b|"yes on ra 1-8"', re.IGNORECASE)
+E1_STANDING_NEVER = ("scp-review/**", "*824403cc*", "*:3002*", "*:8112*", "*real-patient*", "*real_patient*",
+                     "scripts/ensure-member-access-policy*")
+_E1_NEVER_TEXT = re.compile(r':3002\b|:8112\b|824403cc|\breal[- ]patient', re.IGNORECASE)
+_E1_STAMP = re.compile(r'George[^\n]{0,40}?(?:\b\d{4}-\d{2}-\d{2}\b|\b\d{1,2}:\d[\dx]\b)')   # George + a date or a time
 _GO_QUOTED = re.compile(r'"[^"\n]*"|“[^”\n]*”')
 _GO_SPAN = re.compile(r'`[^`\n]*`|"[^"\n]*"|“[^”\n]*”')        # a code span or a double-quoted span
 _GO_RULING_ID = re.compile(r'\bD-[A-Z0-9]+(?:-\d+)+\b')
@@ -1376,6 +1405,12 @@ def opex_paths(kind: str, repo: Optional[str]) -> list[str]:
     return [g for k in keys for g in lists.get(k, [])]
 
 
+def e1_standing_never(paths: list[str]) -> list[str]:
+    """[PREFIRE-ASK-NOT-GO-1] (b) '<path> (<glob>)' for each path the E1 standing go never covers: the protected '*'
+    globs (secrets, deploy, IaC) and E1_STANDING_NEVER. Raises ValueError as opex_paths does (the caller fails closed)."""
+    return _named(paths, opex_paths("protected", "_e1-standing-never") + list(E1_STANDING_NEVER))
+
+
 def _named(paths: list[str], globs: list[str]) -> list[str]:
     """'<path> (<glob>)' for each path that names one of `globs` — the first glob it names."""
     return ["%s (%s)" % (p, g) for p in paths for g in [next((g for g in globs if path_matches(p, g)), None)] if g]
@@ -1477,6 +1512,9 @@ def _go_text_problem(text: str) -> Optional[str]:
     m = _GO_TEMPLATE.search(rest)
     if m:
         return "template marker '%s'" % m.group(0)
+    m = _GO_ASK.search(_GO_ID.sub(" ", rest))
+    if m and not (_GO_TIME.search(t) and _GO_QUOTED.search(t)):
+        return "placeholder '%s'" % m.group(0)
     if _GO_RULING_ID.search(t) or _GO_WORD.search(t) or (_GO_TIME.search(t) and _GO_QUOTED.search(t)):
         return None
     return "no ruling id, go word or timed quote"
@@ -1547,6 +1585,23 @@ def check_george_go(filepath: Path, paths: Optional[list[str]]) -> OpexVerdict:
         return OpexVerdict(True, "OPX-3 ✅ no never-autonomous path in ALLOWED FILES" + _bare_note(paths))
     go, judged, why = _judge_george_go(filepath)
     if go:
+        standing = [m.group("text") for m in _GEORGE_GO_LINE.finditer(_read(filepath)) if _E1_STANDING.search(m.group("text"))]
+        if standing:                                    # [PREFIRE-ASK-NOT-GO-1] (b) the E1 standing go
+            bare = [t for t in standing if not _E1_STAMP.search(t)]
+            if bare:
+                return OpexVerdict(False, "OPX-3 ❌ NEVER-AUTONOMOUS — ALLOWED FILES name protected path(s) %s and the E1 "
+                                          "standing go line carries no George time stamp: '%s' (write George's date / time "
+                                          "and words, e.g. 'George 2026-11-28 10:13 ET \"yes on ra 1-8\"')" % (_list(named), bare[0].strip()[:80]))
+            try:
+                never = e1_standing_never(paths or [])
+            except ValueError as e:
+                return OpexVerdict(False, "OPX-3 ❌ NEVER-AUTONOMOUS — the protected path list cannot be read: %s (fails "
+                                          "closed)" % e)
+            never += ["the go line names %s" % m.group(0) for t in standing for m in _E1_NEVER_TEXT.finditer(t)]
+            if never:
+                return OpexVerdict(False, "OPX-3 ❌ NEVER-AUTONOMOUS — the E1 standing go (D-S7CORE57-01) does not cover %s: "
+                                          "real-patient data, Dr K's stack, promotion out of E1, secrets / deploy and the "
+                                          "live member AccessPolicy apply need George's go by name" % _list(never))
         return OpexVerdict(True, "OPX-3 ✅ never-autonomous path(s) %s — George go: '%s'" % (_list(named), go[:100]))
     if why:
         return OpexVerdict(False, "OPX-3 ❌ NEVER-AUTONOMOUS — ALLOWED FILES name protected path(s) %s and the brief's "
