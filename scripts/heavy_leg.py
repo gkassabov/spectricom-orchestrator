@@ -16,12 +16,22 @@ Three lessons, turned into code checks (SD-6):
     pid / pgid go to `--state FILE` before it starts, and `heavy_leg.py stop --state FILE` ends that process group by its
     id only (TERM, then KILL after 5 s) — never by a pattern.
 
+  * PRIORITY + HOLD (Kanban 1018 HEAVY-LOCK-PRIORITY-HOLD-1; rules (o), (n), D-S7CORE64-06; L-571, L-572): with the
+    queue empty, heavy.lock goes first to a leg that refills it (`--priority refill`), shortest first (`--expect-min`);
+    a normal or parked leg yields to every live refill waiter (waiters are files in `<lock>.waiters/`, one per leg,
+    dead pids ignored). With work queued the wait is first come, first served, as before. A parked leg (`--priority
+    parked`: a HOLD-* brief, a parked or go-pending row) refuses to start while the nightly full gate runs or inside its
+    02:30–03:15 ET window — it waits for the nightly's report (exit 5). Lanes that take heavy.lock with a bare `flock`
+    are not seen as waiters.
+
 Usage:
   heavy_leg.py run --state S [--lock PATH | --lock-held PATH] [--lock-wait SEC] [--files-from LIST] [--whole-suite]
+                   [--priority refill|normal|parked] [--expect-min N] [--queue-dir DIR]
                    [--gate-workers N] [--queue-state FILE] [--log FILE] -- CMD [ARG …]   ({files} in CMD = the list)
   heavy_leg.py stop --state S
   heavy_leg.py gate [--queue-state FILE]        (prints the daemon's phase; exit 0 idle, 1 route live / gating)
-Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken.
+Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken;
+      5 refused (a parked leg while the nightly full gate runs or in its window).
 Reads queue-state.json and the route's orch log; never runs queue_daemon.py; standard library only.
 """
 
@@ -37,13 +47,19 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ORCH_DIR = Path(__file__).resolve().parent.parent
 QUEUE_STATE = ORCH_DIR / "queue-state.json"
 GATE_WORKERS = 2
 STOP_GRACE_S = 5
 WATCH_EVERY_S = 15
-EXIT_USAGE, EXIT_REFUSED, EXIT_LOCK = 2, 3, 4
+EXIT_USAGE, EXIT_REFUSED, EXIT_LOCK, EXIT_NIGHTLY = 2, 3, 4, 5
+QUEUE_DIR = ORCH_DIR / "queue"
+PRIORITIES = ("refill", "normal", "parked")            # rank order: a lower index takes heavy.lock first (rule (o))
+POLL_S = 0.5
+ET = ZoneInfo("America/New_York")
+NIGHTLY_WINDOW = ((2, 30), (3, 15))                     # ET, the 02:30 nightly full gate's window (rule (n); SB rule #14)
 GATE_START = "Pre-merge gate on"                      # orchestrator.py's gate opener, as waitclear.sh reads it
 GATE_DONE = re.compile(r"FINAL STATUS|^Finished:|merge withheld|parked", re.MULTILINE)
 # vitest options that take the next word as their value (so that word is not a file operand)
@@ -209,6 +225,104 @@ def take_lock(lock: Path, wait_s: float):
         signal.signal(signal.SIGALRM, old)
 
 
+# ── priority waiters (Kanban 1018, rule (o)) ─────────────────────────────────────────────────────────────────────────
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def waiters_dir(lock: Path) -> Path:
+    return Path(str(lock) + ".waiters")
+
+
+def read_waiters(lock: Path) -> list[dict]:
+    """The live waiters for `lock` (a dead pid's file is dropped and removed)."""
+    out = []
+    d = waiters_dir(lock)
+    for f in sorted(d.glob("*.json")) if d.is_dir() else []:
+        try:
+            w = json.loads(f.read_text(encoding="utf-8"))
+            pid = int(w["pid"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if not _pid_alive(pid):
+            try:
+                f.unlink()
+            except OSError:
+                pass
+            continue
+        out.append(w)
+    return out
+
+
+def rank(w: dict) -> tuple:
+    """Who takes heavy.lock first: refill before normal before parked; within a priority the shortest expected leg
+    (no hint = last), then the earliest waiter."""
+    exp = w.get("expect_min")
+    return (PRIORITIES.index(w.get("priority", "normal")), float(exp) if exp is not None else float("inf"),
+            float(w.get("since", 0)), int(w.get("pid", 0)))
+
+
+def my_turn(me: dict, waiters: list[dict]) -> bool:
+    """True when no live waiter outranks `me` (rule (o): only applied while the queue is empty)."""
+    return all(rank(me) <= rank(w) for w in waiters if int(w.get("pid", -1)) != int(me["pid"]))
+
+
+def queue_empty(queue_dir: Path) -> bool:
+    return not any(Path(queue_dir).glob("*.md"))
+
+
+def take_lock_ranked(lock: Path, wait_s: float, me: dict, queue_dir: Path, poll_s: float = POLL_S):
+    """heavy.lock by rank while the queue is empty, else first come first served (take_lock). The leg's waiter file
+    is written for the whole wait (so a lower leg yields to it) and removed when the wait ends."""
+    d = waiters_dir(lock)
+    d.mkdir(parents=True, exist_ok=True)
+    mine = d / ("%d.json" % me["pid"])
+    mine.write_text(json.dumps(me), encoding="utf-8")
+    try:
+        end = time.monotonic() + max(wait_s, 0)
+        while True:
+            if not queue_empty(queue_dir):
+                return take_lock(lock, max(end - time.monotonic(), 0))
+            if my_turn(me, read_waiters(lock)):
+                fd = take_lock(lock, 0)
+                if fd is not None:
+                    return fd
+            if time.monotonic() >= end:
+                return None
+            time.sleep(min(poll_s, max(end - time.monotonic(), 0.01)))
+    finally:
+        try:
+            mine.unlink()
+        except OSError:
+            pass
+
+
+# ── the nightly hold (Kanban 1018, rule (n)) ─────────────────────────────────────────────────────────────────────────
+def in_nightly_window(at: datetime) -> bool:
+    t = at.astimezone(ET)
+    (h0, m0), (h1, m1) = NIGHTLY_WINDOW
+    return (h0, m0) <= (t.hour, t.minute) < (h1, m1)
+
+
+def nightly_hold(queue_state: Path, at: datetime) -> str:
+    """Why a parked leg may not start now ('' when it may): the nightly full gate is running, or it is its window."""
+    try:
+        st = json.loads(Path(queue_state).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        st = {}
+    if isinstance(st, dict) and st.get("full_gate_running"):
+        return "the nightly full gate is running (%s)" % str(st.get("full_gate_running"))[:80]
+    if in_nightly_window(at):
+        return "it is the nightly full gate's 02:30–03:15 ET window (%s ET)" % at.astimezone(ET).strftime("%H:%M")
+    return ""
+
+
 # ── state file ──────────────────────────────────────────────────────────────────────────────────────────────────────
 def write_state(path: Path, st: dict) -> None:
     tmp = Path(str(path) + ".tmp")
@@ -253,6 +367,13 @@ def cmd_run(a) -> int:
         say(st_path, st, "REFUSED — vitest %s names no file: it would run the WHOLE suite; pass the files (or "
                          "--files-from), or --whole-suite when the whole suite is meant; nothing run" % sub)
         return EXIT_REFUSED
+    if a.priority == "parked":
+        at = datetime.fromisoformat(a.at) if a.at else datetime.now().astimezone()
+        why = nightly_hold(Path(a.queue_state), at)
+        if why:
+            say(st_path, st, "REFUSED — PARKED LEG HELD: %s; a leg for parked or held work (a HOLD-* brief, a parked or "
+                             "go-pending row) waits for the nightly's report (rule (n)); nothing run" % why)
+            return EXIT_NIGHTLY
     lock_fd = None
     if a.lock_held:
         if not lock_held_by_ancestor(Path(a.lock_held)):
@@ -267,8 +388,12 @@ def cmd_run(a) -> int:
             print("heavy_leg: name heavy.lock: --lock PATH, --lock-held PATH or $HEAVY_LOCK", file=sys.stderr)
             return EXIT_USAGE
         st["state"] = "waiting-lock"
-        say(st_path, st, "waiting for %s (up to %ds)" % (lock, a.lock_wait))
-        lock_fd = take_lock(Path(lock), a.lock_wait)
+        st["priority"] = a.priority
+        say(st_path, st, "waiting for %s (up to %ds; priority %s%s)" % (
+            lock, a.lock_wait, a.priority, ", ~%g min" % a.expect_min if a.expect_min is not None else ""))
+        me = {"pid": os.getpid(), "priority": a.priority, "expect_min": a.expect_min, "since": time.time(),
+              "state": str(st_path)}
+        lock_fd = take_lock_ranked(Path(lock), a.lock_wait, me, Path(a.queue_dir), a.poll)
         if lock_fd is None:
             st["state"] = "refused"
             say(st_path, st, "REFUSED — %s not taken within %ds; nothing run" % (lock, a.lock_wait))
@@ -378,6 +503,11 @@ def main(argv=None) -> int:
     r.add_argument("--queue-state", default=str(QUEUE_STATE))
     r.add_argument("--log")
     r.add_argument("--watch-every", type=float, default=WATCH_EVERY_S)
+    r.add_argument("--priority", choices=PRIORITIES, default="normal")
+    r.add_argument("--expect-min", type=float, default=None)
+    r.add_argument("--queue-dir", default=str(QUEUE_DIR))
+    r.add_argument("--poll", type=float, default=POLL_S)
+    r.add_argument("--at", default=None, help=argparse.SUPPRESS)   # tests: the clock the nightly hold reads (ISO)
     r.add_argument("cmd", nargs=argparse.REMAINDER)
     s = sp.add_parser("stop")
     s.add_argument("--state", required=True)
