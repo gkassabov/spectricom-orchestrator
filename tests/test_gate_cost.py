@@ -470,7 +470,9 @@ class TestP2Migration:
 
     def test_v1_entries_migrate_and_an_unreachable_one_is_dropped_with_one_line(self, tree, caplog):
         dead = "deadbeef" * 5
-        self._v1(tree.archive, {"sha": tree.a, "measured_at": "2026-10-15T01:00:00"},
+        # ORCH-UNIT-CACHE-DAILY-EXPIRY-1 (Kanban 1125, G-1125-1): the entry that must hit for B is measured today (a
+        # baseline from an earlier local day is a miss, L-412); the migration and drop assertions are as they were.
+        self._v1(tree.archive, {"sha": tree.a, "measured_at": orchestrator.datetime.now().isoformat()},
                  {"sha": dead, "measured_at": "2026-10-14T01:00:00"})
         with caplog.at_level(logging.INFO, logger="orch"):
             entries = orchestrator._unit_cache_load(tree.archive)

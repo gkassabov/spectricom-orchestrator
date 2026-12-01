@@ -4303,6 +4303,24 @@ def _unit_cache_judged(e: dict) -> bool:
     return e.get("clock") == "plausible"
 
 
+def _unit_cache_stale_day(e: dict, now: Optional[datetime] = None) -> Optional[str]:
+    """[ORCH-UNIT-CACHE-DAILY-EXPIRY-1] (Kanban 1125, L-412; George 2026-11-30 18:28 ET "agree with all recs") — why a
+    cached unit baseline is not today's, or None when it is: an entry measured on an earlier LOCAL day than the gate's
+    (a date-dependent test can flip at midnight under a baseline measured yesterday — 592's false FAIL), one with no
+    `measured_at`, or one whose `measured_at` cannot be read. Pure: `now` is the gate's clock (default: the local now)."""
+    raw = e.get("measured_at")
+    if not raw:
+        return "it has no measured_at"
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except ValueError:
+        return f"its measured_at {str(raw)[:32]!r} cannot be read"
+    today = (now or datetime.now()).date()
+    if at.date() < today:
+        return f"it was measured on {at.date().isoformat()}, an earlier local day than the gate's ({today.isoformat()})"
+    return None
+
+
 def _flake_ledger_note(archive: Path, repo_name: str, route: str, flakes: tuple,
                        now: Optional[datetime] = None) -> tuple:
     """[ORCH-REPEAT-FLAKE-1] Note `flakes` (files a unit gate confirmed flaky) for `route` in the flake ledger and
@@ -4759,15 +4777,46 @@ def verify_route(stem: str, commit: Optional[str] = None) -> int:
     print("\n".join(out.splitlines()[-VERIFY_STAT_LINES:]))
     handback = f"{cfg.get('briefs_subdir', 'briefs')}/{stem}.handback.md"
     hcode, hout = _verify_git(repo_dir, "show", f"{sha}:{handback}")
+    at = sha
+    if hcode != 0 and whence == "--commit":
+        # [ORCH-VERIFY-COMMIT-HANDBACK-1] (Kanban 1123; George 2026-11-30 18:28 ET "agree with all recs"): the executor
+        # commits its handback in a later `docs: <n> handback names commit <sha>` commit — look there before a miss.
+        later, how = _verify_handback_later(repo_dir, sha, text, handback)
+        if later is not None:
+            lcode, lout = _verify_git(repo_dir, "show", f"{later}:{handback}")
+            if lcode == 0:
+                print(f"== handback: not in {sha} itself — committed after it, at {later} ({how})")
+                at, hcode, hout = later, lcode, lout
     if hcode == 0:
-        print(f"== handback {handback} @ {sha}")
+        print(f"== handback {handback} @ {at}")
         print("\n".join(hout.splitlines()[:VERIFY_HANDBACK_LINES]))
     else:
         print(f"== handback: no {handback} at {sha}")
-    for miss in handback_format_misses(stem, sha, handback, hout if hcode == 0 else None):
+    for miss in handback_format_misses(stem, at, handback, hout if hcode == 0 else None):
         print(f"FORMAT MISS (rule #15 (k), L-557): {miss}")
-        _record_format_miss(stem, name, sha, miss)
+        _record_format_miss(stem, name, at, miss)
     return max(rc, 1 if code or hcode else 0)
+
+
+_VERIFY_MERGED_PAIR_RE = re.compile(r"🔀 Merged \S+ → \S+ \((\w+) → (\w+)\)")
+
+
+def _verify_handback_later(repo_dir: Path, sha: str, orch_text: str, handback: str) -> tuple:
+    """[ORCH-VERIFY-COMMIT-HANDBACK-1] (Kanban 1123, re-cut 1123r) — where a handback not in `--commit <sha>` was
+    committed after it, by the same route: the orch log's merge commit `(<old> → <new>)`, when `sha` is one of the
+    route's own commits (an ancestor of <new> and not of <old>) and <new> holds the handback. A commit before the route
+    (an ancestor of <old>), or no merge line, finds none — the miss stands as before. (None, why) then. Read-only git."""
+    pairs = _VERIFY_MERGED_PAIR_RE.findall(orch_text)
+    if not pairs:
+        return None, "no merge line in the orch log"
+    old, new = pairs[-1]
+    if _verify_git(repo_dir, "merge-base", "--is-ancestor", sha, new)[0] != 0:
+        return None, f"{sha} is not in the route's merge {new}"
+    if _verify_git(repo_dir, "merge-base", "--is-ancestor", sha, old)[0] == 0:
+        return None, f"{sha} was on the merge target before the route ({old})"
+    if _verify_git(repo_dir, "cat-file", "-e", f"{new}:{handback}")[0] != 0:
+        return None, f"the merge {new} has no {handback}"
+    return new, "the orch log's merge line"
 
 
 # [HANDBACK-FORMAT-MISS-1] (L-557, rule #15 (k) D-S7CORE63-18): a handback with no `## STATUS`, or one not committed under
@@ -4899,6 +4948,10 @@ def _unit_baseline_measure_or_reuse(repo_path: Path, base_sha: str, cmd: str, ar
     if hit and not _unit_cache_judged(hit):
         log.info(f"♻️  Unit baseline: cached entry at {base_sha[:7]} predates GATE-CLOCK-1 (clock never "
                  f"judged) — re-measuring")
+        hit = None
+    if hit and (stale := _unit_cache_stale_day(hit)) is not None:
+        # [ORCH-UNIT-CACHE-DAILY-EXPIRY-1] (L-412): a baseline from an earlier local day is a miss; the measurement replaces it
+        log.info(f"♻️  Unit baseline: cached entry at {base_sha[:7]} expired — {stale}; re-measuring (L-412)")
         hit = None
     if hit:
         at = str(hit.get("sha") or "?")
