@@ -72,7 +72,7 @@ def test_e2_vitest_with_no_file_operand_is_refused(tmp_path):
 
 def test_e3_whole_suite_said_runs(tmp_path):
     v, q = fake_vitest(tmp_path), qstate(tmp_path)
-    r = run(tmp_path, *base(tmp_path, q, "--whole-suite"), "--", str(v), "run")
+    r = run(tmp_path, *base(tmp_path, q, "--whole-suite", "--gate-call", "nightly"), "--", str(v), "run")
     assert r.returncode == 0, r
     assert json.loads((tmp_path / "argv.json").read_text()) == ["run"]
 
@@ -80,7 +80,7 @@ def test_e3_whole_suite_said_runs(tmp_path):
 def test_e4_files_substituted_at_the_token_or_appended(tmp_path):
     v, q = fake_vitest(tmp_path), qstate(tmp_path)
     (tmp_path / "list.txt").write_text("a.test.ts\nb.test.ts\n")
-    r = run(tmp_path, *base(tmp_path, q, "--files-from", str(tmp_path / "list.txt")),
+    r = run(tmp_path, *base(tmp_path, q, "--files-from", str(tmp_path / "list.txt"), "--gate-call", "route-gate"),
             "--", str(v), "related", "--run", "{files}", "--reporter=dot")
     assert r.returncode == 0, r
     assert json.loads((tmp_path / "argv.json").read_text()) == ["related", "--run", "a.test.ts", "b.test.ts",
@@ -140,7 +140,7 @@ def test_g1_live_route_caps_workers(tmp_path):
         r = run(tmp_path, *base(tmp_path, q), "--", str(v), "run", "--maxWorkers=10", "x.test.ts")
         assert r.returncode == 0, r
         assert json.loads((tmp_path / "argv.json").read_text()) == ["run", "--maxWorkers=2", "x.test.ts"]
-    r = run(tmp_path, *base(tmp_path, q), "--", str(v), "related", "--run", "x.ts")           # none given: added
+    r = run(tmp_path, *base(tmp_path, q, "--gate-call", "route-gate"), "--", str(v), "related", "--run", "x.ts")  # none given: added
     assert json.loads((tmp_path / "argv.json").read_text()) == ["related", "--maxWorkers=2", "--run", "x.ts"]
 
 

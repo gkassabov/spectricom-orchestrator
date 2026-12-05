@@ -24,14 +24,24 @@ Three lessons, turned into code checks (SD-6):
     02:30–03:15 ET window — it waits for the nightly's report (exit 5). Lanes that take heavy.lock with a bare `flock`
     are not seen as waiters.
 
+  * U-1 LEAN DRY RUN (HEAVY-LEG-REFUSE-RELATED-1; D-S7CORE70-04 U-1, George 2026-12-02 16:26 ET "u1 confirmed"; SD-6):
+    on E1 the pre-READY dry run is tsc + the change's own new tests (RED at base, GREEN after) + eslint on changed
+    files — no `vitest related` set and no suite-wide sweep; the route gate runs the related set once. A `vitest
+    related` leg, and a `--whole-suite` vitest leg, are refused (exit 6, the rule id printed, nothing run, before any
+    lock wait) unless `--gate-call route-gate|full-gate|nightly|on-demand-full-gate` marks the leg as a gate's own run.
+    U1_ON_E1 is the one switch that lifts it when full rigour returns off E1. The orchestrator's own route gate,
+    `full-gate` and nightly do not run through this script.
+
 Usage:
   heavy_leg.py run --state S [--lock PATH | --lock-held PATH] [--lock-wait SEC] [--files-from LIST] [--whole-suite]
+                   [--gate-call route-gate|full-gate|nightly|on-demand-full-gate]
                    [--priority refill|normal|parked] [--expect-min N] [--queue-dir DIR]
                    [--gate-workers N] [--queue-state FILE] [--log FILE] -- CMD [ARG …]   ({files} in CMD = the list)
   heavy_leg.py stop --state S
   heavy_leg.py gate [--queue-state FILE]        (prints the daemon's phase; exit 0 idle, 1 route live / gating)
 Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken;
-      5 refused (a parked leg while the nightly full gate runs or in its window).
+      5 refused (a parked leg while the nightly full gate runs or in its window);
+      6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call).
 Reads queue-state.json and the route's orch log; never runs queue_daemon.py; standard library only.
 """
 
@@ -55,6 +65,10 @@ GATE_WORKERS = 2
 STOP_GRACE_S = 5
 WATCH_EVERY_S = 15
 EXIT_USAGE, EXIT_REFUSED, EXIT_LOCK, EXIT_NIGHTLY = 2, 3, 4, 5
+EXIT_U1 = 6
+U1_RULE = "D-S7CORE70-04 U-1"
+U1_ON_E1 = True             # E1: synthetic data, no real patients; full rigour returns as one switch before real patients
+GATE_CALLS = ("route-gate", "full-gate", "nightly", "on-demand-full-gate")   # a gate's own run (U-1 lets it through)
 QUEUE_DIR = ORCH_DIR / "queue"
 PRIORITIES = ("refill", "normal", "parked")            # rank order: a lower index takes heavy.lock first (rule (o))
 POLL_S = 0.5
@@ -160,6 +174,21 @@ def cap_workers(cmd: list[str], n: int) -> tuple[list[str], str]:
         i += 1
     out.insert(k + 1, "--maxWorkers=%d" % n)
     return out, "--maxWorkers=%d added" % n
+
+
+def u1_refusal(cmd: list[str], whole_suite: bool, gate_call) -> str:
+    """What U-1 refuses in CMD ('' when the leg may run): on E1, a vitest `related` leg or a whole-suite vitest leg
+    that no --gate-call marks as a gate's own run (D-S7CORE70-04)."""
+    if not U1_ON_E1 or gate_call:
+        return ""
+    k, sub = vitest_sub(cmd)
+    if k is None:
+        return ""
+    if sub == "related":
+        return "a pre-READY `vitest related` leg"
+    if whole_suite:
+        return "a whole-suite vitest leg (--whole-suite)"
+    return ""
 
 
 # ── heavy.lock ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -367,6 +396,15 @@ def cmd_run(a) -> int:
         say(st_path, st, "REFUSED — vitest %s names no file: it would run the WHOLE suite; pass the files (or "
                          "--files-from), or --whole-suite when the whole suite is meant; nothing run" % sub)
         return EXIT_REFUSED
+    why = u1_refusal(cmd, a.whole_suite, a.gate_call)
+    if why:
+        say(st_path, st, "REFUSED — %s: %s on E1 duplicates the route gate's related run; the E1 dry run is tsc + the "
+                         "change's own new tests (RED at base, GREEN after) + eslint on changed files, and the route "
+                         "gate runs the related set once. Only a gate's own run passes --gate-call %s; nothing run"
+            % (U1_RULE, why, "|".join(GATE_CALLS)))
+        return EXIT_U1
+    if a.gate_call:
+        st["gate_call"] = a.gate_call
     if a.priority == "parked":
         at = datetime.fromisoformat(a.at) if a.at else datetime.now().astimezone()
         why = nightly_hold(Path(a.queue_state), at)
@@ -499,6 +537,7 @@ def main(argv=None) -> int:
     r.add_argument("--lock-wait", type=float, default=7200)
     r.add_argument("--files-from")
     r.add_argument("--whole-suite", action="store_true")
+    r.add_argument("--gate-call", choices=GATE_CALLS, default=None)   # U-1: a gate's own related / whole-suite run
     r.add_argument("--gate-workers", type=int, default=GATE_WORKERS)
     r.add_argument("--queue-state", default=str(QUEUE_STATE))
     r.add_argument("--log")
