@@ -351,6 +351,12 @@ UNIT_BASELINE_TIMEOUT_KEY = "baseline_timeout_s"
 UNIT_CONFIRM_TIMEOUT = 300  # 5 min. Per-repo override: `confirm_timeout_s` in repos.yaml.
 UNIT_CONFIRM_TIMEOUT_KEY = "confirm_timeout_s"
 UNIT_CONFIRM_REF_PREFIX = "confirm"  # the ref prefix that identifies the confirmation leg
+# [FULLGATE-UNIT-BUDGET-1] the full gate's / nightly's whole-suite unit leg has its own per-repo budget, sized from its
+# measured runs: `full_gate_unit_timeout_s`; absent ⇒ `baseline_timeout_s` ⇒ UNIT_BASELINE_TIMEOUT, exactly as before.
+# A budget only — the command, the files and every verdict rule are unchanged; route gates do not read it.
+FULL_GATE_UNIT_TIMEOUT_KEY = "full_gate_unit_timeout_s"
+# [FULLGATE-UNIT-BUDGET-1] one file's SIT isolation re-run (_sit_isolate): `sit_isolation_timeout_s`; absent ⇒ SIT_TIMEOUT.
+SIT_ISOLATION_TIMEOUT_KEY = "sit_isolation_timeout_s"
 # [ORCH-5] decision 1: the baseline for a given commit is IMMUTABLE, so measure it once and
 # keep it, keyed by that commit's SHA. This is what turns ~28 min per route into ~14 min once
 # per merge base. It does NOT weaken §2.2 below: the number is still MEASURED on the merge
@@ -2998,14 +3004,15 @@ def _sit_isolate(sit_cmd: str, repo_path: Path, plan: SitPlan, files: list,
         time.sleep(plan.pause_s)
     c0 = _leg_clocks()   # [GATE-CLOCK-1] the leg is the re-runs; the refill pause measures nothing
     contaminated, confirmed = [], []
+    budget = _unit_repo_timeout(SIT_ISOLATION_TIMEOUT_KEY, SIT_TIMEOUT)   # [FULLGATE-UNIT-BUDGET-1] one file, alone
     for f in files:
         cmd = f"{sit_cmd} -- {shlex.quote(f)}"
         why = None
         try:
             r = _run_tree(_gate_shell_cmd(cmd, repo_path), shell=True, capture_output=True,
-                          text=True, cwd=str(repo_path), timeout=SIT_TIMEOUT)
+                          text=True, cwd=str(repo_path), timeout=budget)
         except (subprocess.TimeoutExpired, OSError) as e:
-            r, why = None, (f"timeout — exceeded its {SIT_TIMEOUT}s budget"
+            r, why = None, (f"timeout — exceeded its {budget}s budget"
                             if isinstance(e, subprocess.TimeoutExpired) else type(e).__name__)
         if r is not None:
             raw = (r.stdout or "") + "\n" + (r.stderr or "")
@@ -3872,6 +3879,13 @@ def _unit_repo_timeout(key: str, default: int) -> int:
         log.warning(f"⚠️  Unit gate: repos.yaml {key}={raw!r} is not a positive integer — using {default}s")
         return default
     return v
+
+
+def _full_gate_unit_timeout() -> int:
+    """[FULLGATE-UNIT-BUDGET-1] The full gate's unit-leg budget: `full_gate_unit_timeout_s`, else the baseline
+    budget it used before (`baseline_timeout_s`, else UNIT_BASELINE_TIMEOUT). A bad value falls back loudly."""
+    return _unit_repo_timeout(FULL_GATE_UNIT_TIMEOUT_KEY,
+                              _unit_repo_timeout(UNIT_BASELINE_TIMEOUT_KEY, UNIT_BASELINE_TIMEOUT))
 
 
 def _unit_suite_timeout(ref: str) -> int:
@@ -7051,8 +7065,7 @@ def _full_gate_unit(wt: Path, archive: Path, sha: str, ck: Optional[str], ref: s
                  f"{FULL_GATE_REUSE_VAR}=off runs it)")
     else:
         log.info(f"🧪 full-gate unit: {test_cmd} — {label}, the full suite (no measured run to reuse: {why_not})")
-        run = _run_unit_suite(test_cmd, wt, label,
-                              timeout=_unit_repo_timeout(UNIT_BASELINE_TIMEOUT_KEY, UNIT_BASELINE_TIMEOUT))
+        run = _run_unit_suite(test_cmd, wt, label, timeout=_full_gate_unit_timeout())   # [FULLGATE-UNIT-BUDGET-1]
         log.info(f"🧪 full-gate unit run — {run.describe}")
         run.clock = _judge_leg("unit-baseline", run.clocks, archive, red=run.exit_code != 0 or bool(run.failures),
                                completed=run.error is None)
@@ -7420,7 +7433,7 @@ def _full_gate_dry_run(ref: str, sha: str, ck: Optional[str], refusal: Optional[
                   f"({_full_gate_age(reuse)}); baseline: the nearest measured ancestor, else the previous full-gate")
         else:
             print(f"  unit: `{test_cmd}` — the full suite, budget "
-                  f"{_unit_repo_timeout(UNIT_BASELINE_TIMEOUT_KEY, UNIT_BASELINE_TIMEOUT)}s; baseline: {base}")
+                  f"{_full_gate_unit_timeout()}s; baseline: {base}")
     else:
         print(f"  unit: not gated for {ACTIVE_REPO_NAME} (no test_cmd)")
     print(f"  writes: {LOG_DIR / LOG_SUBDIR}/{FULL_GATE_PREFIX}<ts>.log, {full_gate_state_file(ACTIVE_REPO_NAME)} "
