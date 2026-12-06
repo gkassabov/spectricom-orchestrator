@@ -11,7 +11,7 @@ Three lessons, turned into code checks (SD-6):
     (`--lock PATH`, or $HEAVY_LOCK), or proven held by an ancestor (`--lock-held`, read from /proc/locks) — so it is the
     single heavy job; and whenever a route is live (queue-state.json `current_batch` set, its executor phase included:
     its gate may start mid-leg) or the nightly full gate runs, a vitest leg's workers are capped to
-    `--gate-workers` (default 2). The state file notes a gate that starts while the leg runs.
+    `--gate-workers` (default: see GATE WORKERS below). The state file notes a gate that starts while the leg runs.
   * PID ONLY (L-563, rule #27): a `pgrep -f` pattern kill took a lane's own shell. The leg runs in its own session; its
     pid / pgid go to `--state FILE` before it starts, and `heavy_leg.py stop --state FILE` ends that process group by its
     id only (TERM, then KILL after 5 s) — never by a pattern.
@@ -32,17 +32,26 @@ Three lessons, turned into code checks (SD-6):
     U1_ON_E1 is the one switch that lifts it when full rigour returns off E1. The orchestrator's own route gate,
     `full-gate` and nightly do not run through this script.
 
+  * GATE WORKERS (HEAVY-LEG-GATE-WORKERS-1; W-1, D-S7CORE73-17, George 2026-12-05 18:34 ET "yes."; L-686): the cap
+    beside a live route / gate is `heavy_leg.gate_workers` in config/repos.yaml (shipped 4, temporary) while
+    MemAvailable (/proc/meminfo) is at or above `admission.min_mem_available_gib` (the route admission floor, shipped
+    6 GiB); below that floor, with MemAvailable unreadable, or with no usable value in the config, it is GATE_WORKERS
+    (2). Read at every leg's start — no restart. An explicit `--gate-workers N` above 2 meets the same floor. The
+    state file records `gate_workers` and the line says why.
+
 Usage:
   heavy_leg.py run --state S [--lock PATH | --lock-held PATH] [--lock-wait SEC] [--files-from LIST] [--whole-suite]
                    [--gate-call route-gate|full-gate|nightly|on-demand-full-gate]
                    [--priority refill|normal|parked] [--expect-min N] [--queue-dir DIR]
-                   [--gate-workers N] [--queue-state FILE] [--log FILE] -- CMD [ARG …]   ({files} in CMD = the list)
+                   [--gate-workers N] [--config FILE] [--queue-state FILE] [--log FILE] -- CMD [ARG …]
+                   ({files} in CMD = the list)
   heavy_leg.py stop --state S
   heavy_leg.py gate [--queue-state FILE]        (prints the daemon's phase; exit 0 idle, 1 route live / gating)
 Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken;
       5 refused (a parked leg while the nightly full gate runs or in its window);
       6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call).
-Reads queue-state.json and the route's orch log; never runs queue_daemon.py; standard library only.
+Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
+standard library only, plus PyYAML for the config (absent ⇒ the 2-worker fallback).
 """
 
 import argparse
@@ -61,7 +70,11 @@ from zoneinfo import ZoneInfo
 
 ORCH_DIR = Path(__file__).resolve().parent.parent
 QUEUE_STATE = ORCH_DIR / "queue-state.json"
-GATE_WORKERS = 2
+GATE_WORKERS = 2            # the fallback cap: below the memory floor, MemAvailable unreadable, no usable config value
+CONFIG = ORCH_DIR / "config" / "repos.yaml"            # heavy_leg.gate_workers + admission.min_mem_available_gib
+MEMINFO = Path("/proc/meminfo")
+DEFAULT_MIN_MEM_AVAILABLE_GIB = 6                       # admission.py's own default floor, restated (W-1)
+KIB_PER_GIB = 1024 * 1024
 STOP_GRACE_S = 5
 WATCH_EVERY_S = 15
 EXIT_USAGE, EXIT_REFUSED, EXIT_LOCK, EXIT_NIGHTLY = 2, 3, 4, 5
@@ -174,6 +187,60 @@ def cap_workers(cmd: list[str], n: int) -> tuple[list[str], str]:
         i += 1
     out.insert(k + 1, "--maxWorkers=%d" % n)
     return out, "--maxWorkers=%d added" % n
+
+
+# ── W-1: how many workers beside a gate (HEAVY-LEG-GATE-WORKERS-1) ──────────────────────────────────────────────────
+def _config(path) -> dict:
+    """config/repos.yaml as a dict; {} when it is absent, unreadable, not YAML, or PyYAML is not installed."""
+    try:
+        import yaml
+        cfg = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _block(cfg: dict, name: str) -> dict:
+    b = cfg.get(name)
+    return b if isinstance(b, dict) else {}
+
+
+def _whole(v):
+    """A whole number >= 1 (bool and float are not), else None."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 1 else None
+
+
+def mem_available_gib(meminfo=MEMINFO):
+    """MemAvailable in GiB, or None when it cannot be read (admission.mem_available_gib's rule, restated)."""
+    try:
+        text = Path(meminfo).read_text()
+    except OSError:
+        return None
+    m = re.search(r"^MemAvailable:\s+(\d+)\s*kB", text, re.M)
+    return int(m.group(1)) / KIB_PER_GIB if m else None
+
+
+def resolve_gate_workers(config_path=CONFIG, meminfo=MEMINFO, asked=None) -> tuple[int, str]:
+    """(workers, why) for a vitest leg beside a live route / gate (W-1, D-S7CORE73-17). `asked` (--gate-workers) or
+    else `heavy_leg.gate_workers`; a value above GATE_WORKERS is used only while MemAvailable >= the admission floor."""
+    cfg = _config(config_path)
+    want = _whole(asked) if asked is not None else _whole(_block(cfg, "heavy_leg").get("gate_workers"))
+    if want is None:
+        return GATE_WORKERS, "workers %d (no usable %s)" % (
+            GATE_WORKERS, "--gate-workers" if asked is not None else "heavy_leg.gate_workers in %s" % config_path)
+    src = "--gate-workers %d" % want if asked is not None else "heavy_leg.gate_workers %d" % want
+    if want <= GATE_WORKERS:
+        return want, "workers %d (%s)" % (want, src)
+    floor = _block(cfg, "admission").get("min_mem_available_gib")
+    if not (isinstance(floor, (int, float)) and not isinstance(floor, bool) and floor >= 0):
+        floor = DEFAULT_MIN_MEM_AVAILABLE_GIB
+    gib = mem_available_gib(meminfo)
+    if gib is None:
+        return GATE_WORKERS, "workers %d — MemAvailable unreadable in %s; %s not used" % (GATE_WORKERS, meminfo, src)
+    if gib < floor:
+        return GATE_WORKERS, "workers %d — MemAvailable %.1f GiB < %g GiB (admission.min_mem_available_gib); %s not " \
+                             "used" % (GATE_WORKERS, gib, floor, src)
+    return want, "workers %d (%s; MemAvailable %.1f GiB >= %g GiB)" % (want, src, gib, floor)
 
 
 def u1_refusal(cmd: list[str], whole_suite: bool, gate_call) -> str:
@@ -441,9 +508,12 @@ def cmd_run(a) -> int:
         phase, detail = daemon_phase(Path(a.queue_state))
         st["phase_at_start"] = "%s: %s" % (phase, detail)
         if phase != "idle":
-            cmd, how = cap_workers(cmd, a.gate_workers)
+            n, why_n = resolve_gate_workers(a.config, a.meminfo, a.gate_workers)
+            cmd, how = cap_workers(cmd, n)
+            if how:
+                st["gate_workers"] = n
             say(st_path, st, "route live or gating (%s) — single heavy job under heavy.lock%s"
-                % (st["phase_at_start"], "; " + how if how else ""))
+                % (st["phase_at_start"], "; %s — %s" % (how, why_n) if how else ""))
         st["cmd"] = cmd
         out = open(a.log, "ab") if a.log else None
         try:
@@ -538,7 +608,9 @@ def main(argv=None) -> int:
     r.add_argument("--files-from")
     r.add_argument("--whole-suite", action="store_true")
     r.add_argument("--gate-call", choices=GATE_CALLS, default=None)   # U-1: a gate's own related / whole-suite run
-    r.add_argument("--gate-workers", type=int, default=GATE_WORKERS)
+    r.add_argument("--gate-workers", type=int, default=None)   # None ⇒ heavy_leg.gate_workers above the memory floor
+    r.add_argument("--config", default=str(CONFIG))
+    r.add_argument("--meminfo", default=str(MEMINFO), help=argparse.SUPPRESS)   # tests: the MemAvailable source
     r.add_argument("--queue-state", default=str(QUEUE_STATE))
     r.add_argument("--log")
     r.add_argument("--watch-every", type=float, default=WATCH_EVERY_S)

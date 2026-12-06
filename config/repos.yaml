@@ -34,6 +34,15 @@ admission:
   max_concurrent_routes: 1
   min_mem_available_gib: 6
 
+# HEAVY-LEG-GATE-WORKERS-1 (W-1, D-S7CORE73-17, George 2026-12-05 18:34 ET "yes."; L-686): an author's vitest leg run
+# through scripts/heavy_leg.py beside a live route / gate is capped to gate_workers while MemAvailable stays at or above
+# admission.min_mem_available_gib above (6 GiB); below that floor, or with MemAvailable unreadable, it is 2 (the cap
+# before W-1). TEMPORARY: watch the next gates for load flakes; set 2 (or delete the block) to undo. heavy_leg.py reads
+# it at every leg's start — no restart for this key. The orchestrator's own route gate, full gate and nightly do not
+# run through heavy_leg.py: their workers are not set here.
+heavy_leg:
+  gate_workers: 4
+
 repos:
   yorsie:
     project_dir: /home/gkassa/spectricom-dev-pipeline

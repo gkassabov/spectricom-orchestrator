@@ -48,7 +48,7 @@ def run(tmp: Path, *args, env_extra=None, cmd_prefix=()):
 
 def base(tmp: Path, q: Path, *extra):
     return ("run", "--state", str(tmp / "s.json"), "--lock", str(tmp / "heavy.lock"), "--lock-wait", "1",
-            "--queue-state", str(q), "--watch-every", "0.2", *extra)
+            "--queue-state", str(q), "--watch-every", "0.2", "--config", str(tmp / "no-repos.yaml"), *extra)
 
 
 # ── E · empty list ─────────────────────────────────────────────────────────────────────────────────────────────────
