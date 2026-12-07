@@ -5115,6 +5115,127 @@ def _direct_importers(repo_path: Path, files, changed, roots: tuple = ()) -> set
     return {f for f in files if _direct_imports(repo_path, f, targets) & targets}
 
 
+# ── [ORCH-TWO-HOP-RELATED-1] Kanban 1053 (O-3, George 2026-12-07 10:36 ET "o-3 approved") ─────────────────────────────
+# Four escapes of one class (L-640 1141b2, L-701 1207, L-719 1245 + 1141e/1157/1159): a pin test two hops from the
+# change — it imports a module that imports the changed file — was outside the one-hop set, the route gate passed and
+# the nightly / main went red. repos.yaml `unit_related_hops: 2` adds the suite files that directly import a NON-test
+# tracked source file that itself directly imports a changed file (importers of importers; the same resolver as one
+# hop: relative specifiers only); `3` goes one source step further. `unit_related_literals: true` adds the suite files that contain, verbatim, a string
+# literal (>= 16 chars) from a removed line of a changed non-test source file (L-719: renamed text pinned in a test).
+# Absent ⇒ one hop and no literal read, as before. A malformed value or a failed read is one warning and the one-hop set.
+UNIT_RELATED_HOPS_KEY = "unit_related_hops"
+UNIT_RELATED_LITERALS_KEY = "unit_related_literals"
+_UNIT_SOURCE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+_UNIT_LITERAL_RE = re.compile(r"""'([^'\\\n]{16,})'|"([^"\\\n]{16,})"|`([^`\\\n$]{16,})`""")
+_UNIT_LITERAL_MAX = 200   # literals read per route — a cap on the grep, said when reached
+
+
+def _unit_hops() -> int:
+    """1, 2 or 3 from repos.yaml unit_related_hops; absent ⇒ 1; anything else ⇒ 1, with a warning."""
+    raw = ACTIVE_REPO_CONFIG.get(UNIT_RELATED_HOPS_KEY)
+    if raw is None:
+        return 1
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw in (1, 2, 3):
+        return raw
+    log.warning(f"⚠️  Unit gate: repos.yaml {UNIT_RELATED_HOPS_KEY} must be 1, 2 or 3, not {raw!r} — one hop")
+    return 1
+
+
+def _unit_tracked_sources(repo_path: Path) -> Optional[list]:
+    """The tracked non-test source files at `repo_path`'s head (git ls-files); None when git cannot say."""
+    r = subprocess.run(["git", "-C", str(repo_path), "ls-files", "-z"], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        return None
+    return [p for p in r.stdout.split("\0") if p.endswith(_UNIT_SOURCE_EXTS) and not _UNIT_TEST_FILE_RE.search(p)
+            and "node_modules/" not in p]
+
+
+def _unit_far_hops(repo_path: Path, suite, changed: set, hops: int) -> tuple:
+    """(the suite files that directly import a source file within `hops - 1` source-to-source import steps of a changed
+    path, how many such source files). Hop 2: test → source → changed; hop 3: test → source → source → changed. A
+    source file whose text names no frontier file's stem (or, for an index file, its folder) is not parsed."""
+    sources = _unit_tracked_sources(repo_path)
+    if sources is None:
+        raise OSError("git ls-files failed")
+    texts = {}
+    for s in sources:
+        try:
+            texts[s] = (repo_path / s).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    seen, frontier, mid = set(changed), frozenset(changed), set()
+    for _ in range(hops - 1):
+        names = {(posixpath.basename(posixpath.dirname(p)) if posixpath.basename(p).startswith("index.")
+                  else posixpath.basename(p).split(".", 1)[0]) for p in frontier}
+        names.discard("")
+        step = {s for s, text in texts.items() if s not in seen and any(n in text for n in names)
+                and _direct_imports(repo_path, s, frontier) & frontier}
+        if not step:
+            break
+        mid |= step
+        seen |= step
+        frontier = frozenset(step)
+    return (_direct_importers(repo_path, suite, mid) if mid else set()), len(mid)
+
+
+def _unit_literal_hits(repo_path: Path, diff: "BranchDiff", suite, chosen: set) -> tuple:
+    """(the suite files not yet chosen that contain a literal a changed source file's removed lines held, how many
+    literals were read, capped)."""
+    src = [p for p in _source_paths(diff.paths) if p.endswith(_UNIT_SOURCE_EXTS)]
+    if not src or not diff.base:
+        return set(), 0, False
+    r = subprocess.run(["git", "-C", str(repo_path), "diff", "-U0", "--no-color", "--no-ext-diff", diff.base,
+                        diff.tip or "HEAD", "--", *src], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise OSError(f"git diff exit {r.returncode}")
+    lits = []
+    for line in r.stdout.splitlines():
+        if line.startswith("-") and not line.startswith("---"):
+            for m in _UNIT_LITERAL_RE.finditer(line[1:]):
+                lit = next(g for g in m.groups() if g)
+                if lit.strip() and lit not in lits:
+                    lits.append(lit)
+    capped = len(lits) > _UNIT_LITERAL_MAX
+    lits = lits[:_UNIT_LITERAL_MAX]
+    hits = set()
+    for f in suite:
+        if f in chosen or not lits:
+            continue
+        try:
+            text = (repo_path / f).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(lit in text for lit in lits):
+            hits.add(f)
+    return hits, len(lits), capped
+
+
+def _unit_wider(repo_path: Path, diff: "BranchDiff", suite, member: set, changed: set, chosen: set) -> tuple:
+    """[ORCH-TWO-HOP-RELATED-1] (the files the second hop and the literal read add, how said). Never raises: a failure
+    is one warning and nothing added (the one-hop set, as before)."""
+    added, said = set(), ""
+    hops = _unit_hops()
+    if hops > 1:
+        try:
+            far, mid = _unit_far_hops(repo_path, suite, changed, hops)
+            far = (far & member) - chosen
+            added |= far
+            said += (f", + {len(far)} up to {hops} hops away ({UNIT_RELATED_HOPS_KEY}: {hops}; via {mid} source "
+                     f"file(s) that import a changed file{' or one of those' if hops > 2 else ''})")
+        except Exception as e:
+            log.warning(f"⚠️  Unit gate: {UNIT_RELATED_HOPS_KEY} not applied ({type(e).__name__}: {e}) — one hop")
+    if ACTIVE_REPO_CONFIG.get(UNIT_RELATED_LITERALS_KEY) is True:
+        try:
+            lit, n, capped = _unit_literal_hits(repo_path, diff, suite, chosen | added)
+            lit = (lit & member) - chosen - added
+            added |= lit
+            said += (f", + {len(lit)} pinning a removed literal ({UNIT_RELATED_LITERALS_KEY}: {n} literal(s) read"
+                     + (f", capped at {_UNIT_LITERAL_MAX}" if capped else "") + ")")
+        except Exception as e:
+            log.warning(f"⚠️  Unit gate: {UNIT_RELATED_LITERALS_KEY} not applied ({type(e).__name__}: {e})")
+    return added, said
+
+
 def _unit_trigger_hit(path: str, pattern: str) -> bool:
     import fnmatch
     pat = str(pattern).strip().strip("/")
@@ -5211,13 +5332,15 @@ def _unit_related_files(repo_path: Path, list_cmd: str, diff: "BranchDiff") -> t
     changed = {_norm_test_path(p) for p in diff.paths}
     direct = _direct_importers(repo_path, suite, changed)
     chosen = (direct | changed) & member
+    wider, wider_said = _unit_wider(repo_path, diff, suite, member, changed, chosen)   # [ORCH-TWO-HOP-RELATED-1]
+    chosen |= wider
     extra, extra_said = _unit_related_extra(repo_path, changed, member, chosen)   # [ORCH-PREFLIGHT-READMAP-1]
     chosen |= extra
     always, always_said = _unit_always(member, chosen) if _source_paths(changed) else (set(), "")
     chosen |= always
     files = tuple(f for f in suite if f in chosen)
     return files, len(suite), (f"{len(direct)} directly import a changed file (one hop), {len(changed & member)} "
-                               f"changed by the branch" + extra_said + always_said)
+                               f"changed by the branch" + wider_said + extra_said + always_said)
 
 
 # ── [ORCH-ROUTE-TIME-1] T-2 · the source scanners every related-only run carries (Kanban 698) ────────────────────────

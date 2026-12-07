@@ -328,6 +328,15 @@ repos:
       - when: ["docs/portal-read-map.md"]
         when_named_in: "docs/portal-read-map.md"
         add: ["scripts/__tests__/gen-member-allowlist.test.ts"]
+    # TWO-HOP-RELATED-1 (Kanban 1053; O-3, George 2026-12-07 10:36 ET "o-3 approved"; L-640, L-701, L-719): the route
+    # gate's unit related set also runs the test files two hops from the change (a test that imports a module that
+    # imports a changed file) and the test files that hold a string literal (>= 16 chars) the change removed.
+    # Measured 2026-12-07 on 1245 / 1207 / 1141b2 / 1252: +317 / +196 / +184 / +149 files; the added files run alone
+    # (4 workers): 1252 287.9 s, 1207 435.3 s — and 1207's run was red on the two pins that escaped it
+    # (visit-start-2-layout, scribe-render-loop). Catches 3 of the 5 escaped pins; the other 2 sit 3 hops away
+    # (`3` would add +299…+854 files). Selection ~1.5 s per route.
+    unit_related_hops: 2
+    unit_related_literals: true
 
   orchestrator:
     project_dir: /home/gkassa/spectricom-orchestrator
