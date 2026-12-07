@@ -5128,6 +5128,31 @@ UNIT_RELATED_LITERALS_KEY = "unit_related_literals"
 _UNIT_SOURCE_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
 _UNIT_LITERAL_RE = re.compile(r"""'([^'\\\n]{16,})'|"([^"\\\n]{16,})"|`([^`\\\n$]{16,})`""")
 _UNIT_LITERAL_MAX = 200   # literals read per route — a cap on the grep, said when reached
+# [LITERAL-EXPANSION-CAP-1] S7-CORE-76: route 1275 timed out twice at the unit gate — ONE removed literal,
+# '@medplum/fhirtypes' (an import line's module specifier), sits in 2159 of 3053 test files, so the literal read added
+# 1811 files (related 1969/2755). A literal is a pin only when it is text a test could assert on: one on an import /
+# export-from / require / import() line, or shaped like a module or path specifier, is not read; one found in more test
+# files than `unit_related_literal_max_hits` (default 50) is too common to be a pin and is not read; and when the
+# literal read would still add more than `unit_related_literal_max_files` (default 150), it adds nothing (the one- and
+# two-hop sets stand). Every literal left out is logged with its reason and counted on the scope line.
+UNIT_LITERAL_MAX_HITS_KEY = "unit_related_literal_max_hits"
+UNIT_LITERAL_MAX_FILES_KEY = "unit_related_literal_max_files"
+_UNIT_LITERAL_MAX_HITS_DEFAULT = 50
+_UNIT_LITERAL_MAX_FILES_DEFAULT = 150
+_UNIT_IMPORT_LINE_RE = re.compile(r"^\s*(?:import\b|export\b[^=;]*\bfrom\b)|\brequire\s*\(|\bimport\s*\(")
+_UNIT_SPECIFIER_RE = re.compile(r"(?:@[\w.-]+/|\.{1,2}/)\S*|[\w.-]+(?:/[\w.@-]+)+")
+_unit_literal_skipped = []   # [(literal, why)] of the last literal read — said on the scope line and in the log
+
+
+def _unit_literal_cap(key: str, default: int) -> int:
+    """A positive int from repos.yaml `key`; absent ⇒ default; anything else ⇒ default, with a warning."""
+    raw = ACTIVE_REPO_CONFIG.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+        return raw
+    log.warning(f"⚠️  Unit gate: repos.yaml {key} must be a positive whole number, not {raw!r} — {default}")
+    return default
 
 
 def _unit_hops() -> int:
@@ -5188,16 +5213,31 @@ def _unit_literal_hits(repo_path: Path, diff: "BranchDiff", suite, chosen: set) 
                         diff.tip or "HEAD", "--", *src], capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise OSError(f"git diff exit {r.returncode}")
-    lits = []
+    lits, skipped = [], []
+    _unit_literal_skipped[:] = []
+
+    def skip(lit: str, why: str) -> None:
+        if all(s[0] != lit for s in skipped):
+            skipped.append((lit, why))
     for line in r.stdout.splitlines():
         if line.startswith("-") and not line.startswith("---"):
-            for m in _UNIT_LITERAL_RE.finditer(line[1:]):
+            body = line[1:]
+            importing = bool(_UNIT_IMPORT_LINE_RE.search(body))   # [LITERAL-EXPANSION-CAP-1] a module specifier
+            for m in _UNIT_LITERAL_RE.finditer(body):
                 lit = next(g for g in m.groups() if g)
-                if lit.strip() and lit not in lits:
+                if not lit.strip() or lit in lits:
+                    continue
+                if importing:
+                    skip(lit, "on an import / require line — a module specifier, not a pin")
+                elif _UNIT_SPECIFIER_RE.fullmatch(lit):
+                    skip(lit, "shaped like a module or path specifier, not a pin")
+                else:
                     lits.append(lit)
     capped = len(lits) > _UNIT_LITERAL_MAX
     lits = lits[:_UNIT_LITERAL_MAX]
-    hits = set()
+    max_hits = _unit_literal_cap(UNIT_LITERAL_MAX_HITS_KEY, _UNIT_LITERAL_MAX_HITS_DEFAULT)
+    max_files = _unit_literal_cap(UNIT_LITERAL_MAX_FILES_KEY, _UNIT_LITERAL_MAX_FILES_DEFAULT)
+    per = {lit: set() for lit in lits}
     for f in suite:
         if f in chosen or not lits:
             continue
@@ -5205,8 +5245,22 @@ def _unit_literal_hits(repo_path: Path, diff: "BranchDiff", suite, chosen: set) 
             text = (repo_path / f).read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if any(lit in text for lit in lits):
-            hits.add(f)
+        for lit in lits:
+            if lit in text:
+                per[lit].add(f)
+    hits = set()
+    for lit in lits:
+        if len(per[lit]) > max_hits:
+            skip(lit, f"in {len(per[lit])} test files > {UNIT_LITERAL_MAX_HITS_KEY} {max_hits} — too common to be a pin")
+        else:
+            hits |= per[lit]
+    if len(hits) > max_files:
+        skip("(the whole literal read)", f"it would add {len(hits)} files > {UNIT_LITERAL_MAX_FILES_KEY} {max_files} — "
+                                         f"nothing added from it; the one- and two-hop sets stand")
+        hits = set()
+    for lit, why in skipped:
+        log.info(f"🎯 Unit gate: literal {lit[:80]!r} not read — {why}")
+    _unit_literal_skipped[:] = skipped
     return hits, len(lits), capped
 
 
@@ -5230,7 +5284,10 @@ def _unit_wider(repo_path: Path, diff: "BranchDiff", suite, member: set, changed
             lit = (lit & member) - chosen - added
             added |= lit
             said += (f", + {len(lit)} pinning a removed literal ({UNIT_RELATED_LITERALS_KEY}: {n} literal(s) read"
-                     + (f", capped at {_UNIT_LITERAL_MAX}" if capped else "") + ")")
+                     + (f", capped at {_UNIT_LITERAL_MAX}" if capped else "") + ")"
+                     + (f", {len(_unit_literal_skipped)} literal(s) left out ("   # [LITERAL-EXPANSION-CAP-1]
+                        + "; ".join(f"{l[:40]!r}: {w.split(' — ')[0]}" for l, w in _unit_literal_skipped[:3])
+                        + (" …" if len(_unit_literal_skipped) > 3 else "") + ")" if _unit_literal_skipped else ""))
         except Exception as e:
             log.warning(f"⚠️  Unit gate: {UNIT_RELATED_LITERALS_KEY} not applied ({type(e).__name__}: {e})")
     return added, said
