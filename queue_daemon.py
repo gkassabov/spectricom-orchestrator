@@ -95,7 +95,7 @@ USAGE = ("Usage: python3 queue_daemon.py [--start-running] | enqueue <file> | st
          "resume [--reset-consecutive] [--reason <paused_reason>] | config <key> <value> | check | check-logs "
          "| clear | kill [--reason \"<text>\"] | unkill --reason \"<text>\" | override <repo> <route branch> "
          "--verdict <V> --by <approver> --reason \"<text>\" | release-hold <repo> <route branch> --by <approver> "
-         "--reason \"<text>\" | accept-main <repo> --reason \"<text>\"\n  With no command it runs the daemon "
+         "--reason \"<text>\" | accept-main <repo> --reason \"<text>\" | stop-check\n  With no command it runs the daemon "
          "loop: paused at start when work is queued; --start-running fires the queue at once.")
 
 # [ORCH-TONI-GUARDS-1] (S7-CORE-33) The kill switch.
@@ -124,6 +124,40 @@ def read_kill() -> Optional[dict]:
     if not (p.exists() or p.is_symlink()):
         return None
     return _read_json(p) if p.is_file() else {}
+
+
+# [TICK-STOP-MARKER-1] (Kanban 1259; L-713, ruled George 2026-12-07 09:51 ET, D-S7CORE75-05 E-2). S7-CORE-74: George's
+# 12:40 "STOP selfwake" disabled the trigger, but the tick already in flight kept its lanes going and they enqueued 1243
+# (12:52) and 1245 (13:03). An owner STOP now writes a marker; while one exists `enqueue` refuses and says so, `status`
+# shows it, and `stop-check` (exit 1 while present) is the one read every tick and lane makes before it queues work.
+#  · The fixed path is ORCH_DIR/STOP. A session marker ~/_eos/<session>/STOP (the authoring rules' per-session path,
+#    S7-CORE-76) counts the same; both resolve from ORCH_DIR per call, so tests that patch ORCH_DIR stay isolated.
+#  · Only the CLI's enqueue is refused: a brief already queued, a running fire and the daemon's own loop are KILL's
+#    and pause's business, unchanged. Clearing a marker is the owner's step (remove the file); nothing here removes one.
+STOP_FILE_NAME = "STOP"
+
+
+def stop_markers() -> list:
+    """Every STOP marker present, as paths: ORCH_DIR/STOP, then each ~/_eos/<session>/STOP (sorted)."""
+    found = []
+    fixed = ORCH_DIR / STOP_FILE_NAME
+    if fixed.exists() or fixed.is_symlink():
+        found.append(fixed)
+    try:
+        found += sorted(p for p in (ORCH_DIR.parent / "_eos").glob("*/" + STOP_FILE_NAME)
+                        if p.exists() or p.is_symlink())
+    except OSError:
+        pass
+    return found
+
+
+def stop_refusal() -> Optional[str]:
+    """None when no STOP marker exists; otherwise the refusal every enqueue gives, naming each marker."""
+    markers = stop_markers()
+    if not markers:
+        return None
+    return ("STOP marker present (" + ", ".join(str(p) for p in markers) + ") — an owner STOP is in force: "
+            "nothing is enqueued while it exists; clearing it is the owner's step (remove the file)")
 
 
 def control_file() -> Path:
@@ -1293,6 +1327,10 @@ class QueueDaemon:
 
     def enqueue(self, batch_path):
         src = Path(batch_path).expanduser().resolve()
+        refusal = stop_refusal()   # [TICK-STOP-MARKER-1] first: nothing is read or copied while an owner STOP stands
+        if refusal:
+            return {"ok": False, "error": f"{src.name} not enqueued — {refusal}",
+                    "stop_marker": [str(p) for p in stop_markers()]}
         if not src.exists():
             return {"ok": False, "error": f"File not found: {batch_path}"}
         if not src.name.endswith(".md"):
@@ -2618,6 +2656,16 @@ def main(argv: list) -> int:
         rc, msg = release_hold(*opts)
         print(("✅ hold released — " if rc == 0 else "⛔ release refused — ") + msg)
         return rc
+    if cmd == "stop-check":                   # [TICK-STOP-MARKER-1] the read every tick and lane makes first
+        if argv[1:]:
+            print("Usage: python3 queue_daemon.py stop-check", file=sys.stderr)
+            return 2
+        refusal = stop_refusal()
+        if refusal:
+            print("⛔ " + refusal)
+            return 1
+        print(f"✅ no STOP marker ({ORCH_DIR / STOP_FILE_NAME} and {ORCH_DIR.parent / '_eos'}/*/{STOP_FILE_NAME} absent)")
+        return 0
     d = QueueDaemon()
     if cmd == "enqueue" and len(argv) > 1:
         r = d.enqueue(argv[1])
@@ -2642,14 +2690,17 @@ def main(argv: list) -> int:
         merge_held = held_briefs()                # [ORCH-MERGE-HOLD-1]
         if merge_held:
             park += (" | " if park else "") + "⏸ held for a human merge: " + ", ".join(p["file"] for p in merge_held)
+        stops = [str(p) for p in stop_markers()]   # [TICK-STOP-MARKER-1]
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
-                  + (f" | {deps}" if deps else "") + (f" | {park}" if park else ""))
+                  + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
+                  + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
         r["pause_notice"] = notice
         r["full_gate"] = summary
+        r["stop_marker"] = stops   # [TICK-STOP-MARKER-1] [] when none
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])
