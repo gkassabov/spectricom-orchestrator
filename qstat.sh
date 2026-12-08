@@ -105,6 +105,92 @@ if running.get("repo"):
     print(f"🌙 FULL-GATE {running['repo']} | running now | since {str(running.get('started_at') or '-')[:16]}")
 PY
 
+# [PILOT-REFRESH-QSTAT-1] the SYNTHETIC pilot (:3006 / :8116, Project fac84705) — which build it runs, how far behind
+# clinical-mp main, its last refresh (scripts/pilot_refresh.py: every other day after a PASS nightly, or on demand) and
+# that refresh's T1 journey result, in words. Reads only: the pilot app unit, state/pilot-refresh*.json, the markers.
+python3 - "$ORCH" "$REPO" "$HOME" <<'PY'
+import json, os, re, subprocess, sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+orch, repo, home = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+
+def rj(p):
+    try:
+        d = json.loads(Path(p).read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+def when(iso):
+    try:
+        t = datetime.fromisoformat(str(iso))
+    except (TypeError, ValueError):
+        return str(iso or "?")
+    h = (datetime.now() - t).total_seconds() / 3600
+    ago = f"{h * 60:.0f} min ago" if h < 1 else f"{h:.0f} h ago" if h < 48 else f"{h / 24:.0f} days ago"
+    return f"{t:%a %b %-d, %H:%M} ({ago})"
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, TypeError, ValueError, OverflowError):
+        return False
+
+cfg = rj(orch / "config" / "pilot-refresh.json")
+unit = Path(str(cfg.get("units_dir") or home / ".config" / "systemd" / "user")) / "spectricom-pilot-app.service"
+try:
+    m = re.search(r"^WorkingDirectory=.*/pilot-([0-9a-f]{40})\s*$", unit.read_text(), re.M)
+    sha = m.group(1) if m else None
+except OSError:
+    sha = None
+st = rj(orch / "state" / "pilot-refresh.json")
+last = st.get("last") or {}
+if not sha and not last:
+    sys.exit(0)                                   # no pilot on this machine: say nothing
+behind = ""
+if sha:
+    r = subprocess.run(["git", "-C", str(repo), "rev-list", "--count", f"{sha}..main"], capture_output=True, text=True)
+    main = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short=8", "main"], capture_output=True, text=True)
+    if r.returncode == 0 and r.stdout.strip().isdigit():
+        n = int(r.stdout.strip())
+        behind = " — the same as main" if n == 0 else f" — {n} commit(s) behind main {main.stdout.strip()}"
+print(f"🧪 PILOT :3006 | runs build {sha[:8] if sha else '? (unit unreadable)'}{behind}")
+if last:
+    icon = {"PASS": "✅", "UP TO DATE": "✅", "SKIPPED": "⏭", "ROLLED BACK": "↩️", "ROLLBACK FAILED": "⛔",
+            "BUILD FAILED": "❌", "SWITCH REFUSED": "❌", "REFUSED": "❌"}.get(last.get("outcome"), "⚪")
+    print(f"   last refresh {when(last.get('at'))}, {last.get('trigger') or '?'}: {icon} {last.get('outcome')} — "
+          f"{str(last.get('detail') or '')[:160]}")
+    t1 = last.get("t1") or {}
+    if t1.get("summary"):
+        rep = f" — report {t1['report']}" if t1.get("report") else ""
+        print(f"   T1 journey: {t1['summary'][:200]}{rep}")
+    if last.get("outcome") == "ROLLBACK FAILED":
+        print("   ⛔ the rollback's health check failed — the pilot needs a human: python3 scripts/pilot_refresh.py health")
+else:
+    print("   never refreshed by pilot-refresh (the build was set by hand)")
+run = rj(orch / "state" / "pilot-refresh-running.json")
+if run.get("pid") and alive(run["pid"]):
+    print(f"   ▶ refreshing now: {run.get('trigger', '?')}, phase {run.get('phase', '?')}, since {when(run.get('started_at'))}"
+          f" — no route fires until it ends")
+markers = [m for m in (cfg.get("freeze_markers") or [str(home / "scp-review" / "FREEZE-PILOT")]) if Path(m).exists()]
+if markers:
+    print(f"   ⏸ tester FREEZE ({', '.join(markers)}) — no refresh while it stands")
+if cfg.get("scheduled", True) is False:
+    print("   scheduled refresh OFF (config/pilot-refresh.json) — on demand only: python3 queue_daemon.py pilot-refresh")
+else:
+    every = int(cfg.get("every_days") or 2)
+    try:
+        nxt = date.fromisoformat(st["last_scheduled_day"]) + timedelta(days=every)
+    except (KeyError, TypeError, ValueError):
+        nxt = date.today() + timedelta(days=1)
+    nxt = max(nxt, date.today() if datetime.now().hour < 3 else date.today() + timedelta(days=1))
+    print(f"   next scheduled: after the 02:30 nightly on {nxt:%a %b %-d}, if it PASSES · on demand: "
+          f"python3 queue_daemon.py pilot-refresh")
+PY
+
 # Route — the fire lock: state/running.json mirrors the newest per-repo lock of an orchestrator fire
 if [[ -f "$ORCH/state/running.json" ]]; then
   pid=$(python3 -c "import json; print(json.load(open('$ORCH/state/running.json'))['pid'])" 2>/dev/null)
