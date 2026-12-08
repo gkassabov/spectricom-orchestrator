@@ -1,0 +1,753 @@
+#!/usr/bin/env python3
+"""[PILOT-T1-JOURNEY-1] The scripted T1 journey on the SYNTHETIC pilot (:3006, Medplum Project fac84705), at 1008 px,
+each step read back by resource id through the pilot's admin client. Productised from S7-CORE-76 Lane P's hand-run T1
+(~/_eos/s7core76/laneP/drv.mjs, room.sh, f1.sh–f3.sh, ui.log 10:46–11:05; twin Neil Hartman, Patient/3a375dd4).
+
+  0 twin     a fresh synthetic twin: journey:l-enrol plan → seed (stage history, owner the pilot GP) → member login
+             (--apply) → the E1 synth password hash copied onto that pilot User (method D-S7CORE70-07)
+  1 request  the member asks to join the Longevity programme from her Longevity page      → Communication
+  2 booking  the daemon drafts the schedule Task → clinician Approve & send times → the member taps the first time →
+             clinician Approve & book (Longevity initial consultation)                   → Task, Appointment
+  3 intake   the member submits the three intake forms                                    → 3 QuestionnaireResponse
+  4 rooming  the MA records vitals (BP 142/90), the med's actual use, Ready for provider  → Observation (vitals)
+  5 visit    the clinician starts the visit, pastes visit notes, drafts the whole note, reconciles meds,
+             Review and finalize                                                          → DocumentReference draft
+  6 sign     Enrol + attest, the AI lines reviewed, Sign and submit                       → Composition final,
+                                                                                            Encounter finished, enrol Task
+  7 baseline Review and assign → Assign plan                                              → CarePlan (longevity)
+  8 release  Release summary → Release to patient                                         → DocumentReference released
+  9 ack      the member reads the summary and acknowledges it                             → acknowledge-state
+
+A step PASSES only when its UI ops ran and its read-back found the resource(s) by id. The first FAIL stops the journey
+(later steps SKIPPED). Report: state/pilot-refresh/t1-<ts>.md + .json; one summary line.
+Never: Dr K's stack or Practitioner/824403cc (refused as owner), real-patient data, Vance. Secrets are never printed:
+the synth password reaches the driver only through its environment; the admin client secret only the token call.
+
+  python3 scripts/pilot_t1.py run        [--sha S]   the whole journey on the pilot as it stands
+  python3 scripts/pilot_t1.py check                  read-only: the driver starts, the sign-in page loads, the admin
+                                                     token works (no write)
+  python3 scripts/pilot_t1.py readback --patient <id> --since <ISO>   read-only: steps 1–9's read-backs of a twin
+                                                     that has already walked the journey (e.g. Lane P's)
+"""
+import argparse
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pilot_refresh as pr  # noqa: E402
+
+T1_DEFAULTS = {
+    "medplum": "http://localhost:8103/",
+    "p2_env": "~/_eos/s7core68/pilot/env/p2.env",
+    "seed_env": "~/_eos/s7core68/pilot/env/p2-seed.env",
+    "owner": "Practitioner/7140f001-4774-489a-8b66-04bd46625f1b",            # the pilot GP (synthetic), not Dr K
+    "journey_practice_owner": "Practitioner/39cfb6a7-3ef5-4ca3-ae4d-5e033206679e",
+    "clinician_email": "marsh-pilot@spectricom.local",
+    "ma_email": "ma-pilot@spectricom.local",
+    "profile": "htn-prediabetes-52m",
+    "lane": "1",
+    "run_tag": "t1auto",
+    "pw_source_user": "647f2ffe-ce04-489e-9478-8f6e87e17f09",                # E1 synth user sit-reyes (D-S7CORE70-07)
+    "psql": ["docker", "exec", "-i", "medplum-server-postgres-1", "psql", "-U", "medplum", "-d", "medplum", "-At"],
+    "synth_pw_unit": "s7core34-t2-driver.service",
+    "synth_pw_fallback": "~/_eos/s7core30/probe-start.sh",
+    "viewport": 1008,
+    "driver_port": 7786,
+    "poll_s": 15,
+    "task_wait_s": 480,
+    "draft_wait_s": 180,
+    "refused_owner_ids": ["824403cc", "ab0def82"],
+    "refused_names": ["Vance", "Andrew", "Halvorsen"],
+}
+GIVENS = ["Neil", "Owen", "Carl", "Martin", "Glen", "Victor", "Dale", "Russell", "Grant", "Hugh", "Leon", "Stuart"]
+FAMILIES = ["Hartwell", "Ashby", "Calder", "Dunmore", "Fairley", "Garrick", "Holloway", "Kenning", "Lockhart",
+            "Merrow", "Pendry", "Thorne"]
+STEPS = ["twin", "request", "booking", "intake", "rooming", "visit", "sign", "baseline", "release", "ack"]
+REQUEST_TEXT = ("Hi Dr Marsh, I would like to join the Longevity programme. A good friend of mine had a heart attack "
+                "about six weeks ago, at 54, and with my dad's history it really shook me. Could I book the first "
+                "Longevity visit? Any weekday works for me.")
+FORMS = {
+    "Pre-Visit Chief Complaint": [
+        {"op": "fill", "sel": "main textarea", "nth": 0, "value": "I want to join the Longevity programme. A close friend had a heart attack recently and with my dad's history I want to know where I stand and what I should be doing."},
+        {"op": "fill", "sel": "main textarea", "nth": 1, "value": "I take fish oil and vitamin D, and I have been trying to walk a bit more."},
+        {"op": "fill", "sel": "main textarea", "nth": 2, "value": "I sit at a desk most of the day and I do not sleep great."},
+    ],
+    "Lifestyle & Wellness Intake": [
+        {"op": "check", "label": "5-6", "exact": True},
+        {"op": "click", "sel": "[role=slider]", "nth": 0, "ms": 300}, {"op": "press", "key": "Home", "ms": 200},
+        *[{"op": "press", "key": "ArrowRight", "ms": 150}] * 4,
+        {"op": "check", "label": "1-2", "exact": True},
+        {"op": "fill", "sel": "main textarea", "nth": 0, "value": "Coffee and a muffin most mornings, lunch at my desk, a big dinner. We eat out two or three times a week."},
+        {"op": "click", "sel": "[role=slider]", "nth": 1, "ms": 300}, {"op": "press", "key": "Home", "ms": 200},
+        *[{"op": "press", "key": "ArrowRight", "ms": 150}] * 6,
+        {"op": "check", "label": "Work", "exact": True}, {"op": "check", "label": "Health", "exact": True},
+    ],
+    "Current Medications Self-Report": [
+        {"op": "fill", "sel": "main textarea", "nth": 0, "value": "No prescription medicines at the moment."},
+        {"op": "fill", "sel": "main textarea", "nth": 1, "value": "Fish oil 1000 mg once a day. Vitamin D3 2000 IU once a day."},
+        {"op": "check", "label": "Missed 3+ doses", "exact": True},
+        {"op": "check", "label": "Mild side effects", "exact": True},
+        {"op": "fill", "sel": "main textarea", "nth": 2, "value": "The lisinopril gave me a dry, tickly cough, so I stopped taking it about two months ago. The cough went away after that."},
+    ],
+}
+VITALS = [("BP Systolic", "142"), ("BP Diastolic", "90"), ("Heart Rate", "78"), ("Weight", "92.4"), ("Waist", "102")]
+ACK_EXT = "https://spectricom.com/fhir/StructureDefinition/avs-acknowledge-state"
+RELEASED_EXT = "urn:spectricom:ext:released-to-patient"
+
+
+class StepFail(Exception):
+    pass
+
+
+def t1_config(overrides: Optional[dict] = None) -> dict:
+    cfg = dict(T1_DEFAULTS)
+    cfg.update(overrides or {})
+    for k, v in list(cfg.items()):
+        if isinstance(v, str) and v.startswith("~/"):
+            cfg[k] = str(pr.HOME / v[2:])
+    return cfg
+
+
+def env_file(path: str) -> dict:
+    d = {}
+    try:
+        for ln in Path(path).read_text(encoding="utf-8").splitlines():
+            if "=" in ln and not ln.lstrip().startswith("#"):
+                k, v = ln.strip().split("=", 1)
+                d[k] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return d
+
+
+# ── the pilot's FHIR, read through its admin client (GET only, but for the token) ─────────────────────────────
+
+class Fhir:
+    def __init__(self, cfg: dict):
+        self.base = cfg["medplum"]
+        e = env_file(cfg["p2_env"])
+        self._cid, self._sec = e.get("P2_ADMIN_CLIENT_ID", ""), e.get("P2_ADMIN_CLIENT_SECRET", "")
+        self._tok, self._at = None, 0.0
+
+    def token(self) -> str:
+        if self._tok and time.time() - self._at < 1200:
+            return self._tok
+        if not self._cid or not self._sec:
+            raise StepFail("no pilot admin client in the p2 env file (P2_ADMIN_CLIENT_ID / _SECRET)")
+        body = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self._cid,
+                                       "client_secret": self._sec}).encode()
+        with urllib.request.urlopen(urllib.request.Request(self.base + "oauth2/token", data=body), timeout=20) as r:
+            self._tok, self._at = json.load(r)["access_token"], time.time()
+        return self._tok
+
+    def get(self, path: str) -> dict:
+        req = urllib.request.Request(self.base + "fhir/R4/" + path, headers={"Authorization": "Bearer " + self.token()})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            raise StepFail(f"GET {path.split('?')[0]} → HTTP {e.code}")
+
+    def search(self, rtype: str, **params) -> list:
+        # based_on → based-on, part_of → part-of; _sort / _count / _tag keep their leading underscore
+        q = urllib.parse.urlencode({(k if k.startswith("_") else k.replace("_", "-")): v for k, v in params.items()})
+        b = self.get(f"{rtype}?{q}")
+        return [e["resource"] for e in b.get("entry", []) if "resource" in e]
+
+
+# ── the browser driver ────────────────────────────────────────────────────────────────────────────────────────
+
+def synth_pw(cfg: dict, host: pr.Host) -> str:
+    """The E1 synthetic password, from the T2 driver unit's environment (else the probe script); never printed."""
+    r = host.run(["systemctl", "--user", "show", cfg["synth_pw_unit"], "-p", "Environment", "--value"])
+    for tok in shlex.split(r.stdout or ""):
+        if tok.startswith("SYNTH_PW="):
+            return tok.split("=", 1)[1]
+    m = re.search(r"SYNTH_PW=(\S+)", Path(cfg["synth_pw_fallback"]).read_text(encoding="utf-8")
+                  if Path(cfg["synth_pw_fallback"]).is_file() else "")
+    return m.group(1) if m else ""
+
+
+class Ui:
+    def __init__(self, cfg: dict, rcfg: dict, tree: Path, host: pr.Host, log_path: Path):
+        self.cfg, self.rcfg, self.tree, self.host, self.log_path = cfg, rcfg, tree, host, log_path
+        self.proc = None
+        self.url = f"http://127.0.0.1:{cfg['driver_port']}/"
+
+    def start(self) -> None:
+        pw = synth_pw(self.cfg, self.host)
+        if not pw:
+            raise StepFail("no E1 synth password found (T2 driver unit env / probe script) — cannot sign in")
+        play = self.tree / "node_modules" / "@playwright" / "test" / "index.mjs"
+        if not play.is_file():
+            raise StepFail(f"{play} missing — the pilot tree has no playwright")
+        env = pr.node_env(self.rcfg, {"SYNTH_PW": pw, "T1_PLAYWRIGHT": str(play), "T1_APP": self.rcfg["app_url"],
+                                      "T1_PORT": str(self.cfg["driver_port"]), "T1_VIEWPORT": str(self.cfg["viewport"])})
+        out = open(self.log_path, "a", encoding="utf-8")
+        self.proc = subprocess.Popen(["nice", "-n", "10", "node", str(Path(__file__).resolve().parent /
+                                                                          "pilot_t1_driver.mjs")],
+                                     env=env, stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+        for _ in range(60):
+            if self.proc.poll() is not None:
+                raise StepFail(f"the driver exited {self.proc.returncode} (log {self.log_path})")
+            try:
+                self.op({"op": "errors"}, timeout=5)
+                return
+            except Exception:
+                time.sleep(1)
+        raise StepFail("the driver did not answer within 60 s")
+
+    def op(self, cmd: dict, timeout: int = 600) -> dict:
+        req = urllib.request.Request(self.url, data=json.dumps(cmd).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGTERM)   # its own process group (start_new_session) — never a pattern
+                self.proc.wait(timeout=20)
+            except (OSError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+
+# ── the journey ───────────────────────────────────────────────────────────────────────────────────────────────
+
+class Journey:
+    def __init__(self, cfg: dict, rcfg: dict, sha: str, ui, fhir, host: pr.Host, log, tree: Path, clock=None):
+        self.cfg, self.rcfg, self.sha, self.ui, self.fhir, self.host, self.log = cfg, rcfg, sha, ui, fhir, host, log
+        self.tree, self.clock = tree, clock or time.monotonic
+        self.ctx = {}
+        self.ev = {}       # this step's evidence (resource ids)
+
+    # helpers
+    def do(self, cmd: dict, optional: bool = False) -> dict:
+        r = self.ui.op(cmd)
+        if r.get("error") and not optional:
+            raise StepFail(f"UI {cmd.get('op')} {cmd.get('text') or cmd.get('label') or cmd.get('sel') or cmd.get('path') or ''}"
+                           f": {str(r['error'])[:220]}")
+        return r
+
+    def login(self, who: str) -> None:
+        email = {"member": self.ctx.get("email"), "clinician": self.cfg["clinician_email"],
+                 "ma": self.cfg["ma_email"]}[who]
+        self.do({"op": "newctx"})
+        r = self.do({"op": "uilogin", "path": "/portal/signin" if who == "member" else "/signin", "email": email})
+        if "signin" in str(r.get("url", "")):
+            raise StepFail(f"{who} sign-in did not leave the sign-in page ({r.get('url')})")
+
+    def poll(self, what: str, fn, wait_s: int):
+        end = self.clock() + wait_s
+        while True:
+            got = fn()
+            if got:
+                return got
+            if self.clock() >= end:
+                raise StepFail(f"read-back: {what} not found within {wait_s} s")
+            self.host.sleep(self.cfg["poll_s"])
+
+    def read(self, ref: str) -> dict:
+        res = self.fhir.get(ref)
+        if res.get("resourceType") + "/" + res.get("id", "") != ref:
+            raise StepFail(f"read-back: {ref} came back as {res.get('resourceType')}/{res.get('id')}")
+        if ref not in self.ev.setdefault("read", []):
+            self.ev["read"].append(ref)
+        return res
+
+    def since(self, res: dict) -> bool:
+        return str((res.get("meta") or {}).get("lastUpdated", "")) >= self.ctx["since"]
+
+    @property
+    def pid(self) -> str:
+        return self.ctx["patient"]
+
+    # 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def twin(self) -> None:
+        for bad in self.cfg["refused_owner_ids"]:
+            if bad in self.cfg["owner"] or bad in self.cfg["journey_practice_owner"]:
+                raise StepFail(f"owner {bad}… is refused (never Dr K's live account)")
+        st = pr.read_json(pr.state_path())
+        seq = int(st.get("t1_seq") or 0)
+        for k in range(len(GIVENS) * len(FAMILIES)):
+            i = seq + k
+            given, family = GIVENS[i % len(GIVENS)], FAMILIES[(i // len(GIVENS)) % len(FAMILIES)]
+            if not self.fhir.search("Patient", given=given, family=family, _count="1"):
+                break
+        else:
+            raise StepFail("every twin name is taken on the pilot")
+        st["t1_seq"] = i + 1
+        pr.write_json(pr.state_path(), st)
+        if any(n in (given, family) for n in self.cfg["refused_names"]):
+            raise StepFail(f"refused twin name {given} {family}")
+        stamp = datetime.now().strftime("%Y%m%d%H%M")
+        self.ctx.update(given=given, family=family,
+                        email=f"t1.{given}.{family}.{stamp}-pilot@patient.spectricom.local".lower())
+        t = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        common = ["--profile", self.cfg["profile"], "--stage", "history", "--t", t, "--at", "12:00",
+                  "--owner", self.cfg["owner"], "--lane", self.cfg["lane"], "--run-tag", self.cfg["run_tag"],
+                  "--given", given, "--family", family]
+        out = self.cli(["plan", *common], self.cfg["seed_env"])
+        if "0 violations" not in out or any(n in out for n in self.cfg["refused_names"]):
+            raise StepFail("plan: not 0 violations, or it names a refused name — nothing seeded")
+        out = self.cli(["seed", *common], self.cfg["seed_env"])
+        m = re.search(rf"\b({re.escape(self.cfg['run_tag'])}-\d+)\b", out)
+        p = re.search(r"Patient/([0-9a-f-]{36})", out)
+        if not m or not p or "0 violations" not in out:
+            raise StepFail("seed: no run id / Patient id, or invariants not 0 violations")
+        self.ctx.update(run=m.group(1), patient=p.group(1))
+        self.ev["run"] = m.group(1)
+        with tempfile.TemporaryDirectory(prefix="t1-") as td:
+            os.chmod(td, 0o700)
+            e = env_file(self.cfg["p2_env"])
+            af = Path(td) / "admin.env"
+            af.write_text(f"MEDPLUM_BASE_URL={self.cfg['medplum']}\nMEDPLUM_CLIENT_ID={e.get('P2_ADMIN_CLIENT_ID', '')}\n"
+                          f"MEDPLUM_CLIENT_SECRET={e.get('P2_ADMIN_CLIENT_SECRET', '')}\n"
+                          f"JOURNEY_PRACTICE_OWNER={self.cfg['journey_practice_owner']}\n")
+            os.chmod(af, 0o600)
+            out = self.cli(["member", "--run", self.ctx["run"], "--email", self.ctx["email"], "--apply"], str(af))
+        u = re.findall(r"User/([0-9a-f-]{36})", out)
+        if not u:
+            raise StepFail("member: no User id in the invite's output")
+        self.ctx["user"] = u[-1]
+        self.pw_copy(self.ctx["user"])
+        pat = self.read(f"Patient/{self.pid}")
+        name = (pat.get("name") or [{}])[0]
+        if name.get("family") != family or given not in (name.get("given") or []):
+            raise StepFail(f"read-back: Patient/{self.pid} is not {given} {family}")
+        if not any(t.get("code") == self.ctx["run"] for t in (pat.get("meta") or {}).get("tag") or []):
+            raise StepFail(f"read-back: Patient/{self.pid} does not carry the run tag {self.ctx['run']}")
+        self.ev.update(patient=f"Patient/{self.pid}", user=f"User/{self.ctx['user']}", email=self.ctx["email"])
+
+    def cli(self, args: list, envf: str) -> str:
+        r = self.host.run(["npx", "--no-install", "tsx", f"--env-file={envf}", "sit/journey/l-enrol/cli.ts", *args],
+                          cwd=str(self.tree), env=pr.node_env(self.rcfg), timeout=900)
+        out = r.stdout or ""
+        safe = "\n".join(ln for ln in out.splitlines() if not re.search(r"secret|password|token", ln, re.I))
+        self.log(f"t1: l-enrol {args[0]} exit {r.returncode}: " + " | ".join(safe.splitlines()[-4:])[:400])
+        if r.returncode != 0:
+            raise StepFail(f"journey:l-enrol {args[0]} exit {r.returncode}")
+        return out
+
+    def pw_copy(self, user: str) -> None:
+        if not re.fullmatch(r"[0-9a-f-]{36}", user):
+            raise StepFail(f"bad User id {user!r}")
+        psql, proj = self.cfg["psql"], self.rcfg["project"]
+        r = self.host.run([*psql, "-c", f"select \"projectId\" from \"User\" where id='{user}';"])
+        if (r.stdout or "").strip() != proj:
+            raise StepFail(f"User/{user} is not a pilot-project user — no password written")
+        bk = pr.work_dir() / "pwbak"
+        bk.mkdir(parents=True, exist_ok=True)
+        os.chmod(bk, 0o700)
+        r = self.host.run([*psql, "-c", f"select content from \"User\" where id='{user}';"])
+        (bk / f"user-{user}.json").write_text(r.stdout or "")
+        os.chmod(bk / f"user-{user}.json", 0o600)
+        src = self.cfg["pw_source_user"]
+        self.host.run([*psql, "-c", "update \"User\" u set content = jsonb_set(u.content::jsonb, '{passwordHash}', "
+                                    f"to_jsonb(s.content::jsonb->>'passwordHash'))::text from \"User\" s "
+                                    f"where s.id='{src}' and u.id='{user}';"])
+        r = self.host.run([*psql, "-c", "select (u.content::jsonb->>'passwordHash') = (s.content::jsonb->>'passwordHash') "
+                                        f"from \"User\" u, \"User\" s where s.id='{src}' and u.id='{user}';"])
+        if (r.stdout or "").strip() != "t":
+            raise StepFail("the synth password hash did not land on the twin's User")
+        self.ev["password"] = "E1 synth hash copied (verified equal; never printed)"
+
+    # 1 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def request(self) -> None:
+        self.login("member")
+        self.do({"op": "clicktext", "text": "Skip", "exact": True}, optional=True)
+        self.do({"op": "goto", "path": "/portal/longevity-plan", "ms": 4000})
+        self.do({"op": "click", "text": "Ask to join the Longevity programme", "ms": 4000})
+        self.do({"op": "fill", "sel": "main textarea", "value": REQUEST_TEXT})
+        self.do({"op": "click", "text": "Send", "exact": True, "ms": 5000})
+        self.readback_request()
+
+    def readback_request(self) -> None:
+        def find():
+            for c in self.fhir.search("Communication", subject=f"Patient/{self.pid}", _sort="-_lastUpdated", _count="20"):
+                body = " ".join(p.get("contentString", "") for p in c.get("payload") or [])
+                if self.since(c) and not c.get("partOf") and "join the Longevity programme" in body:
+                    return c
+        c = self.poll("the member's join request (Communication)", find, 60)
+        self.ctx["req"] = c["id"]
+        self.read(f"Communication/{c['id']}")
+        self.ev["request"] = f"Communication/{c['id']}"
+
+    # 2 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def booking(self) -> None:
+        req = self.ctx["req"]
+        task = self.poll("the daemon's schedule Task (based-on the request)",
+                         lambda: (self.fhir.search("Task", based_on=f"Communication/{req}") or [None])[0],
+                         self.cfg["task_wait_s"])
+        self.ctx["task"] = task["id"]
+        self.login("clinician")
+        self.do({"op": "goto", "path": f"/Inbox/{task['id']}", "ms": 5000})
+        self.do({"op": "click", "text": "Approve & send times", "ms": 6000})
+        times = self.poll("the proposed times (Communication part-of the request)", lambda: self._reply("Tap a time"), 120)
+        m = re.search(r"1\)\s*(.+?)(?:\s{2,}|\s+2\)|\n|$)", " ".join(p.get("contentString", "") for p in times.get("payload") or []))
+        if not m:
+            raise StepFail("read-back: the proposed-times message lists no first time")
+        first = m.group(1).strip()
+        self.ev["times"] = f"Communication/{times['id']}"
+        self.login("member")
+        self.do({"op": "goto", "path": f"/portal/messages/{req}", "ms": 5000})
+        self.do({"op": "click", "text": first, "exact": True, "ms": 6000})
+        pick = self.poll(f"the member's pick ({first})", lambda: self._reply(f"I'd like {first}"), 120)
+        self.ev["pick"] = f"Communication/{pick['id']}"
+        self.poll("the schedule Task updated with the member's pick",
+                  lambda: "patient chose" in str(self.read(f"Task/{task['id']}").get("description", "")),
+                  self.cfg["task_wait_s"])
+        self.login("clinician")
+        self.do({"op": "goto", "path": f"/Inbox/{task['id']}", "ms": 5000})
+        self.do({"op": "select", "sel": "main select", "value": {"label": "Longevity initial consultation"}})
+        self.do({"op": "click", "text": "Approve & book", "ms": 8000})
+
+        def appt():
+            for a in self.fhir.search("Appointment", patient=f"Patient/{self.pid}", _sort="-_lastUpdated", _count="5"):
+                codes = [c.get("code") for c in ((a.get("appointmentType") or {}).get("coding") or [])]
+                if self.since(a) and "longevity-initial" in codes and a.get("status") == "booked":
+                    return a
+        a = self.poll("the booked Longevity initial Appointment", appt, 120)
+        self.ctx["appt"] = a["id"]
+        self.read(f"Appointment/{a['id']}")
+        t = self.read(f"Task/{task['id']}")
+        if t.get("status") != "completed":
+            raise StepFail(f"read-back: Task/{task['id']} is {t.get('status')}, not completed, after Approve & book")
+        self.ev.update(task=f"Task/{task['id']}", appointment=f"Appointment/{a['id']}", slot=first)
+
+    def _reply(self, needle: str):
+        for c in self.fhir.search("Communication", part_of=f"Communication/{self.ctx['req']}", _sort="-_lastUpdated",
+                                  _count="20"):
+            if needle in " ".join(p.get("contentString", "") for p in c.get("payload") or []):
+                return c
+
+    # 3 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def intake(self) -> None:
+        self.login("member")
+        for title, ops in FORMS.items():
+            self.do({"op": "goto", "path": "/portal/forms", "ms": 5000})
+            self.do({"op": "clicktext", "text": title, "exact": True, "ms": 5000})
+            for o in ops:
+                self.do(o)
+            self.do({"op": "wait", "ms": 2500})
+            self.do({"op": "click", "text": "Submit form", "ms": 6000})
+        self.readback_intake()
+
+    def readback_intake(self) -> None:
+        def three():
+            got = [q for q in self.fhir.search("QuestionnaireResponse", subject=f"Patient/{self.pid}",
+                                               _sort="-_lastUpdated", _count="20")
+                   if self.since(q) and q.get("status") == "completed"]
+            return got if len(got) >= 3 else None
+        qrs = self.poll("3 completed intake QuestionnaireResponses", three, 60)
+        for q in qrs[:3]:
+            self.read(f"QuestionnaireResponse/{q['id']}")
+        self.ev["intake"] = [f"QuestionnaireResponse/{q['id']}" for q in qrs[:3]]
+
+    # 4 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def find_encounter(self) -> None:
+        def enc():
+            for e in self.fhir.search("Encounter", patient=f"Patient/{self.pid}", _sort="-_lastUpdated", _count="10"):
+                codes = [c.get("code") for t in e.get("type") or [] for c in t.get("coding") or []]
+                appts = [a.get("reference") for a in e.get("appointment") or []]
+                if f"Appointment/{self.ctx.get('appt')}" in appts or (self.since(e) and "longevity-initial" in codes):
+                    return e
+        e = self.poll("the visit's Encounter", enc, 60)
+        self.ctx["enc"] = e["id"]
+
+    def rooming(self) -> None:
+        self.find_encounter()
+        self.login("ma")
+        self.do({"op": "goto", "path": f"/Patient/{self.pid}/Encounter/{self.ctx['enc']}/previsit", "ms": 6000})
+        for label, value in VITALS:
+            self.do({"op": "fill", "label": label, "value": value})
+        self.do({"op": "click", "text": "Save vitals", "ms": 5000})
+        self.do({"op": "select", "sel": "main select", "value": "not-taking"})
+        self.do({"op": "click", "sel": "[data-testid=actual-use-save]", "ms": 4000})
+        self.do({"op": "click", "text": "Ready for provider", "exact": True, "ms": 5000})
+        self.readback_rooming()
+
+    def readback_rooming(self) -> None:
+        enc = self.ctx["enc"]
+        for code, want in (("8480-6", 142), ("8462-4", 90)):
+            obs = self.poll(f"vital {code} on Encounter/{enc}", lambda c=code: (self.fhir.search(
+                "Observation", encounter=f"Encounter/{enc}", code=c, _sort="-_lastUpdated") or [None])[0], 60)
+            o = self.read(f"Observation/{obs['id']}")
+            val = (o.get("valueQuantity") or {}).get("value")
+            if val is None:
+                val = next(((c.get("valueQuantity") or {}).get("value") for c in o.get("component") or []
+                            if code in str(c.get("code"))), None)
+            if val is None or float(val) != want:
+                raise StepFail(f"read-back: Observation/{obs['id']} ({code}) is {val}, want {want}")
+            self.ev.setdefault("vitals", []).append(f"Observation/{obs['id']}")
+        self.read(f"Encounter/{enc}")
+        self.ev["encounter"] = f"Encounter/{enc}"
+
+    # 5 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def visit(self) -> None:
+        notes = (Path(__file__).resolve().parent / "pilot_t1_notes.txt").read_text(encoding="utf-8")
+        notes = notes.replace("{given}", self.ctx.get("given", "there")).replace("{family}", self.ctx.get("family", ""))
+        enc = self.ctx["enc"]
+        self.login("clinician")
+        self.do({"op": "goto", "path": f"/Patient/{self.pid}/Encounter/{enc}/previsit", "ms": 6000})
+        self.do({"op": "click", "text": "Start visit →", "ms": 7000})
+        self.do({"op": "click", "text": "SCRIBE NOTES", "ms": 2500})
+        self.do({"op": "fill", "sel": 'textarea[placeholder^="Paste or type visit notes"]', "value": notes})
+        self.do({"op": "wait", "ms": 5000})
+        self.do({"op": "reload", "ms": 7000})
+        self.do({"op": "click", "text": "SCRIBE NOTES", "ms": 2500}, optional=True)
+        self.do({"op": "click", "text": "Draft whole note from visit notes", "exact": True, "timeout": 15000, "ms": 20000})
+        self.do({"op": "waittext", "text": "Drafted", "ms": self.cfg["draft_wait_s"] * 1000})
+        self.do({"op": "decide", "rules": [["Lisinopril", "discontinue"]], "otherwise": "keep"})
+        self.do({"op": "click", "text": "Complete reconciliation", "exact": True, "ms": 6000})
+        self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
+        self.readback_visit()
+
+    def readback_visit(self) -> None:
+        enc = self.ctx["enc"]
+        drafts = [d for d in self.fhir.search("DocumentReference", subject=f"Patient/{self.pid}", type="encounter-draft-v2",
+                                              _sort="-_lastUpdated", _count="5")
+                  if any(t.get("code") == f"encounter-{enc}" for t in (d.get("meta") or {}).get("tag") or [])]
+        if not drafts:
+            raise StepFail(f"read-back: no encounter-draft-v2 DocumentReference for Encounter/{enc}")
+        self.read(f"DocumentReference/{drafts[0]['id']}")
+        comps = self.fhir.search("Composition", encounter=f"Encounter/{enc}", _sort="-_lastUpdated")
+        if not comps:
+            raise StepFail(f"read-back: no Composition for Encounter/{enc}")
+        self.read(f"Composition/{comps[0]['id']}")
+        self.ev.update(draft=f"DocumentReference/{drafts[0]['id']}", composition=f"Composition/{comps[0]['id']}")
+
+    # 6 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def sign(self) -> None:
+        attest = "I have reviewed and attest to the AI-assisted content in this note"
+        self.do({"op": "clicktext", "text": "Answer the Longevity programme question", "ms": 3000}, optional=True)
+        self.do({"op": "check", "label": "Enrol", "exact": True})
+        self.do({"op": "check", "label": attest, "exact": True})
+        r = self.do({"op": "click", "text": "AI lines still need Confirm", "ms": 5000}, optional=True)
+        if not r.get("error"):
+            loop = self.do({"op": "confirmloop"})
+            self.ev["ai_lines"] = f"{loop.get('pressed', 0)} pressed (Confirm, then Remove, then Dismiss)"
+            self.do({"op": "wait", "ms": 3000})
+            self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
+            self.do({"op": "check", "label": "Enrol", "exact": True})
+            self.do({"op": "check", "label": attest, "exact": True})
+        self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
+        self.readback_sign()
+
+    def readback_sign(self) -> None:
+        enc = self.ctx["enc"]
+        fin = self.poll(f"a final Composition for Encounter/{enc}", lambda: (self.fhir.search(
+            "Composition", encounter=f"Encounter/{enc}", status="final", _sort="-_lastUpdated") or [None])[0], 60)
+        self.read(f"Composition/{fin['id']}")
+        e = self.read(f"Encounter/{enc}")
+        if e.get("status") != "finished":
+            raise StepFail(f"read-back: Encounter/{enc} is {e.get('status')}, not finished, after Sign and submit")
+        enrol = self.poll("the Longevity enrolment Task", lambda: (self.fhir.search(
+            "Task", patient=f"Patient/{self.pid}", _tag="longevity-enrolment") or [None])[0], 60)
+        self.ctx["enrol_task"] = enrol["id"]
+        self.read(f"Task/{enrol['id']}")
+        self.ev.update(signed=f"Composition/{fin['id']}", enrolment=f"Task/{enrol['id']}")
+
+    # 7 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def baseline(self) -> None:
+        self.do({"op": "click", "text": "Review and assign ▸", "exact": True, "ms": 6000})
+        self.do({"op": "click", "text": "Assign plan", "exact": True, "timeout": 15000, "ms": 10000})
+        self.readback_baseline()
+
+    def readback_baseline(self) -> None:
+        cp = self.poll("the active Longevity CarePlan", lambda: next((c for c in self.fhir.search(
+            "CarePlan", subject=f"Patient/{self.pid}", category="longevity", _sort="-_lastUpdated")
+            if c.get("status") == "active"), None), 60)
+        self.read(f"CarePlan/{cp['id']}")
+        t = self.read(f"Task/{self.ctx['enrol_task']}")
+        if t.get("status") != "completed":
+            raise StepFail(f"read-back: enrolment Task/{t.get('id')} is {t.get('status')}, not completed")
+        srs = self.fhir.search("ServiceRequest", based_on=f"CarePlan/{cp['id']}")
+        if not srs:
+            raise StepFail(f"read-back: no baseline ServiceRequest based on CarePlan/{cp['id']}")
+        self.ev.update(careplan=f"CarePlan/{cp['id']}", baseline_orders=len(srs))
+
+    # 8 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def release(self) -> None:
+        self.do({"op": "click", "text": "Release summary ▸", "exact": True, "ms": 6000})
+        self.do({"op": "click", "text": "Release to patient", "exact": True, "ms": 5000})
+        self.readback_release()
+
+    def readback_release(self) -> None:
+        enc = self.ctx["enc"]
+
+        def avs():
+            for d in self.fhir.search("DocumentReference", subject=f"Patient/{self.pid}", type="18842-5",
+                                      _sort="-_lastUpdated", _count="10"):
+                encs = [x.get("reference") for x in ((d.get("context") or {}).get("encounter") or [])]
+                rel = any(x.get("url") == RELEASED_EXT and x.get("valueBoolean") for x in d.get("extension") or [])
+                if f"Encounter/{enc}" in encs and rel:
+                    return d
+        d = self.poll(f"the released visit summary for Encounter/{enc}", avs, 60)
+        self.ctx["avs"] = d["id"]
+        self.read(f"DocumentReference/{d['id']}")
+        self.ev["summary"] = f"DocumentReference/{d['id']}"
+
+    # 9 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def ack(self) -> None:
+        self.login("member")
+        self.do({"op": "clicktext", "text": "Skip", "exact": True}, optional=True)
+        self.do({"op": "goto", "path": "/portal/avs", "ms": 5000})
+        self.do({"op": "clicktext", "text": "Read summary", "exact": True, "nth": 0, "ms": 5000})
+        self.do({"op": "click", "text": "Acknowledge", "exact": True, "nth": 0, "ms": 5000})
+        self.readback_ack()
+
+    def readback_ack(self) -> None:
+        ref = f"DocumentReference/{self.ctx['avs']}"
+
+        def acked():
+            d = self.read(ref)
+            return any(x.get("url") == ACK_EXT and x.get("valueCode") == "acknowledged" for x in d.get("extension") or [])
+        self.poll(f"{ref} acknowledged", acked, 60)
+        self.ev["acknowledged"] = ref
+
+
+def run_journey(cfg: dict, rcfg: dict, sha: str, log, ui=None, fhir=None, host: Optional[pr.Host] = None,
+                clock=None, steps=None) -> dict:
+    """Walk the journey; return {outcome, passed, total, steps:[{name, outcome, evidence|error}], report, summary}."""
+    host = host or pr.Host()
+    started, t0 = datetime.now(), time.monotonic()
+    stamp = started.strftime("%Y%m%d-%H%M%S")
+    pr.work_dir().mkdir(parents=True, exist_ok=True)
+    tree = pr.tree_of(rcfg, sha)
+    fhir = fhir or Fhir(cfg)
+    ui = ui or Ui(cfg, rcfg, tree, host, pr.work_dir() / f"t1-{stamp}.driver.log")
+    j = Journey(cfg, rcfg, sha, ui, fhir, host, log, tree, clock)
+    j.ctx["since"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    results, failed = [], None
+    names = steps or STEPS
+    try:
+        ui.start()
+    except Exception as e:
+        failed = f"driver: {e}"
+    for name in names:
+        if failed:
+            results.append({"name": name, "outcome": "SKIPPED"})
+            continue
+        j.ev = {}
+        try:
+            getattr(j, name)()
+            results.append({"name": name, "outcome": "PASS", "evidence": j.ev})
+            log(f"t1: {name} PASS — {json.dumps(j.ev)[:300]}")
+        except Exception as e:   # a StepFail, a driver timeout or an HTTP error: the step FAILS with its words
+            failed = f"{name}: {e}"
+            results.append({"name": name, "outcome": "FAIL", "error": str(e)[:500], "evidence": j.ev})
+            log(f"t1: {name} FAIL — {str(e)[:300]}")
+    ui.stop()
+    passed = sum(r["outcome"] == "PASS" for r in results)
+    outcome = "PASS" if passed == len(names) else ("ERROR" if failed and failed.startswith("driver:") else "FAIL")
+    mins = (time.monotonic() - t0) / 60
+    twin = j.ctx.get("patient")
+    summary = (f"T1 {outcome} {passed}/{len(names)} steps · pilot {sha[:8]} · {cfg['viewport']} px"
+               + (f" · twin Patient/{twin[:8]}" if twin else "") + f" · {mins:.0f} min"
+               + (f" · first FAIL {failed[:160]}" if failed else ""))
+    res = {"outcome": outcome, "passed": passed, "total": len(names), "sha": sha, "started_at": started.isoformat(
+        timespec="seconds"), "minutes": round(mins, 1), "steps": results, "twin": twin, "summary": summary}
+    jp, mp = pr.work_dir() / f"t1-{stamp}.json", pr.work_dir() / f"t1-{stamp}.md"
+    res["report"] = str(mp)
+    pr.write_json(jp, res)
+    lines = [f"# Pilot T1 journey — {outcome}", "", f"- {summary}", f"- started {res['started_at']} · build {sha}",
+             f"- JSON: {jp}", "", "| # | step | result | evidence (read back by id) / error |", "|---|---|---|---|"]
+    for i, r in enumerate(results):
+        what = r.get("error") or json.dumps(r.get("evidence") or {}, ensure_ascii=False)
+        lines.append(f"| {i} | {r['name']} | {r['outcome']} | {what.replace('|', '/')[:400]} |")
+    mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    log(summary)
+    return res
+
+
+def main(argv: list) -> int:
+    p = argparse.ArgumentParser(prog="pilot_t1.py")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("run").add_argument("--sha")
+    sub.add_parser("check")
+    rb = sub.add_parser("readback")
+    rb.add_argument("--patient", required=True)
+    rb.add_argument("--since", required=True)
+    args = p.parse_args(argv)
+    rcfg, cfg, host = pr.config(), t1_config(), pr.Host()
+    log = pr.Log(host, os.environ.get("PILOT_REFRESH_LOG"))
+    if args.cmd == "run":
+        bl = pr.blockers(rcfg, host)
+        if bl:
+            for b in bl:
+                log(f"t1: guard — {b}")
+            return pr.EXIT_GUARD
+        sha = args.sha or pr.current_sha(rcfg)
+        return 0 if run_journey(cfg, rcfg, sha, log)["outcome"] == "PASS" else 1
+    if args.cmd == "check":
+        sha = pr.current_sha(rcfg)
+        ui = Ui(cfg, rcfg, pr.tree_of(rcfg, sha), host, pr.work_dir() / "t1-check.driver.log")
+        pr.work_dir().mkdir(parents=True, exist_ok=True)
+        ok = True
+        try:
+            Fhir(cfg).token()
+            log("t1 check: pilot admin token OK (value not printed)")
+            ui.start()
+            ui.op({"op": "newctx"})
+            r = ui.op({"op": "goto", "path": "/signin", "ms": 3000})
+            t = ui.op({"op": "text", "max": 200})
+            log(f"t1 check: driver up at {cfg['viewport']} px; {r.get('url')} renders {len(t.get('text', ''))} chars")
+        except Exception as e:
+            ok = False
+            log(f"t1 check: FAIL — {e}")
+        finally:
+            ui.stop()
+        return 0 if ok else 1
+    if args.cmd == "readback":
+        j = Journey(cfg, rcfg, pr.current_sha(rcfg) or "?", None, Fhir(cfg), host, log, Path("."))
+        j.ctx.update(patient=args.patient, since=args.since)
+        ok = True
+        for name, fn in (("request", j.readback_request), ("booking", lambda: (
+                j.ctx.update(task=None), _booking_readback(j))), ("intake", j.readback_intake),
+                ("rooming", lambda: (j.find_encounter(), j.readback_rooming())), ("visit", j.readback_visit),
+                ("sign", j.readback_sign), ("baseline", j.readback_baseline), ("release", j.readback_release),
+                ("ack", j.readback_ack)):
+            j.ev = {}
+            try:
+                fn()
+                log(f"readback {name}: PASS {json.dumps(j.ev)[:260]}")
+            except Exception as e:
+                ok = False
+                log(f"readback {name}: FAIL {e}")
+        return 0 if ok else 1
+    return 2
+
+
+def _booking_readback(j: Journey) -> None:
+    """Read-only twin of step 2's read-backs: the Task on the request, the booked (or since fulfilled) Appointment."""
+    t = (j.fhir.search("Task", based_on=f"Communication/{j.ctx['req']}") or [None])[0]
+    if not t:
+        raise StepFail("no Task based on the request")
+    j.read(f"Task/{t['id']}")
+    a = next((a for a in j.fhir.search("Appointment", patient=f"Patient/{j.pid}", _sort="-_lastUpdated")
+              if "longevity-initial" in str(a.get("appointmentType"))), None)
+    if not a:
+        raise StepFail("no Longevity initial Appointment")
+    j.ctx["appt"] = a["id"]
+    j.read(f"Appointment/{a['id']}")
+    j.ev.update(task=f"Task/{t['id']}", appointment=f"Appointment/{a['id']} ({a.get('status')})")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

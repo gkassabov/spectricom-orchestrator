@@ -62,8 +62,9 @@ DEFAULTS = {
     "bff_url": "http://localhost:8116",
     "heavy_lock": "~/_eos/s7core59/heavy.lock",
     "node_bin": "~/.nvm/versions/node/v22.22.1/bin",
-    # a tester FREEZE: the review-copy marker (rule #24, L-112) and a pilot-only one — either stands the refresh down
-    "freeze_markers": ["~/scp-review/FREEZE", "~/scp-review/FREEZE-PILOT"],
+    # a tester FREEZE of the pilot (Gemma 2026-12-07: ONLY the pilot's own marker — ~/scp-review/FREEZE protects Dr K's
+    # :3002 review stack, which the refresh never touches)
+    "freeze_markers": ["~/scp-review/FREEZE-PILOT"],
     "forbidden": [":3002", ":8112", "=3002", "=8112", ":3004", ":8114", "824403cc", "ab0def82", "Vance"],
     "unit_prefix": "spectricom-pilot-",
     "project": "fac84705-a345-4d61-91fb-4cea7cc4b2b5",
@@ -566,10 +567,17 @@ def rollback(cfg: dict, host: Host, log: Log) -> tuple:
     return ok, words
 
 
-# ── post-switch checks (the scripted T1 journey arrives with PILOT-T1-JOURNEY-1) ────────────────────────────
+# ── post-switch checks: [PILOT-T1-JOURNEY-1] the scripted T1 journey on the refreshed pilot ──────────────────
 
 def post_switch_checks(cfg: dict, host: Host, sha: str, args, log: Log) -> dict:
-    return {"outcome": "NOT RUN", "summary": "no post-switch check yet"}
+    """scripts/pilot_t1.py's journey at 1008 px on the build just switched to. Anything but PASS (FAIL, ERROR, an
+    exception) makes `run` roll the pilot back to the build it replaced."""
+    try:
+        import pilot_t1
+        return pilot_t1.run_journey(pilot_t1.t1_config(), cfg, sha, log, host=host)
+    except Exception as e:
+        log(f"run: T1 could not run — {type(e).__name__}: {str(e)[:200]}")
+        return {"outcome": "ERROR", "summary": f"T1 ERROR ({type(e).__name__}: {str(e)[:120]})"}
 
 
 # ── run ────────────────────────────────────────────────────────────────────────────────────────────────────

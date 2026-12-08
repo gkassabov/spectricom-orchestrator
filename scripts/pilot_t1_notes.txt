@@ -1,0 +1,153 @@
+Clinician: {given}, come on in. Have a seat. Good to see you.
+Patient: Thanks. Good to see you too. It's been a while.
+Clinician: It has. Joanna got you all checked in?
+Patient: She did. She was very thorough. She had me squeeze that grip thing.
+Clinician: Good, we'll come back to all of that. So, I saw your message. You want to talk about the Longevity programme.
+Patient: Yeah. Honestly I've been thinking about it for a while, but something happened that pushed me.
+Clinician: Tell me what happened.
+Patient: A good friend of mine, we've known each other since college, he had a heart attack about six weeks ago. He's 54.
+Clinician: I'm sorry. How is he doing?
+Patient: He's okay now. He had a stent put in, and he's doing cardiac rehab. But it was close. His wife called me from the hospital, and I just sat in my car in the parking lot for a while afterwards.
+Clinician: That's a frightening thing to go through, even from the outside.
+Patient: It was. And he's not someone you'd have picked, you know? He's not overweight, he plays tennis. And then I thought about my dad.
+Clinician: Your dad had his heart attack at 58, if I remember right.
+Patient: That's right, my dad had his heart attack at 58. He's still around, he's in his eighties now, but he's had a lot of heart problems since then.
+Clinician: And your mom has type 2 diabetes.
+Patient: Yes, my mom was diagnosed with type 2 diabetes at 61. She's on insulin now.
+Clinician: Okay. So between your friend and your family, you're thinking about your own risk.
+Patient: Exactly. I'm 52. I keep doing the math. My dad was 58. That's not that far away.
+Clinician: That's a completely reasonable thing to be thinking about. And the good news is that you're asking the question now, while there's a lot of room to do something about it.
+Patient: That's what I'm hoping.
+Clinician: Let me tell you a little about how the programme works, and then I want to go through a few things with you, because there are some things in your chart and on your forms I want to talk about.
+Patient: Sure.
+Clinician: The idea of the Longevity programme is that instead of waiting for something to go wrong, we measure where you are now, in more detail than a regular physical, and then we work on the things that matter most for you. It starts with a baseline. That's a broader set of blood tests than you usually get, some measurements like the ones Joanna did today, and a longer conversation like this one about your goals. Then we put together a plan, and we follow it over time with regular check-ins.
+Patient: What kind of tests?
+Clinician: Things that tell us more about your heart and metabolic risk, beyond the standard cholesterol panel. I'll go through the specifics with you on screen when we look at the plan together. It's not a fixed menu. It depends on what we find and what you want to work on.
+Patient: How often would I be coming in? Work is pretty full on right now.
+Clinician: That's part of what we set up together. Some of the check-ins can be messages or a quick call rather than a visit, and some things, like your blood pressure, you can track at home and send in. The point is that it fits around your life, not the other way round.
+Patient: That helps. I was picturing being here every other week.
+Clinician: No. And the first stretch is usually the busiest, while we get the baseline done and settle the plan. After that it tends to quieten down.
+Patient: Okay. That sounds like what I'm after.
+Clinician: Before we get there, let's talk about your medicines, because I noticed something on your form.
+Patient: The blood pressure pill.
+Clinician: Yes. You wrote that you stopped the lisinopril about two months ago.
+Patient: Yeah. I should have called. I stopped the lisinopril about two months ago because of a dry cough.
+Clinician: Tell me about the cough.
+Patient: It was this dry, tickly cough. Not a lot of it, but it would come on at night, and in meetings, which was embarrassing. At first I thought it was just a cold that wouldn't go away. Then I read online that it can be the blood pressure pill, so I stopped taking it to see.
+Clinician: And what happened to the cough?
+Patient: It went away. Took maybe two weeks, but it was gone.
+Clinician: That fits. A dry cough is a well-known side effect of that family of blood pressure medicines. It's not dangerous, but it's annoying, and you're right that it can go away once you stop it.
+Patient: So I wasn't imagining it.
+Clinician: You weren't imagining it. The thing is, you've been on it for about three years. You started it at your first visit with me, because your blood pressure was high. So when you stopped it, your blood pressure didn't have anything holding it down.
+Patient: I figured it might go up a bit.
+Clinician: It did. Your blood pressure today was 142 over 90.
+Patient: Is that bad?
+Clinician: It's higher than it's been since you started treatment. On the lisinopril you've been running about 126 to 130 over 80, which is where we want you. So 142 over 90 is a real change, and it lines up with when you stopped.
+Patient: Okay. I guess that makes sense.
+Clinician: Do you check it at home at all?
+Patient: I have a cuff at home. I haven't used it in, I don't know, a long time.
+Clinician: That's alright. It's something that could be useful, but we'll get to that. The important thing is that we don't leave your blood pressure untreated. There are other blood pressure medicines, in a different family, that work in a similar way and don't usually cause that cough. That's one of the options I want to go through with you today before you leave.
+Patient: I'd be open to that. I didn't stop because I didn't want to treat it. I just couldn't stand the cough.
+Clinician: That's completely fair, and that's exactly why I'd rather hear about it than have you keep taking something that makes you miserable.
+Patient: I should have just sent a message.
+Clinician: Next time, send a message. That's what it's there for. Any other medicines? You put fish oil and vitamin D on your form.
+Patient: Right. I take fish oil, 1000 milligrams once a day, and vitamin D, 2000 units once a day.
+Clinician: Anything else? Anything for sleep, pain, anything you buy at the pharmacy?
+Patient: No, that's it. Are those worth taking, by the way? My wife buys them, and I just take what's on the counter.
+Clinician: It's a good question, and the honest answer is that it depends on the person. Once we have your baseline results we can look at which ones are actually doing something for you and which ones you can skip. For now there's no harm in carrying on as you are.
+Patient: Okay. I'll keep taking them for now.
+Clinician: Okay. Any chest pain, chest pressure, anything like that, especially with exertion?
+Patient: No, no chest pain.
+Clinician: Shortness of breath going up stairs, or walking up a hill?
+Patient: No. I mean, I'm not in great shape, but nothing like that.
+Clinician: Any swelling in your ankles, palpitations, feeling your heart racing?
+Patient: No.
+Clinician: Good. Let's look at your labs, because there's a story there too.
+Patient: Okay.
+Clinician: When you first came in, about three years ago, your A1c was 5.8. That's the blood test that tells us your average blood sugar over the last few months. 5.8 is in the prediabetes range. Over the last three years it's crept up a little each year, and at your check-up about 4 months ago your A1c was 6.1.
+Patient: Is that diabetes?
+Clinician: Not yet. You're still in the prediabetes range, but you're closer to the line than you were, and with your mom's history, that's something I want us to take seriously.
+Patient: My mom's was found late. She didn't go to the doctor for years.
+Clinician: Which is the opposite of what you're doing. The other number I want to talk about is your cholesterol. Specifically the LDL, the bad cholesterol.
+Patient: I remember we talked about that last year.
+Clinician: We did. When you first came in your LDL was 128. It's gone up a bit every year, and last year it was 141, and that's when I offered you a statin, and you said you wanted to try diet and exercise first.
+Patient: Right. I wasn't keen on taking another pill.
+Clinician: That's a reasonable choice, and it was your choice to make. The thing I want to be honest about is that we checked it again 4 months ago, and your LDL was 145. So it's still going up, and that result never got followed up on with you. That's on us, and I want to make sure we look at it properly today.
+Patient: I didn't know that. I thought no news was good news.
+Clinician: It should have been discussed. So, putting it together: your LDL is going up, your A1c is going up, your blood pressure is up today because you're off your medicine, and your dad had a heart attack at 58. None of those on its own is an emergency. Together, they're exactly the kind of picture the programme is meant for.
+Patient: That's kind of a lot when you put it like that.
+Clinician: It sounds like a lot, but every one of those is something we can change. That's the good part.
+Patient: Okay.
+Clinician: Let's talk about day to day. You're still at the logistics company?
+Patient: Still there. Still a project manager. Still mostly at a desk.
+Clinician: How many hours a day are you sitting, roughly?
+Patient: Honestly, most of it. Eight, nine hours some days, and then I drive home and sit on the couch.
+Clinician: Exercise?
+Patient: Not much. On your form I put once or twice a week. That's mostly a walk on the weekend, if the weather's okay.
+Clinician: Sleep?
+Patient: About 6 hours. Maybe less. I go to bed late because that's the only time the house is quiet, and then I'm up early for work.
+Clinician: How do you feel when you wake up?
+Patient: Tired. Most days I'm tired.
+Clinician: Does anyone tell you that you snore?
+Patient: My wife says I snore, yeah. Pretty loud, apparently. She's been on me about it for a while.
+Clinician: Has she ever noticed you stop breathing, or gasp, at night?
+Patient: She's said a couple of times it sounds like I stop for a bit and then kind of snort. I always thought she was exaggerating.
+Clinician: She may not be. Loud snoring, waking up tired, and pauses in your breathing can be a sign of sleep apnea, and sleep apnea can push blood pressure up and make weight and blood sugar harder to manage. It's something worth looking into.
+Patient: Huh. I never connected those.
+Clinician: Most people don't. And it would explain a lot of the tiredness. Do you nod off during the day? In meetings, or watching TV, or as a passenger in the car?
+Patient: Watching TV, all the time. My kids make fun of me for it. In meetings, I fight it. I've never fallen asleep driving, nothing like that.
+Clinician: Good, that's important. If you ever do feel drowsy at the wheel, pull over, and tell me straight away.
+Patient: I will.
+Clinician: What about coffee?
+Patient: Probably 3 cups a day. Two in the morning and one after lunch.
+Clinician: Alcohol?
+Patient: Same as always. 2 or 3 beers on the weekend. Not during the week.
+Clinician: And you've never smoked.
+Patient: Never smoked.
+Clinician: How about food? You wrote a bit about it.
+Patient: It's not great. Coffee and a muffin in the morning. Lunch at my desk, whatever's quick. Then a big dinner. We eat out two or three times a week because by the time everyone's home nobody wants to cook.
+Clinician: Who's everyone?
+Patient: My wife and our two kids. They're 14 and 17.
+Clinician: Busy house.
+Patient: Very busy. Practices, games, driving everyone around.
+Clinician: You put your stress at 7 out of 10, mostly work.
+Patient: Yeah. Work has been a lot this year. We had layoffs, so there's more on everyone's plate.
+Clinician: How's your mood been? Have you been feeling down, or losing interest in things you usually enjoy?
+Patient: No, not really. Stressed, tired, but not down. I still enjoy things. I just don't have a lot of time for them.
+Clinician: Okay. That's helpful. Let me take a look at you. Can you hop up on the table?
+Patient: Sure.
+Clinician: Joanna measured your weight at 92.4 kilos today. When you first came to see me you were just under 90. So you've put on a couple of kilos over three years, which is very common, but it's going in the wrong direction.
+Patient: It's the desk and the dinners.
+Clinician: Your waist was 102 centimetres. That number matters because weight around the middle is the kind that's most linked to heart risk and blood sugar. Your BMI is about 29.
+Patient: I know I've got a bit of a belly.
+Clinician: Take a deep breath in for me. And out. Again. Good. Your lungs are clear. Your heart sounds regular, no murmur. Let me look at your ankles. No swelling. Good.
+Patient: That's good news at least.
+Clinician: It is. Your grip strength was 41.5 kilos in your dominant hand. We measure that because it's a surprisingly good marker of overall strength and how people do as they get older. It gives us a starting point to compare against.
+Patient: Is that good or bad?
+Clinician: It's a reasonable starting point. What matters most is that we track it over time and see it hold or improve as you get more active.
+Patient: Okay.
+Clinician: You can sit back down. So, let me ask you the most important question. When you think about the next ten, twenty years, what do you actually want? What would make this worth it for you?
+Patient: I want to be around. I want to be healthy enough to do things with my kids. My daughter's talking about a hiking trip after she finishes school, and I want to be able to actually do it, not be the guy waiting at the bottom.
+Clinician: That's a great goal.
+Patient: And honestly I'd like to lose some weight. Maybe 5 kilos. And not feel tired all the time.
+Clinician: Those all fit together. Better sleep, more movement, and the weight and the blood pressure tend to follow.
+Patient: What should I actually do? Like, starting now?
+Clinician: What feels doable to you? I'd rather you pick something you'll stick with than something ambitious that lasts two weeks.
+Patient: I could walk at lunch. There's a park near the office. Maybe 30 minutes, 3 days a week, to start.
+Clinician: That's a good start. Thirty minutes at lunch, three days a week. That's something you can build on.
+Patient: And I'll actually use the blood pressure cuff.
+Clinician: That would help a lot. It tells us how you're doing between visits, not just on the day you're here. When you use it, sit quietly for a few minutes first, feet flat on the floor, arm resting on a table at about heart level, and don't check it straight after coffee or a walk.
+Patient: I didn't know any of that. I usually just put it on standing up in the kitchen.
+Clinician: That's how most people do it, and it gives a misleading number. A couple of readings in the morning and a couple in the evening, done the same way each time, is far more useful than one reading whenever you think of it.
+Patient: Okay. I can do that.
+Clinician: And bring the cuff in sometime, so we can check it against ours.
+Patient: Will do. What about food? I don't want to go on some crazy diet.
+Clinician: You don't need a crazy diet. Small swaps you can keep up are worth more than a big overhaul that lasts a month. Breakfast is an easy place to start, since the muffin is most days. And cooking at home one more night a week, if the family's up for it.
+Patient: The kids would complain, but they'd survive.
+Patient: About the cholesterol. Last year I said no to the statin. I think I'd look at it differently now, with everything. I'd want to see what the baseline tests show first, but I'm open to it.
+Clinician: That's a really reasonable way to approach it. We'll look at the full picture once we have the baseline, and we'll talk it through together.
+Patient: And I do want to join. The programme. If that's still an option.
+Clinician: It is. That's what today is for. Before you go, I'll go through the plan with you on screen, the baseline tests, the blood pressure options we talked about, and the sleep question, and we'll decide the next steps together.
+Patient: Okay. Thank you. Honestly, I feel better already just having talked it through.
+Clinician: I'm glad. You did the right thing coming in. Give me a few minutes to pull everything together and I'll come back and we'll go through it.
+Patient: Sounds good.
