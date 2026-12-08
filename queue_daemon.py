@@ -95,7 +95,8 @@ USAGE = ("Usage: python3 queue_daemon.py [--start-running] | enqueue <file> | st
          "resume [--reset-consecutive] [--reason <paused_reason>] | config <key> <value> | check | check-logs "
          "| clear | kill [--reason \"<text>\"] | unkill --reason \"<text>\" | override <repo> <route branch> "
          "--verdict <V> --by <approver> --reason \"<text>\" | release-hold <repo> <route branch> --by <approver> "
-         "--reason \"<text>\" | accept-main <repo> --reason \"<text>\" | stop-check\n  With no command it runs the daemon "
+         "--reason \"<text>\" | accept-main <repo> --reason \"<text>\" | stop-check "
+         "| pilot-refresh [--dry-run] [--sha <full sha>] [--foreground]\n  With no command it runs the daemon "
          "loop: paused at start when work is queued; --start-running fires the queue at once.")
 
 # [ORCH-TONI-GUARDS-1] (S7-CORE-33) The kill switch.
@@ -980,6 +981,85 @@ def full_gate_line(st: dict, summary: Optional[dict] = None) -> str:
     return " | ".join(parts)
 
 
+# [PILOT-REFRESH-SCHEDULE-1] George 2026-12-07 14:37 ET on O-1: "o1 is too much, may be we can do this every other
+# day or on demand". The synthetic pilot (:3006 / :8116 / its daemon) is refreshed by scripts/pilot_refresh.py
+# (PILOT-REFRESH-1: new tree, switch with a health check, the scripted T1 journey PILOT-T1-JOURNEY-1, rollback on any
+# FAIL). The daemon runs it as a scheduler step BETWEEN routes, like the nightly full gate: once a day at most, only
+# after that day's nightly full gate PASSED (never on a red or BLOCKED nightly), every `every_days` (2) days, never
+# while a route gates, a full gate runs, a tester FREEZE marker or an owner STOP marker exists, and only while the
+# daemon runs (not paused) and admission would admit a route. On demand: `queue_daemon.py pilot-refresh`. A refresh
+# started on demand holds the queue: no route fires while state/pilot-refresh-running.json names a live pid.
+# Kill switch: config/pilot-refresh.json {"scheduled": false} (the on-demand command still works).
+PILOT_REFRESH_CLOCK = datetime.now        # bound here so tests can replace it
+PILOT_REFRESH_WALL_S = 2 * 3600           # the daemon's backstop on one scheduled refresh (build + T1 ≈ 40 min)
+PILOT_REFRESH_NOT_BEFORE = dtime(3, 45)   # its npm ci + vite build is a heavy leg: never inside 02:30–03:45 ET
+PILOT_REFRESH_USAGE = "pilot-refresh [--dry-run] [--sha <full sha>] [--foreground]"
+
+
+def pilot_refresh_module():
+    """scripts/pilot_refresh.py, imported with its ORCH_DIR bound to this module's (tests patch ORCH_DIR)."""
+    scripts = str(ORCH_DIR / "scripts") if (ORCH_DIR / "scripts" / "pilot_refresh.py").is_file() else \
+        str(Path(__file__).resolve().parent / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import pilot_refresh
+    pilot_refresh.ORCH_DIR = ORCH_DIR
+    return pilot_refresh
+
+
+def pilot_refresh_busy() -> Optional[str]:
+    """None, or the words saying a pilot refresh is running now (its marker names a live pid)."""
+    run = _read_json(ORCH_DIR / "state" / "pilot-refresh-running.json")
+    pid = run.get("pid")
+    if pid and _pid_alive(pid) is not False:
+        return (f"a pilot refresh is running (pid {pid}, {run.get('trigger', '?')}, since "
+                f"{str(run.get('started_at') or '?')[:16]}, phase {run.get('phase', '?')}) — no route fires over it")
+    return None
+
+
+def pilot_refresh_cli(args: list) -> int:
+    """`queue_daemon.py pilot-refresh [--dry-run] [--sha S] [--foreground]` — on demand. --dry-run: the plan, read-only.
+    Otherwise the guards first (STOP, FREEZE, a route gating, a full gate, a refresh running): any ⇒ exit 3, nothing
+    started. Then the refresh starts DETACHED (its own session; log in logs/pilot-refresh/) and this exits 0 with its pid
+    — or, with --foreground, runs here and exits with its code."""
+    opts, rest = {"dry": False, "fg": False, "sha": None}, list(args)
+    while rest:
+        a = rest.pop(0)
+        if a == "--dry-run" and not opts["dry"]:
+            opts["dry"] = True
+        elif a == "--foreground" and not opts["fg"]:
+            opts["fg"] = True
+        elif a == "--sha" and opts["sha"] is None and rest and re.fullmatch(r"[0-9a-f]{40}", rest[0]):
+            opts["sha"] = rest.pop(0)
+        else:
+            print("Usage: python3 queue_daemon.py " + PILOT_REFRESH_USAGE, file=sys.stderr)
+            return 2
+    pr = pilot_refresh_module()
+    sha_args = ["--sha", opts["sha"]] if opts["sha"] else []
+    if opts["dry"]:
+        return pr.main(["plan", *sha_args])
+    cfg, host = pr.config(), pr.Host()
+    bl = pr.blockers(cfg, host)
+    if bl:
+        for b in bl:
+            print(f"⛔ pilot-refresh not started — {b}")
+        return 3
+    if opts["fg"]:
+        return pr.main(["run", *sha_args])
+    log_dir = LOG_DIR / "pilot-refresh"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"refresh-{datetime.now():%Y%m%d-%H%M%S}.log"
+    with open(log_path, "a", encoding="utf-8") as lf:
+        # its log lines go to log_path through PILOT_REFRESH_LOG (and the path is recorded with its result);
+        # a traceback goes there through stderr
+        proc = subprocess.Popen([sys.executable, "-u", str(ORCH_DIR / "scripts" / "pilot_refresh.py"), "run", *sha_args],
+                                cwd=str(ORCH_DIR), stdout=subprocess.DEVNULL, stderr=lf, start_new_session=True,
+                                env={**os.environ, "PILOT_REFRESH_LOG": str(log_path)})
+    print(f"▶ pilot refresh started on demand — pid {proc.pid}; log {log_path}; "
+          f"watch: ./qstat.sh or python3 scripts/pilot_refresh.py status")
+    return 0
+
+
 def route_phase(log_path) -> str:
     """[ORCH-CAPACITY-1] C4: the phase (Toni / build / SIT / unit / …) a route's log last entered."""
     phase = "before Toni (pre-fire, branch, worktree)"
@@ -1210,6 +1290,10 @@ class QueueDaemon:
         # a restart never runs a second full gate the same day; and the run in hand, None between runs
         self.full_gate = {}
         self.full_gate_running = None
+        # [PILOT-REFRESH-SCHEDULE-1] the day the scheduled pilot refresh was judged (run or skipped), and what was
+        # last said about a refresh holding the queue — in memory; the refresh's own state is state/pilot-refresh.json
+        self.pilot_refresh_day = None
+        self._pilot_busy_said = None
         # [ORCH-QUEUE-PARK-RED-1] SD-2: the product reds since the last pass/stop (two in a row stop the queue); the
         # automatic re-check queued after a BLOCKED(environment) red (fired next, alone); briefs passed over because
         # they share ALLOWED paths with a parked brief — said once each.
@@ -2065,6 +2149,17 @@ class QueueDaemon:
             if self._full_gate_step():   # D4: a scheduler step between routes — never over one
                 continue
 
+            if self._pilot_refresh_step():   # [PILOT-REFRESH-SCHEDULE-1] likewise, after a PASS nightly
+                continue
+            busy = pilot_refresh_busy()      # an on-demand refresh holds the queue until it ends
+            if busy:
+                if busy != self._pilot_busy_said:
+                    print(f"[QUEUE] 🧪 waiting — {busy}")
+                    self._pilot_busy_said = busy
+                time.sleep(PAUSED_POLL_S)
+                continue
+            self._pilot_busy_said = None
+
             # [ORCH-DEPENDS-ON-1] D4: filename order, less a brief waiting on a dependency still queued; one whose
             # dependency the queue cannot merge is parked in queue/held/depends-on/ on the way. None: nothing to fire.
             next_batch = self._next_brief(self._scan_queue())
@@ -2376,6 +2471,71 @@ class QueueDaemon:
         print(f"[QUEUE] 🌙 full-gate {repo}: {outcome} (exit {rc}{note}) — sha {sha}; log={log_path}")
         return rc
 
+    def _pilot_refresh_step(self) -> bool:
+        """[PILOT-REFRESH-SCHEDULE-1] the scheduled pilot refresh: True when one ran (the loop polls the control file
+        again before its next brief). Judged at most once a day, and only once that day's nightly full gate of the
+        pilot's repo has a result: a PASS that day, the cadence met, no STOP / FREEZE / route / full gate ⇒ it runs
+        `scripts/pilot_refresh.py run --scheduled`; anything else is said once and the day is done. Before 03:45, paused,
+        a full gate in hand, or admission busy ⇒ not judged yet (it runs at the next idle moment that day)."""
+        try:
+            pr = pilot_refresh_module()
+            cfg = pr.config()
+        except Exception as e:                       # a broken script must never stop the queue
+            if self.pilot_refresh_day != "config-error":
+                print(f"[QUEUE] 🧪 pilot-refresh: not scheduled — scripts/pilot_refresh.py unusable ({e})")
+                self.pilot_refresh_day = "config-error"
+            return False
+        repo = cfg.get("nightly_repo")
+        if not cfg.get("scheduled", True) or repo not in full_gate_schedule():
+            return False
+        now = PILOT_REFRESH_CLOCK()
+        today = now.date().isoformat()
+        if (self.pilot_refresh_day == today or now.time() < PILOT_REFRESH_NOT_BEFORE or self.status != "running"
+                or self.full_gate_running):
+            return False
+        nightly = _read_json(ORCH_DIR / "state" / f"{FULL_GATE_PREFIX}{_marker_slug(repo)}.json")
+        if str(nightly.get("started_at") or "")[:10] != today or not nightly.get("finished_at"):
+            return False                             # tonight's nightly has not run (or not finished) yet
+        ok, adm = admission.admit(repo, "pilot-refresh-scheduled", orch_dir=ORCH_DIR, config_path=REPOS_CONFIG)
+        if not ok:
+            return False
+        bl = pr.blockers(cfg, pr.Host(), scheduled=True)
+        self.pilot_refresh_day = today
+        if bl:
+            print(f"[QUEUE] 🧪 pilot-refresh: not today — {bl[0]}" + (f" (+{len(bl) - 1} more)" if len(bl) > 1 else ""))
+            return False
+        self._run_pilot_refresh(now)
+        return True
+
+    def _run_pilot_refresh(self, started: datetime) -> int:
+        """`scripts/pilot_refresh.py run --scheduled`, its log lines to logs/pilot-refresh/refresh-<ts>.log, under
+        PILOT_REFRESH_WALL_S. The run is recorded by the script itself (state/pilot-refresh.json); this says its line."""
+        log_path = LOG_DIR / "pilot-refresh" / f"refresh-{started:%Y%m%d-%H%M%S}.log"
+        print(f"[QUEUE] 🧪 pilot-refresh: scheduled (every other day after a PASS nightly) — log={log_path}")
+        rc = -2
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as lf:
+                proc = self.current_process = subprocess.Popen(
+                    [sys.executable, "-u", str(ORCH_DIR / "scripts" / "pilot_refresh.py"), "run", "--scheduled"],
+                    cwd=str(ORCH_DIR), stdout=subprocess.DEVNULL, stderr=lf,
+                    env={**os.environ, "PILOT_REFRESH_LOG": str(log_path)})
+                try:
+                    rc = proc.wait(timeout=PILOT_REFRESH_WALL_S)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    rc = -1
+                    lf.write(f"the daemon's {PILOT_REFRESH_WALL_S}s backstop fired\n")
+        except Exception as e:
+            print(f"[QUEUE] 🧪 pilot-refresh: could not run ({e})")
+        finally:
+            self.current_process = None
+        last = _read_json(ORCH_DIR / "state" / "pilot-refresh.json").get("last") or {}
+        print(f"[QUEUE] 🧪 pilot-refresh: exit {rc} — {last.get('outcome', '?')} · pilot "
+              f"{str(last.get('pilot_sha') or '?')[:8]} · {((last.get('t1') or {}).get('summary') or 'no T1')}")
+        return rc
+
     def _wait_for_admission(self, batch_name: str, why: str):
         """[ORCH-CAPACITY-1] C1: admission said no — nothing fired, the brief stays first in queue/, and the loop
         asks again after the cooldown. One log line per change of reason (MemAvailable moving is not a change);
@@ -2666,6 +2826,8 @@ def main(argv: list) -> int:
             return 1
         print(f"✅ no STOP marker ({ORCH_DIR / STOP_FILE_NAME} and {ORCH_DIR.parent / '_eos'}/*/{STOP_FILE_NAME} absent)")
         return 0
+    if cmd == "pilot-refresh":                # [PILOT-REFRESH-SCHEDULE-1] on demand; reads no queue state of its own
+        return pilot_refresh_cli(argv[1:])
     d = QueueDaemon()
     if cmd == "enqueue" and len(argv) > 1:
         r = d.enqueue(argv[1])
