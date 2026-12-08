@@ -49,7 +49,8 @@ Usage:
   heavy_leg.py gate [--queue-state FILE]        (prints the daemon's phase; exit 0 idle, 1 route live / gating)
 Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken;
       5 refused (a parked leg while the nightly full gate runs or in its window);
-      6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call).
+      6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call);
+      7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait).
 Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
 standard library only, plus PyYAML for the config (absent ⇒ the 2-worker fallback).
 """
@@ -419,6 +420,60 @@ def nightly_hold(queue_state: Path, at: datetime) -> str:
     return ""
 
 
+# ── the gate-phase machine clear (GATE-PHASE-MACHINE-CLEAR-1) ─────────────────────────────────────────────────────
+# S7-CORE-76 17:32: route 1271's BUILD gate timed out three times in a row (1201 s / 1200 s budget; a normal build is
+# ~871 s) while lane legs ran beside it — heavy_leg admitted them as "single heavy job under heavy.lock" because the
+# route gate never holds heavy.lock. A lane leg (no --gate-call) now never STARTS while the daemon is in a gate phase
+# (a route's pre-merge gate, or a full gate — daemon_phase 'gate'): `heavy_leg.gate_phase` in config/repos.yaml says
+# what it does — "wait" (default: poll until the phase ends, up to `heavy_leg.gate_phase_wait_s`, default 7200 s,
+# then refuse) or "refuse" (exit 7 at once). A gate's own run (--gate-call) passes. The executor phase does not hold
+# (its gate may start later — the watch line says so, as before).
+EXIT_GATE_PHASE = 7
+GATE_PHASE_POLICIES = ("wait", "refuse")
+GATE_PHASE_WAIT_S = 7200
+GATE_PHASE_POLL_S = 15
+
+
+def gate_phase_policy(config_path=CONFIG) -> tuple[str, int, str]:
+    """(policy, max wait s, why) from heavy_leg.gate_phase / gate_phase_wait_s; anything unusable ⇒ the defaults."""
+    blk = _block(_config(config_path), "heavy_leg")
+    pol = blk.get("gate_phase")
+    pol = pol if pol in GATE_PHASE_POLICIES else "wait"
+    wait = _whole(blk.get("gate_phase_wait_s")) or GATE_PHASE_WAIT_S
+    return pol, wait, "heavy_leg.gate_phase %s, gate_phase_wait_s %d" % (pol, wait)
+
+
+def gate_phase_hold(a, st_path: Path, st: dict):
+    """None ⇒ the leg may start now; else the exit code (EXIT_GATE_PHASE, nothing run). Waits while it may."""
+    if a.gate_call:
+        return None
+    phase, detail = daemon_phase(Path(a.queue_state))
+    if phase != "gate":
+        return None
+    pol, wait, why = gate_phase_policy(a.config)
+    if pol == "refuse":
+        st["state"] = "refused"
+        say(st_path, st, "REFUSED — GATE PHASE: the daemon is in a gate (%s); a lane leg never runs beside a route or "
+                         "full gate (GATE-PHASE-MACHINE-CLEAR-1; %s); nothing run" % (detail, why))
+        return EXIT_GATE_PHASE
+    st["state"] = "waiting-gate"
+    say(st_path, st, "waiting — GATE PHASE: the daemon is in a gate (%s); a lane leg never runs beside a route or full "
+                     "gate (GATE-PHASE-MACHINE-CLEAR-1; %s); polling every %gs" % (detail, why, a.gate_poll))
+    t0 = time.monotonic()
+    while True:
+        if time.monotonic() - t0 >= wait:
+            st["state"] = "refused"
+            say(st_path, st, "REFUSED — GATE PHASE: still in a gate after %ds (%s); nothing run" % (wait, detail))
+            return EXIT_GATE_PHASE
+        time.sleep(a.gate_poll)
+        phase, d2 = daemon_phase(Path(a.queue_state))
+        if phase != "gate":
+            st["state"] = "running-soon"
+            say(st_path, st, "gate phase over after %ds (now %s: %s) — starting" % (time.monotonic() - t0, phase, d2))
+            return None
+        detail = d2
+
+
 # ── state file ──────────────────────────────────────────────────────────────────────────────────────────────────────
 def write_state(path: Path, st: dict) -> None:
     tmp = Path(str(path) + ".tmp")
@@ -505,6 +560,9 @@ def cmd_run(a) -> int:
             return EXIT_LOCK
         st["lock"] = "%s (taken)" % lock
     try:
+        held = gate_phase_hold(a, st_path, st)          # [GATE-PHASE-MACHINE-CLEAR-1]
+        if held is not None:
+            return held
         phase, detail = daemon_phase(Path(a.queue_state))
         st["phase_at_start"] = "%s: %s" % (phase, detail)
         if phase != "idle":
@@ -618,6 +676,7 @@ def main(argv=None) -> int:
     r.add_argument("--expect-min", type=float, default=None)
     r.add_argument("--queue-dir", default=str(QUEUE_DIR))
     r.add_argument("--poll", type=float, default=POLL_S)
+    r.add_argument("--gate-poll", type=float, default=GATE_PHASE_POLL_S)   # GATE-PHASE-MACHINE-CLEAR-1
     r.add_argument("--at", default=None, help=argparse.SUPPRESS)   # tests: the clock the nightly hold reads (ISO)
     r.add_argument("cmd", nargs=argparse.REMAINDER)
     s = sp.add_parser("stop")

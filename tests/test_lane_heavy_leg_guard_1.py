@@ -137,7 +137,10 @@ def test_g1_live_route_caps_workers(tmp_path):
     for q in (qstate(tmp_path, "1008-x.md", "x\n🧾 Pre-merge gate on orch-1008: 2 file(s)\n"),   # gating
               qstate(tmp_path, "1008-x.md", "Firing Toni\n"),                                    # executor phase
               qstate(tmp_path, full={"repo": "clinical-mp"})):                                   # nightly full gate
-        r = run(tmp_path, *base(tmp_path, q), "--", str(v), "run", "--maxWorkers=10", "x.test.ts")
+        # GATE-PHASE-MACHINE-CLEAR-1 (RULE #8 G-GPC-2): a lane leg no longer starts in a gate phase, so the cap is
+        # pinned on a gate's own run here; the hold itself is tests/test_gate_phase_machine_clear_1.py
+        r = run(tmp_path, *base(tmp_path, q, "--gate-call", "route-gate"), "--", str(v), "run", "--maxWorkers=10",
+                "x.test.ts")
         assert r.returncode == 0, r
         assert json.loads((tmp_path / "argv.json").read_text()) == ["run", "--maxWorkers=2", "x.test.ts"]
     r = run(tmp_path, *base(tmp_path, q, "--gate-call", "route-gate"), "--", str(v), "related", "--run", "x.ts")  # none given: added

@@ -33,6 +33,7 @@ Route timeout and dependency trees (brief header):
 """
 
 import os, sys, re, time, json, shlex, shutil, signal, logging, hashlib, subprocess, argparse, tempfile, posixpath
+import threading   # [GATE-PHASE-MACHINE-CLEAR-1] the build gate's 80% budget warning (a Timer)
 from pathlib import Path
 from datetime import datetime
 from dataclasses import dataclass, field, asdict, replace
@@ -246,6 +247,26 @@ BUILD_GATE_TIMEOUT = 600  # 10 min
 # the SIT batch's. clinical-mp's build (`tsc --noEmit && npm run build`) took 6.7 min (822) and 7.9 min (823) on
 # 2026-11-21 and was killed at 600 s three times the same evening (825: 17:25, 17:52, 18:14) — BLOCKED(environment).
 BUILD_GATE_TIMEOUT_KEY = "build_timeout_s"
+# [GATE-PHASE-MACHINE-CLEAR-1] L-718: the build leg says so when it passes this fraction of its budget (while running,
+# and after). S7-CORE-76: 1271's build timed out three times at 1200 s beside lane legs; a normal build is ~871 s (73%).
+BUILD_GATE_WARN_FRACTION = 0.8
+
+
+def _machine_note() -> str:
+    """What the machine looks like now, for a budget warning: the 1-min load average and heavy.lock's waiting lane
+    legs (one file per waiting leg in <heavy.lock>.waiters/, as the lane-leg wrapper writes them)."""
+    try:
+        load = f"load {os.getloadavg()[0]:.1f}"
+    except OSError:
+        load = "load ?"
+    waiters = Path.home() / "_eos" / "s7core59" / "heavy.lock.waiters"
+    try:
+        n = len([p for p in waiters.iterdir() if p.is_file()])
+    except OSError:
+        n = 0
+    return f"{load}, {n} lane leg(s) waiting on heavy.lock"
+
+
 SIT_TIMEOUT = 600  # S6S47: 300 was too tight for full smoke suite w/ 4 workers
 # S7-CORE-10 SIT-RATE-1: the SIT gate runs in BATCHES of files with a pause between, so one
 # batch completes inside the upstream rate-limit window. Measured 2026-09-15 on clinical-mp
@@ -2353,13 +2374,24 @@ def run_build_gate(repo_path: Path) -> BuildGateOutcome:
     gate_cmd = ACTIVE_REPO_CONFIG.get("build_gate_cmd", BUILD_GATE_CMD)
     log.info(f"🔧 Running build gate [{ACTIVE_REPO_NAME or 'default'}]: {gate_cmd}")
     started = time.time()
+    budget = _unit_repo_timeout(BUILD_GATE_TIMEOUT_KEY, BUILD_GATE_TIMEOUT)
+    # [GATE-PHASE-MACHINE-CLEAR-1] L-718: say it while the build is still running when it passes 80% of its budget,
+    # and after it, when it took more than 80% — so a budget that is getting tight is seen before a timeout
+    early = threading.Timer(budget * BUILD_GATE_WARN_FRACTION, lambda: log.warning(
+        f"⚠️  BUILD GATE at {BUILD_GATE_WARN_FRACTION:.0%} of its {budget}s budget ({budget * BUILD_GATE_WARN_FRACTION:.0f}s) "
+        f"and still running — {_machine_note()}"))
+    early.daemon = True
+    early.start()
     try:
         r, clock = _run_leg(
             "build", SIT_ARCHIVE_DIR,
             _gate_shell_cmd(gate_cmd, repo_path), shell=True, capture_output=True, text=True,
-            cwd=str(repo_path), timeout=_unit_repo_timeout(BUILD_GATE_TIMEOUT_KEY, BUILD_GATE_TIMEOUT)
+            cwd=str(repo_path), timeout=budget
         )
         duration = time.time() - started
+        if duration > budget * BUILD_GATE_WARN_FRACTION:
+            log.warning(f"⚠️  BUILD GATE took {duration:.1f}s = {duration / budget:.0%} of its {budget}s budget "
+                        f"(over {BUILD_GATE_WARN_FRACTION:.0%}; L-718) — {_machine_note()}")
         passed = r.returncode == 0
         if passed:
             log.info(f"✅ BUILD GATE PASSED ({duration:.1f}s)")
@@ -2381,6 +2413,9 @@ def run_build_gate(repo_path: Path) -> BuildGateOutcome:
         log.error(f"❌ BUILD GATE ERROR: {e} — BLOCKING")
         return BuildGateOutcome(passed=False, exit_code=-1, error=str(e), duration_s=duration, output=str(e),
                                 clock=getattr(e, "gate_clock", None))
+    finally:
+        early.cancel()
+        early.join(timeout=2)
 
 
 # ═══════════════════════════════════════════════════════
