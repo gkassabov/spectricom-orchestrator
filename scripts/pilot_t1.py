@@ -373,7 +373,9 @@ class Journey:
         self.do({"op": "clicktext", "text": "Skip", "exact": True}, optional=True)
         self.do({"op": "goto", "path": "/portal/longevity-plan", "ms": 4000})
         self.do({"op": "click", "text": "Ask to join the Longevity programme", "ms": 4000})
-        self.do({"op": "fill", "sel": "main textarea", "value": REQUEST_TEXT})
+        # [PILOT-T1-COMPOSE-MODAL-1] the compose box is a Mantine Modal, portaled outside <main> (PortalMessagesPage):
+        # the request is typed into the dialog's textarea (S7-CORE-77: `main textarea` never matched; T1 FAIL 16:31 ET).
+        self.do({"op": "fill", "sel": "[role=dialog] textarea", "value": REQUEST_TEXT})
         self.do({"op": "click", "text": "Send", "exact": True, "ms": 5000})
         self.readback_request()
 

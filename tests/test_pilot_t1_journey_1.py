@@ -262,3 +262,12 @@ def test_j11_freeze_is_the_pilot_marker_only(monkeypatch, tmp_path):
     monkeypatch.setattr(pr, "HOME", tmp_path)
     monkeypatch.setattr(pr, "ORCH_DIR", tmp_path / "orch")
     assert pr.config()["freeze_markers"] == [str(tmp_path / "scp-review" / "FREEZE-PILOT")]
+
+
+def test_j12_request_types_into_the_compose_dialog(env):
+    """[PILOT-T1-COMPOSE-MODAL-1] the portal compose box is a modal outside <main>: the request is typed into the
+    dialog's textarea, never `main textarea` (the 16:31 ET refresh T1 FAIL on e1563566)."""
+    ui = FakeUi()
+    journey(env, ui=ui)
+    fills = [o for o in ui.ops if o.get("op") == "fill" and o.get("value") == t1.REQUEST_TEXT]
+    assert [o["sel"] for o in fills] == ["[role=dialog] textarea"]
