@@ -14,6 +14,7 @@ a fake clock) and tmp_path state — never the live pilot, its Medplum, its data
   J-9  pilot_refresh's post-switch check is this journey; an exception in it is ERROR (never PASS)
   J-10 a twin name already on the pilot is passed over for the next free one
 """
+import base64
 import json
 import subprocess
 import sys
@@ -58,6 +59,12 @@ class FakeFhir:
         return "tok"
 
 
+def note_attachment(spans=("subjective", "plan"), plan="<p>Start losartan 25 mg daily; home BP log.</p>"):
+    """G-1316-1: an encounter-draft-v2 attachment as the app writes it (base64 JSON), with these AI spans and Plan text."""
+    note = {"aiSpans": [{"sectionId": s} for s in spans], "plan": [{"anchor": {"code": "I10"}, "content": plan}]}
+    return {"attachment": {"contentType": "application/json", "data": base64.b64encode(json.dumps(note).encode()).decode()}}
+
+
 def world(given="Neil", family="Hartwell"):
     f = FakeFhir()
     P = f"Patient/{PID}"
@@ -79,8 +86,9 @@ def world(given="Neil", family="Hartwell"):
                                 "type": [{"coding": [{"code": "longevity-initial"}]}]}, patient=P)
     f.add("Observation", "sys1", {"valueQuantity": {"value": 142}}, encounter="Encounter/enc1", code="8480-6")
     f.add("Observation", "dia1", {"valueQuantity": {"value": 90}}, encounter="Encounter/enc1", code="8462-4")
-    f.add("DocumentReference", "draft1", {"meta": {"tag": [{"code": "encounter-enc1"}]}}, subject=P,
-          type="encounter-draft-v2")
+    # G-1316-1 [PILOT-T1-SIGN-STEP-1]: the v2 draft carries the AI whole-note draft (AI spans + a Plan), as a landed draft does
+    f.add("DocumentReference", "draft1", {"meta": {"tag": [{"code": "encounter-enc1"}]}, "content": [note_attachment()]},
+          subject=P, type="encounter-draft-v2")
     f.add("Composition", "comp1", {"status": "final"}, encounter="Encounter/enc1")
     f.add("Composition", "comp1f", {"status": "final"}, encounter="Encounter/enc1", status="final")
     f.add("Task", "enrol1", {"status": "completed"}, patient=P, _tag="longevity-enrolment")
@@ -271,3 +279,62 @@ def test_j12_request_types_into_the_compose_dialog(env):
     journey(env, ui=ui)
     fills = [o for o in ui.ops if o.get("op") == "fill" and o.get("value") == t1.REQUEST_TEXT]
     assert [o["sel"] for o in fills] == ["[role=dialog] textarea"]
+
+
+ATTEST = '[data-testid="ai-attest-checkbox"]'
+
+
+class SelFailUi(FakeUi):
+    """[PILOT-T1-SIGN-STEP-1] a FakeUi whose `waitsel` on one selector errors (the element never reached its state)."""
+    def __init__(self, sel):
+        super().__init__()
+        self.sel = sel
+
+    def op(self, cmd, timeout=600):
+        if cmd.get("op") == "waitsel" and cmd.get("sel") == self.sel:
+            self.ops.append(cmd)
+            return {"error": "TimeoutError: locator.waitFor: Timeout 30000ms exceeded."}
+        return super().op(cmd, timeout)
+
+
+def test_j13_visit_waits_for_the_whole_note_draft_and_sign_attests_by_testid(env):
+    """[PILOT-T1-SIGN-STEP-1] the visit waits for the whole-note draft to END (its progress line gone), never for a bare
+    "Drafted" (the per-field lock "Drafted — lands when the whole note finishes" matched mid-draft: S7-CORE-77 18:07 and
+    23:02 ET sign FAILs); the visit reads back the AI draft in the note; sign waits for the attest box by its test id
+    and checks it there, never by its label."""
+    ui = FakeUi()
+    r = journey(env, ui=ui)
+    assert r["outcome"] == "PASS", r["steps"]
+    assert not [o for o in ui.ops if o.get("op") == "waittext" and o.get("text") == "Drafted"]
+    draft = next(i for i, o in enumerate(ui.ops) if o.get("text") == "Draft whole note from visit notes")
+    done = next(i for i, o in enumerate(ui.ops) if o.get("op") == "waitsel"
+                and o.get("sel") == "[data-testid=draft-whole-note-progress]" and o.get("state") == "hidden")
+    recon = next(i for i, o in enumerate(ui.ops) if o.get("text") == "Complete reconciliation")
+    assert draft < done < recon
+    visit = r["steps"][t1.STEPS.index("visit")]["evidence"]
+    assert visit["ai"].startswith("2 AI span(s)") and "plan" in visit["ai"]
+    assert [o for o in ui.ops if o.get("op") == "waitsel" and o.get("sel") == ATTEST and o.get("state") == "visible"]
+    assert [o for o in ui.ops if o.get("op") == "check" and o.get("sel") == ATTEST]
+    assert not [o for o in ui.ops if o.get("op") == "check" and "attest" in str(o.get("label", ""))]
+
+
+def test_j14_a_note_without_the_ai_draft_fails_the_visit_not_the_sign(env):
+    """[PILOT-T1-SIGN-STEP-1] the whole-note draft did not land (no AI span, no Plan — the 23:02 ET pilot draft): the
+    visit FAILS with what the note holds; sign is never reached, so a product or pilot-AI fault is not masked as T1's."""
+    f = world()
+    f.store["DocumentReference/draft1"]["content"] = [note_attachment(spans=(), plan="")]
+    r = journey(env, fhir=f)
+    visit = r["steps"][t1.STEPS.index("visit")]
+    assert r["outcome"] == "FAIL" and visit["outcome"] == "FAIL", r["steps"]
+    assert "AI draft did not reach the note" in visit["error"] and "0 AI span(s)" in visit["error"]
+    assert r["steps"][t1.STEPS.index("sign")]["outcome"] == "SKIPPED"
+
+
+def test_j15_ai_content_but_no_attest_box_fails_sign_clearly(env):
+    """[PILOT-T1-SIGN-STEP-1] the note carries AI content but Finalize never shows the attest box: sign FAILS naming the
+    AI content and the box's test id (a product fault), and Sign and submit is never pressed."""
+    ui = SelFailUi(ATTEST)
+    r = journey(env, ui=ui)
+    sign = r["steps"][t1.STEPS.index("sign")]
+    assert sign["outcome"] == "FAIL" and "ai-attest-checkbox" in sign["error"] and "2 AI span(s)" in sign["error"]
+    assert not [o for o in ui.ops if o.get("text") == "Sign and submit →"]

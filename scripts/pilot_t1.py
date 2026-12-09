@@ -30,6 +30,7 @@ the synth password reaches the driver only through its environment; the admin cl
                                                      that has already walked the journey (e.g. Lane P's)
 """
 import argparse
+import base64
 import json
 import os
 import re
@@ -68,7 +69,8 @@ T1_DEFAULTS = {
     "driver_port": 7786,
     "poll_s": 15,
     "task_wait_s": 480,
-    "draft_wait_s": 180,
+    "draft_wait_s": 300,     # [PILOT-T1-SIGN-STEP-1] now the whole draft's end (rate-window waits included), not its first section
+    "draft_land_s": 60,      # [PILOT-T1-SIGN-STEP-1] the landed AI draft's autosave, read back by id
     "refused_owner_ids": ["824403cc", "ab0def82"],
     "refused_names": ["Vance", "Andrew", "Halvorsen"],
 }
@@ -106,10 +108,28 @@ FORMS = {
 VITALS = [("BP Systolic", "142"), ("BP Diastolic", "90"), ("Heart Rate", "78"), ("Weight", "92.4"), ("Waist", "102")]
 ACK_EXT = "https://spectricom.com/fhir/StructureDefinition/avs-acknowledge-state"
 RELEASED_EXT = "urn:spectricom:ext:released-to-patient"
+ATTEST_SEL = '[data-testid="ai-attest-checkbox"]'   # FinalizeBottomBar's attest box (only when the note has AI content)
 
 
 class StepFail(Exception):
     pass
+
+
+def note_ai(doc: dict) -> dict:
+    """[PILOT-T1-SIGN-STEP-1] what the AI whole-note draft left in an encounter-draft-v2 DocumentReference (its base64
+    JSON attachment): {spans: AI span count, sections: their section ids, plan: any Plan text}. Unreadable → nothing."""
+    note = {}
+    for c in doc.get("content") or []:
+        try:
+            note = json.loads(base64.b64decode((c.get("attachment") or {}).get("data") or ""))
+            break
+        except (ValueError, TypeError):
+            continue
+    note = note if isinstance(note, dict) else {}
+    spans = [s for s in note.get("aiSpans") or [] if isinstance(s, dict)]
+    plan = any(str(p.get("content") or "").strip() for p in note.get("plan") or [] if isinstance(p, dict)) \
+        or bool(str(note.get("planNotes") or "").strip())
+    return {"spans": len(spans), "sections": sorted({str(s.get("sectionId")) for s in spans}), "plan": plan}
 
 
 def t1_config(overrides: Optional[dict] = None) -> dict:
@@ -514,7 +534,12 @@ class Journey:
         self.do({"op": "reload", "ms": 7000})
         self.do({"op": "click", "text": "SCRIBE NOTES", "ms": 2500}, optional=True)
         self.do({"op": "click", "text": "Draft whole note from visit notes", "exact": True, "timeout": 15000, "ms": 20000})
-        self.do({"op": "waittext", "text": "Drafted", "ms": self.cfg["draft_wait_s"] * 1000})
+        # [PILOT-T1-SIGN-STEP-1] wait for the whole-note draft to END (its progress line gone: landed, failed or cancelled),
+        # never for "Drafted": the per-field lock "Drafted — lands when the whole note finishes" matched mid-draft and the
+        # journey left before the draft landed (S7-CORE-77 18:07 / 23:02 ET: 0 AI spans, no Plan → no attest box). Whether
+        # it LANDED is readback_visit's to say.
+        self.do({"op": "waitsel", "sel": "[data-testid=draft-whole-note-progress]", "state": "hidden",
+                 "ms": self.cfg["draft_wait_s"] * 1000})
         self.do({"op": "decide", "rules": [["Lisinopril", "discontinue"]], "otherwise": "keep"})
         self.do({"op": "click", "text": "Complete reconciliation", "exact": True, "ms": 6000})
         self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
@@ -522,11 +547,24 @@ class Journey:
 
     def readback_visit(self) -> None:
         enc = self.ctx["enc"]
-        drafts = [d for d in self.fhir.search("DocumentReference", subject=f"Patient/{self.pid}", type="encounter-draft-v2",
-                                              _sort="-_lastUpdated", _count="5")
-                  if any(t.get("code") == f"encounter-{enc}" for t in (d.get("meta") or {}).get("tag") or [])]
-        if not drafts:
-            raise StepFail(f"read-back: no encounter-draft-v2 DocumentReference for Encounter/{enc}")
+        end = self.clock() + self.cfg["draft_land_s"]
+        while True:   # [PILOT-T1-SIGN-STEP-1] the AI whole-note draft must be IN the saved note (AI spans and a Plan)
+            drafts = [d for d in self.fhir.search("DocumentReference", subject=f"Patient/{self.pid}",
+                                                  type="encounter-draft-v2", _sort="-_lastUpdated", _count="5")
+                      if any(t.get("code") == f"encounter-{enc}" for t in (d.get("meta") or {}).get("tag") or [])]
+            ai = note_ai(drafts[0]) if drafts else None
+            if ai and ai["spans"] and ai["plan"]:
+                break
+            if self.clock() >= end:
+                if not drafts:
+                    raise StepFail(f"read-back: no encounter-draft-v2 DocumentReference for Encounter/{enc}")
+                raise StepFail(f"read-back: the AI draft did not reach the note — DocumentReference/{drafts[0]['id']} "
+                               f"holds {ai['spans']} AI span(s) and {'a' if ai['plan'] else 'no'} Plan after "
+                               f"{self.cfg['draft_land_s']} s (the whole-note draft did not land: the app or the "
+                               f"pilot's AI, not the T1 sign step)")
+            self.host.sleep(self.cfg["poll_s"])
+        self.ctx["ai_spans"] = ai["spans"]
+        self.ev["ai"] = f"{ai['spans']} AI span(s) in {', '.join(ai['sections'])}; Plan present"
         self.read(f"DocumentReference/{drafts[0]['id']}")
         comps = self.fhir.search("Composition", encounter=f"Encounter/{enc}", _sort="-_lastUpdated")
         if not comps:
@@ -535,11 +573,20 @@ class Journey:
         self.ev.update(draft=f"DocumentReference/{drafts[0]['id']}", composition=f"Composition/{comps[0]['id']}")
 
     # 6 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def attest(self) -> None:
+        """[PILOT-T1-SIGN-STEP-1] the note carries AI content (readback_visit read it), so Finalize must show the attest
+        box (FinalizeBottomBar: rendered only when aiContentSummary is set): wait for it by its test id, then check it."""
+        r = self.do({"op": "waitsel", "sel": ATTEST_SEL, "state": "visible", "ms": 30000}, optional=True)
+        if r.get("error"):
+            raise StepFail(f"the note carries AI content ({self.ctx.get('ai_spans', '?')} AI span(s) read back at the "
+                           f"visit) but the attest box {ATTEST_SEL} never appeared on Finalize within 30 s — a product "
+                           f"fault (aiContentSummary), not the T1 script's")
+        self.do({"op": "check", "sel": ATTEST_SEL})
+
     def sign(self) -> None:
-        attest = "I have reviewed and attest to the AI-assisted content in this note"
         self.do({"op": "clicktext", "text": "Answer the Longevity programme question", "ms": 3000}, optional=True)
         self.do({"op": "check", "label": "Enrol", "exact": True})
-        self.do({"op": "check", "label": attest, "exact": True})
+        self.attest()
         r = self.do({"op": "click", "text": "AI lines still need Confirm", "ms": 5000}, optional=True)
         if not r.get("error"):
             loop = self.do({"op": "confirmloop"})
@@ -547,7 +594,7 @@ class Journey:
             self.do({"op": "wait", "ms": 3000})
             self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
             self.do({"op": "check", "label": "Enrol", "exact": True})
-            self.do({"op": "check", "label": attest, "exact": True})
+            self.attest()
         self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
         self.readback_sign()
 

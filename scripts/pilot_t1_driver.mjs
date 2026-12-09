@@ -54,7 +54,9 @@ async function run(c) {
     case 'clicktext': await page.getByText(c.text, { exact: !!c.exact }).nth(c.nth ?? 0).click({ timeout: t }); await page.waitForTimeout(c.ms ?? 1500); return { ok: true, url: page.url() };
     case 'fill': { const loc = c.sel ? page.locator(c.sel) : page.getByLabel(c.label, { exact: !!c.exact }); await loc.nth(c.nth ?? 0).fill(c.value, { timeout: t }); await page.waitForTimeout(c.ms ?? 500); return { ok: true }; }
     case 'select': { const r = await page.locator(c.sel).nth(c.nth ?? 0).selectOption(c.value, { timeout: t }); await page.waitForTimeout(c.ms ?? 800); return { ok: true, r }; }
-    case 'check': await page.getByLabel(c.label, { exact: !!c.exact }).nth(c.nth ?? 0).check({ timeout: t }); await page.waitForTimeout(c.ms ?? 800); return { ok: true };
+    case 'check': { const loc = c.sel ? page.locator(c.sel) : page.getByLabel(c.label, { exact: !!c.exact }); await loc.nth(c.nth ?? 0).check({ timeout: t }); await page.waitForTimeout(c.ms ?? 800); return { ok: true }; }
+    // [PILOT-T1-SIGN-STEP-1] wait until c.sel's first match is c.state (visible | hidden | attached | detached) within c.ms
+    case 'waitsel': await page.locator(c.sel).first().waitFor({ state: c.state ?? 'visible', timeout: c.ms ?? t }); return { ok: true };
     case 'press': await page.keyboard.press(c.key); await page.waitForTimeout(c.ms ?? 300); return { ok: true };
     case 'wait': await page.waitForTimeout(c.ms); return { ok: true };
     case 'text': { const tx = await mainText(); return { url: page.url(), text: tx.slice(0, c.max ?? 4000) }; }
