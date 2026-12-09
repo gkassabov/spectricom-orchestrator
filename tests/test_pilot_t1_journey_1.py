@@ -33,6 +33,8 @@ UID = "22222222-2222-4222-8222-222222222222"
 PROJECT = "fac84705-a345-4d61-91fb-4cea7cc4b2b5"
 NEW = "2999-01-01T00:00:00.000Z"
 PW = "synth-pw-never-printed"
+INSTRUCTION = "http://terminology.hl7.org/CodeSystem/communication-category|instruction"   # G-1317-1
+SUMMARY_TEXT = "Hi Neil, thanks for coming in today. Your blood pressure was 142/90; we start losartan 25 mg daily."
 
 
 class FakeFhir:
@@ -91,6 +93,10 @@ def world(given="Neil", family="Hartwell"):
           subject=P, type="encounter-draft-v2")
     f.add("Composition", "comp1", {"status": "final"}, encounter="Encounter/enc1")
     f.add("Composition", "comp1f", {"status": "final"}, encounter="Encounter/enc1", status="final")
+    # G-1317-1 [PILOT-T1-RELEASE-STEP-1]: the sign kept the after-visit summary text (an `instruction` Communication), as
+    # a sign with Finalize's summary settled does
+    f.add("Communication", "avstext1", {"status": "preparation", "payload": [{"contentString": SUMMARY_TEXT}]},
+          encounter="Encounter/enc1", category=INSTRUCTION)
     f.add("Task", "enrol1", {"status": "completed"}, patient=P, _tag="longevity-enrolment")
     f.add("CarePlan", "cp1", {"status": "active"}, subject=P, category="longevity")
     f.add("ServiceRequest", "sr1", {"status": "active"}, based_on="CarePlan/cp1")
@@ -338,3 +344,65 @@ def test_j15_ai_content_but_no_attest_box_fails_sign_clearly(env):
     sign = r["steps"][t1.STEPS.index("sign")]
     assert sign["outcome"] == "FAIL" and "ai-attest-checkbox" in sign["error"] and "2 AI span(s)" in sign["error"]
     assert not [o for o in ui.ops if o.get("text") == "Sign and submit →"]
+
+
+AVS_READY = '[data-testid="finalize-avs-section"] button:has-text("Download visit summary (PDF)")'
+RELEASE = '[data-testid="signed-summary-release"]'
+RELEASE_READY = '[data-testid="signed-summary-release"]:not([disabled])'
+
+
+def test_j16_sign_waits_for_the_finalize_summary_and_release_clicks_an_enabled_button(env):
+    """[PILOT-T1-RELEASE-STEP-1] Sign and submit is pressed only once Finalize's after-visit summary has settled (its
+    "Download visit summary (PDF)" shows only when the summary text the sign keeps is set): the 00:03 ET 12-09 run signed
+    ~35 s after Review and finalize, the sign kept no summary text, and the signed visit's Release to patient stayed
+    disabled. The sign reads the kept text back by id; release waits for its button ENABLED and clicks it by test id."""
+    ui = FakeUi()
+    r = journey(env, ui=ui)
+    assert r["outcome"] == "PASS", r["steps"]
+    attest = max(i for i, o in enumerate(ui.ops) if o.get("op") == "check" and o.get("sel") == ATTEST)
+    ready = next(i for i, o in enumerate(ui.ops) if o.get("op") == "waitsel" and o.get("sel") == AVS_READY
+                 and o.get("state") == "visible")
+    sign = next(i for i, o in enumerate(ui.ops) if o.get("text") == "Sign and submit →")
+    assert attest < ready < sign
+    assert ui.ops[ready]["ms"] == t1.T1_DEFAULTS["avs_wait_s"] * 1000
+    assert r["steps"][t1.STEPS.index("sign")]["evidence"]["summary_text"] == "Communication/avstext1"
+    menu = next(i for i, o in enumerate(ui.ops) if o.get("text") == "Release summary ▸")
+    enabled = next(i for i, o in enumerate(ui.ops) if o.get("op") == "waitsel" and o.get("sel") == RELEASE_READY)
+    click = next(i for i, o in enumerate(ui.ops) if o.get("op") == "click" and o.get("sel") == RELEASE)
+    assert menu < enabled < click
+    assert not [o for o in ui.ops if o.get("text") == "Release to patient"]
+
+
+def test_j17_a_summary_that_never_settles_fails_sign_before_the_press(env):
+    """[PILOT-T1-RELEASE-STEP-1] Finalize's summary never settles (the app or the pilot's AI): sign FAILS naming the
+    summary section, and Sign and submit is never pressed (no visit is signed without its summary)."""
+    ui = SelFailUi(AVS_READY)
+    r = journey(env, ui=ui)
+    sign = r["steps"][t1.STEPS.index("sign")]
+    assert r["outcome"] == "FAIL" and sign["outcome"] == "FAIL", r["steps"]
+    assert "finalize-avs-section" in sign["error"] and "not signed" in sign["error"]
+    assert not [o for o in ui.ops if o.get("text") == "Sign and submit →"]
+    assert r["steps"][t1.STEPS.index("baseline")]["outcome"] == "SKIPPED"
+
+
+def test_j18_a_sign_that_keeps_no_summary_text_fails_sign_not_release(env):
+    """[PILOT-T1-RELEASE-STEP-1] the summary showed on Finalize but the sign kept no text (no `instruction` Communication
+    on the visit): sign FAILS on its read-back (a product fault), never later as a disabled Release."""
+    f = world()
+    f.index = [x for x in f.index if not (x[0] == "Communication" and x[2]["id"] == "avstext1")]
+    r = journey(env, fhir=f)
+    sign = r["steps"][t1.STEPS.index("sign")]
+    assert sign["outcome"] == "FAIL" and "kept no after-visit summary text" in sign["error"], r["steps"]
+    assert r["steps"][t1.STEPS.index("release")]["outcome"] == "SKIPPED"
+
+
+def test_j19_a_disabled_release_fails_release_with_its_reason(env):
+    """[PILOT-T1-RELEASE-STEP-1] Release to patient stays disabled on the signed visit's Summary: release FAILS naming the
+    button's test id and the product's reason, never an 8 s click timeout; the button is never clicked."""
+    ui = SelFailUi(RELEASE_READY)
+    r = journey(env, ui=ui)
+    rel = r["steps"][t1.STEPS.index("release")]
+    assert rel["outcome"] == "FAIL" and "signed-summary-release" in rel["error"], r["steps"]
+    assert "An empty summary cannot be released" in rel["error"]
+    assert not [o for o in ui.ops if o.get("op") == "click" and o.get("sel") == RELEASE]
+    assert r["steps"][t1.STEPS.index("ack")]["outcome"] == "SKIPPED"

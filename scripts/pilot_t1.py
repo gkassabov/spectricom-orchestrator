@@ -71,6 +71,7 @@ T1_DEFAULTS = {
     "task_wait_s": 480,
     "draft_wait_s": 300,     # [PILOT-T1-SIGN-STEP-1] now the whole draft's end (rate-window waits included), not its first section
     "draft_land_s": 60,      # [PILOT-T1-SIGN-STEP-1] the landed AI draft's autosave, read back by id
+    "avs_wait_s": 300,       # [PILOT-T1-RELEASE-STEP-1] Finalize's after-visit summary settling (AI draft + rewrite, rate-window waits included)
     "refused_owner_ids": ["824403cc", "ab0def82"],
     "refused_names": ["Vance", "Andrew", "Halvorsen"],
 }
@@ -109,6 +110,12 @@ VITALS = [("BP Systolic", "142"), ("BP Diastolic", "90"), ("Heart Rate", "78"), 
 ACK_EXT = "https://spectricom.com/fhir/StructureDefinition/avs-acknowledge-state"
 RELEASED_EXT = "urn:spectricom:ext:released-to-patient"
 ATTEST_SEL = '[data-testid="ai-attest-checkbox"]'   # FinalizeBottomBar's attest box (only when the note has AI content)
+# [PILOT-T1-RELEASE-STEP-1] FinalizeAvsSection shows "Download visit summary (PDF)" only when `!readOnly && avs` — `avs` is
+# the summary text Sign keeps (executeFinalizeEncounter's avsText); unset, the sign keeps none (VISIT-TRUTH-1 V3).
+AVS_READY_SEL = '[data-testid="finalize-avs-section"] button:has-text("Download visit summary (PDF)")'
+AVS_TEXT_CATEGORY = "http://terminology.hl7.org/CodeSystem/communication-category|instruction"
+RELEASE_SEL = '[data-testid="signed-summary-release"]'   # SignedSummarySection: disabled={empty || !payload}
+RELEASE_READY_SEL = RELEASE_SEL + ":not([disabled])"
 
 
 class StepFail(Exception):
@@ -583,6 +590,17 @@ class Journey:
                            f"fault (aiContentSummary), not the T1 script's")
         self.do({"op": "check", "sel": ATTEST_SEL})
 
+    def summary_ready(self) -> None:
+        """[PILOT-T1-RELEASE-STEP-1] the clinician signs once Finalize's after-visit summary is there: Sign keeps exactly
+        that text (avsText), and a sign before it settles keeps none — then the signed visit's Release to patient is
+        disabled ("An empty summary cannot be released."; the 00:03 ET 12-09 run). Never signs without it."""
+        s = self.cfg["avs_wait_s"]
+        r = self.do({"op": "waitsel", "sel": AVS_READY_SEL, "state": "visible", "ms": s * 1000}, optional=True)
+        if r.get("error"):
+            raise StepFail(f"Finalize's after-visit summary never settled within {s} s ([data-testid=finalize-avs-section] "
+                           f"shows no 'Download visit summary (PDF)': no summary text to sign with) — the app or the "
+                           f"pilot's AI (the AVS draft / patient rewrite), not the T1 script; the visit was not signed")
+
     def sign(self) -> None:
         self.do({"op": "clicktext", "text": "Answer the Longevity programme question", "ms": 3000}, optional=True)
         self.do({"op": "check", "label": "Enrol", "exact": True})
@@ -595,6 +613,7 @@ class Journey:
             self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
             self.do({"op": "check", "label": "Enrol", "exact": True})
             self.attest()
+        self.summary_ready()
         self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
         self.readback_sign()
 
@@ -610,7 +629,19 @@ class Journey:
             "Task", patient=f"Patient/{self.pid}", _tag="longevity-enrolment") or [None])[0], 60)
         self.ctx["enrol_task"] = enrol["id"]
         self.read(f"Task/{enrol['id']}")
-        self.ev.update(signed=f"Composition/{fin['id']}", enrolment=f"Task/{enrol['id']}")
+        # [PILOT-T1-RELEASE-STEP-1] the sign kept the summary text (an `instruction` Communication on the visit;
+        # `preparation` until released, `completed` after) — without it Release to patient is disabled
+        txt = next((c for c in self.fhir.search("Communication", encounter=f"Encounter/{enc}", category=AVS_TEXT_CATEGORY,
+                                                _sort="-_lastUpdated", _count="1")
+                    if any(str(p.get("contentString") or "").strip() for p in c.get("payload") or [])), None)
+        if not txt:
+            raise StepFail(f"read-back: the sign kept no after-visit summary text for Encounter/{enc} (no instruction "
+                           f"Communication with text) although Finalize showed the summary — a product fault; Release "
+                           f"to patient would be refused")
+        self.read(f"Communication/{txt['id']}")
+        self.ctx["summary_text"] = f"Communication/{txt['id']}"
+        self.ev.update(signed=f"Composition/{fin['id']}", enrolment=f"Task/{enrol['id']}",
+                       summary_text=f"Communication/{txt['id']}")
 
     # 7 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
     def baseline(self) -> None:
@@ -634,7 +665,14 @@ class Journey:
     # 8 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
     def release(self) -> None:
         self.do({"op": "click", "text": "Release summary ▸", "exact": True, "ms": 6000})
-        self.do({"op": "click", "text": "Release to patient", "exact": True, "ms": 5000})
+        # [PILOT-T1-RELEASE-STEP-1] the signed visit's Summary: Release to patient must be ENABLED (it is disabled while
+        # the summary has no text or the visit's payload is missing) — wait for that by test id, then click it there
+        r = self.do({"op": "waitsel", "sel": RELEASE_READY_SEL, "state": "visible", "ms": 20000}, optional=True)
+        if r.get("error"):
+            raise StepFail(f"Release to patient ({RELEASE_SEL}) stayed disabled on the signed visit's Summary for 20 s — "
+                           f"'An empty summary cannot be released.' or no visit payload: the summary the sign read back "
+                           f"({self.ctx.get('summary_text', '?')}) did not reach it — a product fault, not the T1 script's")
+        self.do({"op": "click", "sel": RELEASE_SEL, "ms": 5000})
         self.readback_release()
 
     def readback_release(self) -> None:
