@@ -1015,6 +1015,9 @@ _HANDBACK_LINE_MAX = 160
 class OutstandingWorkRule:
     id: str                  # e.g. "background"
     pattern: "re.Pattern[str]"
+    # [HANDBACK-GUARD-PROSE-FP-1] (1303) the optional `excuse_before`: a match is excused when the text before it on
+    # its line matches this — a conditional describing behaviour ("If the gate is still running after 7200 s, …").
+    excuse_before: Optional["re.Pattern[str]"] = None
 
 
 @dataclass(frozen=True)
@@ -1058,11 +1061,23 @@ def load_outstanding_work_rules(path: Path) -> Optional[tuple[OutstandingWorkRul
         if not isinstance(rid, str) or not rid or not isinstance(rx, str) or not rx or rid in seen:
             return None
         seen.add(rid)
+        xb = e.get("excuse_before")          # [HANDBACK-GUARD-PROSE-FP-1] optional; present ⇒ a non-empty regex
+        if xb is not None and (not isinstance(xb, str) or not xb):
+            return None
         try:
-            rules.append(OutstandingWorkRule(id=rid, pattern=re.compile(rx, re.IGNORECASE)))
+            rules.append(OutstandingWorkRule(id=rid, pattern=re.compile(rx, re.IGNORECASE),
+                                             excuse_before=re.compile(xb, re.IGNORECASE) if xb else None))
         except re.error:
             return None
     return tuple(rules)
+
+
+def _rule_flags(rule: OutstandingWorkRule, line: str) -> bool:
+    """[HANDBACK-GUARD-PROSE-FP-1] whether `rule` flags `line`: some match of its regex that `excuse_before` (when set)
+    does not excuse — the excuse is tested against the line's text before that match."""
+    if rule.excuse_before is None:
+        return rule.pattern.search(line) is not None
+    return any(not rule.excuse_before.search(line[:m.start()]) for m in rule.pattern.finditer(line))
 
 
 def _executor_output(lines: Sequence[str]) -> range:
@@ -1118,7 +1133,7 @@ def check_handback_invariants(log_file: Path, rules: Sequence[OutstandingWorkRul
     for rule in rules:
         for i in _executor_output(lines):
             line = lines[i]
-            if line.strip() and rule.pattern.search(line):
+            if line.strip() and _rule_flags(rule, line):
                 out.append(HandbackViolation(name, "outstanding-work", rule.id, i + 1,
                                              line.strip()[:_HANDBACK_LINE_MAX]))
                 break

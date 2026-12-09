@@ -50,7 +50,8 @@ Usage:
 Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken;
       5 refused (a parked leg while the nightly full gate runs or in its window);
       6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call);
-      7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait).
+      7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait);
+      8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos or $HOME).
 Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
 standard library only, plus PyYAML for the config (absent ⇒ the 2-worker fallback).
 """
@@ -60,6 +61,7 @@ import fcntl
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -256,6 +258,107 @@ def u1_refusal(cmd: list[str], whole_suite: bool, gate_call) -> str:
         return "a pre-READY `vitest related` leg"
     if whole_suite:
         return "a whole-suite vitest leg (--whole-suite)"
+    return ""
+
+
+# ── WIDE GREP (HEAVY-LEG-NO-WIDE-GREP-1, Kanban 1311; SESSION-BOOT rule -19 (d), D-S7CORE76-19) ──────────────────────────
+# A recursive grep (grep/egrep/fgrep -r/-R, rg) over a repo root, ~/_eos or $HOME walks node_modules, logs and worktrees
+# beside a route. Refused (exit 8, nothing run, before any lock wait) unless every path it searches is narrower. A
+# `bash|sh -c '…'` leg is read segment by segment (|, ;, &&, ||, &). No path operand = the working directory.
+EXIT_WIDE_GREP = 8
+WIDE_GREP_RULE = "SESSION-BOOT rule -19 (d) no repo-wide greps"
+_GREP_VALUE_SHORT = set("efmABCdDX")                      # grep short options whose value may be the next word
+_GREP_VALUE_LONG = {"--regexp", "--file", "--max-count", "--after-context", "--before-context", "--context",
+                    "--include", "--exclude", "--exclude-dir", "--exclude-from", "--directories", "--devices", "--label",
+                    "--binary-files", "--color", "--colour", "--group-separator"}
+_RG_VALUE_OPTS = {"-e", "--regexp", "-f", "--file", "-g", "--glob", "--iglob", "-t", "--type", "-T", "--type-not",
+                  "-m", "--max-count", "-A", "--after-context", "-B", "--before-context", "-C", "--context", "-j",
+                  "--threads", "-M", "--max-columns", "--max-depth", "-d", "--max-filesize", "--type-add", "-E",
+                  "--encoding", "-r", "--replace", "--sort", "--sortr", "--ignore-file", "--path-separator"}
+_SHELL_OPS = {"|", "||", "&&", ";", "&", "|&"}
+
+
+def _grep_paths(seg: list[str]):
+    """The paths a recursive grep / rg segment searches (`[]` = the working directory), or None when the segment is
+    not a recursive grep."""
+    prog = os.path.basename(seg[0]) if seg else ""
+    rg = prog == "rg"
+    if not rg and prog not in ("grep", "egrep", "fgrep"):
+        return None
+    recursive, has_pattern_opt, pos, i = rg, False, [], 1
+    while i < len(seg):
+        w = seg[i]
+        if w == "--":
+            pos += seg[i + 1:]
+            break
+        if w.startswith("--"):
+            name = w.split("=", 1)[0]
+            recursive |= name in ("--recursive", "--dereference-recursive")
+            has_pattern_opt |= name in ("--regexp", "--file")
+            if "=" not in w and name in (_RG_VALUE_OPTS if rg else _GREP_VALUE_LONG):
+                i += 1
+        elif w.startswith("-") and len(w) > 1:
+            if rg:
+                has_pattern_opt |= w[:2] in ("-e", "-f")
+                if w in _RG_VALUE_OPTS:
+                    i += 1
+            else:
+                for j, c in enumerate(w[1:]):
+                    recursive |= c in "rR"
+                    has_pattern_opt |= c in "ef"
+                    if c in _GREP_VALUE_SHORT:
+                        if j == len(w) - 2:
+                            i += 1                  # the value is the next word
+                        break                       # the rest of this word is the value
+        else:
+            pos.append(w)
+        i += 1
+    if not recursive:
+        return None
+    return pos if has_pattern_opt else pos[1:]
+
+
+def _segments(cmd: list[str]) -> list[list[str]]:
+    """The simple commands of a leg: CMD itself, or each segment of a `bash|sh -c '…'` script."""
+    if len(cmd) >= 3 and os.path.basename(cmd[0]) in ("bash", "sh") and cmd[1] == "-c":
+        try:
+            lex = shlex.shlex(cmd[2], posix=True, punctuation_chars=True)
+            lex.whitespace_split = True
+            words = list(lex)
+        except ValueError:
+            return [cmd]
+        segs, cur = [], []
+        for w in words:
+            if w in _SHELL_OPS:
+                segs.append(cur)
+                cur = []
+            else:
+                cur.append(w)
+        return [s for s in segs + [cur] if s]
+    return [cmd]
+
+
+def wide_grep_refusal(cmd: list[str], cwd: Path, home: Path) -> str:
+    """What rule -19 refuses in CMD ('' when the leg may run): a recursive grep / rg whose searched path (none = `cwd`)
+    is $HOME, ~/_eos or a repo root (a directory holding `.git`)."""
+    wide = {home.resolve(), (home / "_eos").resolve()}
+
+    def where(raw: str, base: Path) -> Path:
+        raw = str(home) + raw[1:] if raw == "~" or raw.startswith("~/") else raw
+        p = Path(raw.replace("${HOME}", str(home)).replace("$HOME", str(home)))
+        return (p if p.is_absolute() else base / p).resolve()
+
+    for seg in _segments(cmd):
+        if seg[0] == "cd" and len(seg) == 2:            # `cd DIR && grep -rn …` searches DIR
+            cwd = where(seg[1], cwd)
+            continue
+        paths = _grep_paths(seg)
+        if paths is None:
+            continue
+        for raw in paths or ["."]:
+            p = where(raw, cwd)
+            if p in wide or (p / ".git").exists():
+                return "`%s` searches %s%s" % (" ".join(seg)[:120], p, " (a repo root)" if p not in wide else "")
     return ""
 
 
@@ -525,6 +628,11 @@ def cmd_run(a) -> int:
                          "gate runs the related set once. Only a gate's own run passes --gate-call %s; nothing run"
             % (U1_RULE, why, "|".join(GATE_CALLS)))
         return EXIT_U1
+    why = wide_grep_refusal(cmd, Path.cwd(), Path(os.environ.get("HOME") or Path.home()))
+    if why:                                             # [HEAVY-LEG-NO-WIDE-GREP-1] (1311) rule -19
+        say(st_path, st, "REFUSED — %s: %s; name the narrower path the search needs (a folder or files under the repo, "
+                         "never its root, ~/_eos or $HOME); nothing run" % (WIDE_GREP_RULE, why))
+        return EXIT_WIDE_GREP
     if a.gate_call:
         st["gate_call"] = a.gate_call
     if a.priority == "parked":

@@ -504,6 +504,17 @@ def patch_files(text: str) -> tuple[list[tuple[str, str]], Optional[str]]:
     return out, None
 
 
+def _grant_words(raw: str) -> str:
+    """[PREFIRE-GRANT-DENYWORD-1] (1304) a grant line with every path word of its `code spans` (a word with a '/' or a
+    file extension — what rule8_grants grants) removed: the deny words judge the grant's own words, never the names of
+    the files it grants (1277: `labs-grid-order-open-hides-1.test.tsx` read as OPEN). Every other word stays (`OPEN`)."""
+    def is_path(w: str) -> bool:
+        w = re.sub(r":\d[\d,\-–]*$", "", w.strip("\"'“”‘’,;").rstrip(".:"))
+        return "/" in w or re.search(r"\.[A-Za-z]\w{0,5}$", w) is not None
+
+    return _SPAN.sub(lambda m: " " + " ".join(w for w in m.group(1).split() if not is_path(w)) + " ", raw)
+
+
 def rule8_grants(filepath: Path) -> tuple[list[str], list[str]]:
     """(granted paths, lines not counted). A grant is a line under the brief's `## RULE #8` heading(s), outside a code
     fence and not indented 4+ columns (r4, VERIFY-r3 m-3: an indented code block), carrying the upper-case word GRANT AND
@@ -526,7 +537,7 @@ def rule8_grants(filepath: Path) -> tuple[list[str], list[str]]:
         if _INDENTED.match(raw):                    # r4 (VERIFY-r3 m-3): an indented code block is not the brief
             pending.append("(indented 4+ columns, not counted) " + raw.strip()[:100])
             continue
-        if not _GRANT_GIVEN.search(_MD.sub("", raw).replace("_", "")) or _GRANT_NOT_YET.search(raw):
+        if not _GRANT_GIVEN.search(_MD.sub("", raw).replace("_", "")) or _GRANT_NOT_YET.search(_grant_words(raw)):
             pending.append(raw.strip()[:120])
             continue
         words = []
@@ -1297,6 +1308,12 @@ def operability_answers(filepath: Path) -> Optional[dict[str, str]]:
     return answers
 
 
+# [PREFIRE-OPX1-BARE-LINE-1] (1312) a bare 'none' / 'n/a' answer is the recurring authoring miss (1299, 1302: "Telemetry:
+# none new."): the refusal names the fix, not only the rule.
+OPEX_NONE_FIX = (". FIX: write >= 3 words of reason after none/n/a on that line, e.g. 'Telemetry: none new — the "
+                 "existing report already names each step' ('none new.' alone is one word, not a reason)")
+
+
 def _answer_problem(answer: str) -> Optional[str]:
     """Why an Operability answer does not count, or None. Empty, or 'none'/'n/a' with fewer than three words after."""
     if not _WORD.search(answer):
@@ -1326,10 +1343,13 @@ def check_operability(filepath: Path) -> OpexVerdict:
         if not wrong:
             return OpexVerdict(True, "OPX-1 ✅ Operability & safety — Telemetry · Failure mode · Rollback · Agent "
                                      "permissions · PHI answered (row %d ≥ %d)" % (row, OPEX_FROM_ROW))
+    bare = answers is not None and any(l in answers and _NONE.match(answers[l]) and _answer_problem(answers[l])
+                                       for l in OPEX_LABELS)
     return OpexVerdict(False, "OPX-1 ❌ OPERABILITY — row %d ≥ %d (D-S7CORE33-20) and the brief %s. Five non-empty "
                               "lines are required — Telemetry: · Failure mode + degraded path: · Rollback / kill switch: · "
                               "Agent permissions (Rule of Two): · PHI & protected paths: — 'none' / 'n/a' only with a "
-                              "reason" % (row, OPEX_FROM_ROW, wrong if answers is None else "is not complete: " + wrong))
+                              "reason" % (row, OPEX_FROM_ROW, wrong if answers is None else "is not complete: " + wrong)
+                       + (OPEX_NONE_FIX if bare else ""))
 
 
 def allowed_paths(filepath: Path) -> Optional[list[str]]:

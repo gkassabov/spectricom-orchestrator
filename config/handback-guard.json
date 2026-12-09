@@ -59,6 +59,8 @@
     {
       "id": "in-flight",
       "regex": "\\b(?:suite|run|re-?run|gates?|baseline|vitest|tests?|half|batch(?:es)?)\\b[^.\\n]{0,60}?\\b(?:still (?:running|in progress|executing)|in flight)\\b",
+      "excuse_before": "\\b(?:if|when|whenever|unless)\\b[^.;:!?,\\n]{0,40}$",
+      "excuse_why": "HANDBACK-GUARD-PROSE-FP-1 (Kanban 1303): a match whose clause opens with a conditional describes what the code does ('If the gate is still running after 7200 s, the leg is refused' — 1289's handback line 15), not the executor's own unfinished work; the status forms ('Tests are still running') still flag.",
       "evidence": [
         "toni-25-careplan-dup-1-warn-never-silently-duplicate-20260920-221243.log",
         "toni-38-p9-compose-1-one-predicate-for-programme-blocks-20260921-150436.log",
