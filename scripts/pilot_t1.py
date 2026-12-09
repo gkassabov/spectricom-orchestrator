@@ -59,7 +59,8 @@ T1_DEFAULTS = {
     "clinician_email": "marsh-pilot@spectricom.local",
     "ma_email": "ma-pilot@spectricom.local",
     "profile": "htn-prediabetes-52m",
-    "lane": "1",
+    "lane": "1",             # [PILOT-T1-TWIN-LANE-1] the FIRST lane tried; a lane with a live run moves the twin on
+    "max_lane": "19",        # … up to cli.ts MAX_LANE (never down to lane 0, kept for hand runs)
     "run_tag": "t1auto",
     "pw_source_user": "647f2ffe-ce04-489e-9478-8f6e87e17f09",                # E1 synth user sit-reyes (D-S7CORE70-07)
     "psql": ["docker", "exec", "-i", "medplum-server-postgres-1", "psql", "-U", "medplum", "-d", "medplum", "-At"],
@@ -120,6 +121,18 @@ RELEASE_READY_SEL = RELEASE_SEL + ":not([disabled])"
 
 class StepFail(Exception):
     pass
+
+
+# [PILOT-T1-TWIN-LANE-1] cli.ts seedRun's refusal when its run tag + lane already has a live run in this tree (liveConflicts):
+# `refused: run <id>[, <id>…] (run tag <tag>, lane <n>) is not reset; reset it first (…)`
+LANE_BUSY_RE = re.compile(r"refused: run (\S+(?:, \S+)*) \(run tag (\S+), lane (\d+)\) is not reset")
+
+
+class LaneBusy(StepFail):
+    """The l-enrol CLI refused a lane: a live (not reset) run of this run tag holds it. The twin moves to the next lane."""
+    def __init__(self, sub: str, runs: list):
+        super().__init__(f"journey:l-enrol {sub}: run {', '.join(runs)} is not reset")
+        self.runs = runs
 
 
 def note_ai(doc: dict) -> dict:
@@ -326,13 +339,9 @@ class Journey:
         self.ctx.update(given=given, family=family,
                         email=f"t1.{given}.{family}.{stamp}-pilot@patient.spectricom.local".lower())
         t = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
-        common = ["--profile", self.cfg["profile"], "--stage", "history", "--t", t, "--at", "12:00",
-                  "--owner", self.cfg["owner"], "--lane", self.cfg["lane"], "--run-tag", self.cfg["run_tag"],
-                  "--given", given, "--family", family]
-        out = self.cli(["plan", *common], self.cfg["seed_env"])
-        if "0 violations" not in out or any(n in out for n in self.cfg["refused_names"]):
-            raise StepFail("plan: not 0 violations, or it names a refused name — nothing seeded")
-        out = self.cli(["seed", *common], self.cfg["seed_env"])
+        out = self.seed_lane(["--profile", self.cfg["profile"], "--stage", "history", "--t", t, "--at", "12:00",
+                              "--owner", self.cfg["owner"], "--run-tag", self.cfg["run_tag"],
+                              "--given", given, "--family", family])
         m = re.search(rf"\b({re.escape(self.cfg['run_tag'])}-\d+)\b", out)
         p = re.search(r"Patient/([0-9a-f-]{36})", out)
         if not m or not p or "0 violations" not in out:
@@ -361,12 +370,46 @@ class Journey:
             raise StepFail(f"read-back: Patient/{self.pid} does not carry the run tag {self.ctx['run']}")
         self.ev.update(patient=f"Patient/{self.pid}", user=f"User/{self.ctx['user']}", email=self.ctx["email"])
 
+    def seed_lane(self, common: list) -> str:
+        """[PILOT-T1-TWIN-LANE-1] plan → seed on the first lane from cfg `lane` up to `max_lane` that no live run of this
+        run tag holds in this pilot tree (cli.ts liveConflicts: one live run per run tag + lane per tree — a refresh
+        retried on the same sha reuses its tree, so the earlier run's live list refused lane 1 at 00:47 ET 12-09). A
+        lane refused as "is not reset" (by plan or seed) is skipped, its live runs kept in the evidence; any other
+        refusal FAILS at once. Every lane taken → FAIL naming the live runs and the reset George runs: T1 resets nothing.
+        Returns the seed's output; the evidence names the lane used."""
+        first, last = int(self.cfg["lane"]), int(self.cfg.get("max_lane", 19))
+        skipped = self.ev.setdefault("lanes_skipped", [])
+        for lane in range(first, last + 1):
+            args = [*common, "--lane", str(lane)]
+            try:
+                out = self.cli(["plan", *args], self.cfg["seed_env"])
+                if "0 violations" not in out or any(n in out for n in self.cfg["refused_names"]):
+                    raise StepFail("plan: not 0 violations, or it names a refused name — nothing seeded")
+                out = self.cli(["seed", *args], self.cfg["seed_env"])
+            except LaneBusy as e:
+                skipped.append({"lane": str(lane), "live_runs": e.runs})
+                nxt = f"trying lane {lane + 1}" if lane < last else "no lane left"
+                self.log(f"t1: lane {lane} holds live run(s) {', '.join(e.runs)} (run tag {self.cfg['run_tag']}) — {nxt}")
+                continue
+            self.ev["lane"] = str(lane)
+            return out
+        live = "; ".join(f"lane {s['lane']}: {', '.join(s['live_runs'])}" for s in skipped)
+        msg = (f"every lane {first}-{last} of run tag {self.cfg['run_tag']} holds a live run — nothing seeded; T1 resets "
+               f"nothing. George: reset one (it DELETES that run's synthetic FHIR records): cd {self.tree} && npx "
+               f"--no-install tsx --env-file={self.cfg['seed_env']} sit/journey/l-enrol/cli.ts reset --run <runId>, "
+               f"then re-run the refresh. Live runs (all in the evidence's lanes_skipped): {live}")
+        self.log(f"t1: {msg}")   # whole here; the report's error is cut at 500 characters
+        raise StepFail(msg)
+
     def cli(self, args: list, envf: str) -> str:
         r = self.host.run(["npx", "--no-install", "tsx", f"--env-file={envf}", "sit/journey/l-enrol/cli.ts", *args],
                           cwd=str(self.tree), env=pr.node_env(self.rcfg), timeout=900)
         out = r.stdout or ""
         safe = "\n".join(ln for ln in out.splitlines() if not re.search(r"secret|password|token", ln, re.I))
         self.log(f"t1: l-enrol {args[0]} exit {r.returncode}: " + " | ".join(safe.splitlines()[-4:])[:400])
+        busy = LANE_BUSY_RE.search(out)   # [PILOT-T1-TWIN-LANE-1] a live run holds this lane: the caller moves on
+        if busy:
+            raise LaneBusy(args[0], [x.strip() for x in busy.group(1).split(",") if x.strip()])
         if r.returncode != 0:
             raise StepFail(f"journey:l-enrol {args[0]} exit {r.returncode}")
         return out

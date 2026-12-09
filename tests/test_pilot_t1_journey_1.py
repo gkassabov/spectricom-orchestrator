@@ -406,3 +406,88 @@ def test_j19_a_disabled_release_fails_release_with_its_reason(env):
     assert "An empty summary cannot be released" in rel["error"]
     assert not [o for o in ui.ops if o.get("op") == "click" and o.get("sel") == RELEASE]
     assert r["steps"][t1.STEPS.index("ack")]["outcome"] == "SKIPPED"
+
+
+LIVE_1 = "t1auto-1796792132040"   # the 23:55 ET 12-08 run left live on lane 1 of the a170c00e tree
+
+
+class BusyHost(FakeHost):
+    """[PILOT-T1-TWIN-LANE-1] a FakeHost whose l-enrol CLI refuses as cli.ts does (exit 1, `refused: …`): `busy` maps
+    (subcommand, lane) → the live run ids on that run tag + lane; `refuse` maps a subcommand to any other refusal."""
+    def __init__(self, busy=None, refuse=None):
+        super().__init__()
+        self.busy, self.refuse = busy or {}, refuse or {}
+
+    def run(self, argv, cwd=None, env=None, timeout=None, stdout=None):
+        if is_cli(argv):
+            sub = argv[argv.index("sit/journey/l-enrol/cli.ts") + 1]
+            lane = argv[argv.index("--lane") + 1] if "--lane" in argv else None
+            runs = self.busy.get((sub, lane))
+            if runs:
+                self.calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 1, f"refused: run {', '.join(runs)} (run tag t1auto, lane {lane}) "
+                                                            f"is not reset; reset it first (npm run journey:l-enrol -- "
+                                                            f"reset --run <runId>)\n", None)
+            if sub in self.refuse:
+                self.calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 1, f"refused: {self.refuse[sub]}\n", None)
+        return super().run(argv, cwd, env, timeout, stdout)
+
+
+def cli_calls(h, sub):
+    return [c for c in h.calls if is_cli(c) and c[c.index("sit/journey/l-enrol/cli.ts") + 1] == sub]
+
+
+def lanes_of(h, sub):
+    return [c[c.index("--lane") + 1] for c in cli_calls(h, sub)]
+
+
+def test_j20_a_live_run_on_lane_1_moves_the_twin_to_lane_2(env):
+    """[PILOT-T1-TWIN-LANE-1] the seed refuses lane 1 ("run t1auto-… (run tag t1auto, lane 1) is not reset": the 00:47
+    ET 12-09 refresh, retried on the same tree): the twin re-runs plan and seed on lane 2 and the journey goes on; the
+    lane used and the skipped live run are in the twin's evidence; T1 never resets anything."""
+    h = BusyHost(busy={("seed", "1"): [LIVE_1]})
+    r = journey(env, host=h)
+    assert r["outcome"] == "PASS", r["steps"]
+    assert lanes_of(h, "plan") == ["1", "2"] and lanes_of(h, "seed") == ["1", "2"]
+    ev = r["steps"][0]["evidence"]
+    assert ev["lane"] == "2" and ev["lanes_skipped"] == [{"lane": "1", "live_runs": [LIVE_1]}]
+    assert not cli_calls(h, "reset") and not cli_calls(h, "cleanup")
+
+
+def test_j21_a_plan_refusal_on_a_lane_moves_on_too(env):
+    """[PILOT-T1-TWIN-LANE-1] "is not reset" from the plan (lane 1) or the seed (lane 2) both move to the next lane; the
+    twin seeds on lane 3 and names both skipped lanes' live runs."""
+    h = BusyHost(busy={("plan", "1"): [LIVE_1], ("seed", "2"): ["t1auto-1", "t1auto-2"]})
+    r = journey(env, host=h)
+    assert r["steps"][0]["outcome"] == "PASS", r["steps"][0]
+    assert lanes_of(h, "plan") == ["1", "2", "3"] and lanes_of(h, "seed") == ["2", "3"]
+    ev = r["steps"][0]["evidence"]
+    assert ev["lane"] == "3" and [s["lane"] for s in ev["lanes_skipped"]] == ["1", "2"]
+    assert ev["lanes_skipped"][1]["live_runs"] == ["t1auto-1", "t1auto-2"]
+
+
+def test_j22_every_lane_taken_fails_twin_naming_the_live_runs_and_the_reset(env):
+    """[PILOT-T1-TWIN-LANE-1] lanes 1–19 all hold a live t1auto run: twin FAILS naming each live run and the reset
+    command for George; lane 0 (hand runs) is never tried; no member invite, no password write, no reset by T1."""
+    h = BusyHost(busy={("seed", str(n)): [f"t1auto-{n:02d}"] for n in range(1, 20)})
+    r = journey(env, host=h)
+    twin = r["steps"][0]
+    assert r["outcome"] == "FAIL" and twin["outcome"] == "FAIL", r["steps"]
+    assert lanes_of(h, "seed") == [str(n) for n in range(1, 20)] and "0" not in lanes_of(h, "plan")
+    assert "every lane 1-19" in twin["error"] and "T1 resets nothing" in twin["error"] and "reset --run" in twin["error"]
+    assert [s["live_runs"] for s in twin["evidence"]["lanes_skipped"]] == [[f"t1auto-{n:02d}"] for n in range(1, 20)]
+    assert [ln for ln in env["lines"] if "every lane 1-19" in ln and "lane 19: t1auto-19" in ln and "reset --run" in ln]
+    assert not cli_calls(h, "member") and not cli_calls(h, "reset") and not [c for c in h.calls if c[0] == "docker"]
+    assert r["steps"][1]["outcome"] == "SKIPPED"
+
+
+def test_j23_any_other_refusal_still_fails_at_once(env):
+    """[PILOT-T1-TWIN-LANE-1] a refusal that is not "is not reset" (a Patient of that name exists) FAILS twin on lane 1
+    with the l-enrol exit, and no other lane is tried."""
+    h = BusyHost(refuse={"seed": "a Patient named Neil Hartwell already exists (Patient/x); it is not on any live "
+                                 "creation list"})
+    r = journey(env, host=h)
+    twin = r["steps"][0]
+    assert twin["outcome"] == "FAIL" and "journey:l-enrol seed exit 1" in twin["error"], r["steps"]
+    assert lanes_of(h, "plan") == ["1"] and lanes_of(h, "seed") == ["1"]
