@@ -91,6 +91,35 @@ async function run(c) {
       });
       return { ok: true, pressed: r.length, r: r.join(',') };
     }
+    // [PILOT-T1-SIGN-BLOCKERS-1] Finalize's sign bar as it stands (FinalizeBottomBar): Sign enabled / disabled / absent, the
+    // held reason, the holds (sign-blockers: sign-blocker-<kind>), the lines (sign-checks: sign-check-<kind>[-<id>] with
+    // their class), the note check's flags and its acknowledgement box, the attest box, the "I reviewed them" banner.
+    // textContent, not innerText: the flags sit in the collapsed (display:none) review details. Read only.
+    case 'signstate': return await page.evaluate(() => {
+      const q = (s) => document.querySelector(s);
+      const all = (s) => Array.from(document.querySelectorAll(s));
+      const txt = (e) => (e ? e.textContent || '' : '').replace(/\s+/g, ' ').replace(/ ▸$/, '').trim();
+      const box = (id) => {
+        const e = q(`[data-testid="${id}"]`);
+        if (!e) return null;
+        const i = e.matches('input') ? e : e.querySelector('input[type=checkbox]');
+        return i && i.checked ? 'checked' : 'unchecked';
+      };
+      const ackInput = q('[data-testid="soap-check-ack-checkbox"]');
+      const ackLabel = ackInput ? txt((ackInput.labels && ackInput.labels[0]) || ackInput.closest('[data-testid="soap-check-ack-block"]')) : '';
+      const btn = q('[data-testid="encounter-sign-button"]');
+      return {
+        sign: btn ? (btn.disabled ? 'disabled' : 'enabled') : 'absent',
+        held: txt(q('[data-testid="sign-held-reason"]')),
+        blockers: all('[data-testid="sign-blockers"] [data-testid^="sign-blocker-"]').map((e) => ({ id: e.getAttribute('data-testid').slice(13), text: txt(e) })),
+        checks: all('[data-testid="sign-checks"] [data-testid^="sign-check-"]').map((e) => ({ id: e.getAttribute('data-testid').slice(11), cls: e.getAttribute('data-sign-class'), text: txt(e) })),
+        flags: all('[data-testid="soap-check-ack-flag"]').map(txt),
+        checkAck: box('soap-check-ack-checkbox'),
+        checkAckLabel: ackLabel.replace(/Required before Sign and submit$/, '').trim(),
+        attest: box('ai-attest-checkbox'),
+        restore: !!q('[data-testid="ai-marks-restore-reviewed"]'),
+      };
+    });
     case 'errors': return { e: consoleErrors.splice(0) };
     default: return { error: 'unknown op ' + c.op };
   }

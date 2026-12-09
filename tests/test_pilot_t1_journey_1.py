@@ -491,3 +491,146 @@ def test_j23_any_other_refusal_still_fails_at_once(env):
     twin = r["steps"][0]
     assert twin["outcome"] == "FAIL" and "journey:l-enrol seed exit 1" in twin["error"], r["steps"]
     assert lanes_of(h, "plan") == ["1"] and lanes_of(h, "seed") == ["1"]
+
+
+SIGN_READY = '[data-testid="encounter-sign-button"]:not([disabled])'
+CHECK_ACK = '[data-testid="soap-check-ack-checkbox"]'
+RESTORE = '[data-testid="ai-marks-restore-reviewed"]'
+# the 01:16 ET 12-09 pilot note (Patient/5ebcd955, DocumentReference/a40b6266): check-note.ts checkNote over it and its
+# chart record gives these two flags — the bar's acknowledgement box "I have reviewed all 2 flags" held Sign
+FLAGS_0116 = [
+    "“He stopped lisinopril 10 mg about two months ago due to a dry, tickly cough that resolved after stopping the "
+    "medication.” — lisinopril 10 mg not found in the medication list or the transcript",
+    "“He drinks 3 cups of coffee daily, 2–3 beers on weekends, never smokes, and works as a project manager sitting 8–9 "
+    "hours per day.” — works is denied here, but the transcript states it: “Let me tell you a little about how the "
+    "programme works…”",
+]
+
+
+class BarUi(FakeUi):
+    """[PILOT-T1-SIGN-BLOCKERS-1] a FakeUi with FinalizeBottomBar's Sign: disabled while a hold stands (its click times
+    out, as at 01:17 ET 12-09). `holds` the bar's holds {kind: words}; `flags` the note check's flags — its acknowledgement
+    box, unticked, is the `check` hold until ticked by its test id; `late` hides the box from the first `signstate` (the
+    check still loading); `restore` shows the "I reviewed them" banner; `checks` the bar's lines; `held` its held reason."""
+    def __init__(self, flags=(), holds=None, checks=(), late=False, restore=False, held=None):
+        super().__init__()
+        self.flags, self.holds, self.checks, self.late, self.held = list(flags), dict(holds or {}), list(checks), late, held
+        self.reads = 0
+        if self.flags:
+            self.holds["check"] = "Acknowledge the note check"
+        if restore:
+            self.holds["restore"] = "Review the AI-drafted sections"
+
+    def label(self):
+        return "I have reviewed the flag" if len(self.flags) == 1 else f"I have reviewed all {len(self.flags)} flags"
+
+    def op(self, cmd, timeout=600):
+        o, sel = cmd.get("op"), cmd.get("sel")
+        if o == "signstate":
+            self.ops.append(cmd)
+            self.reads += 1
+            hide = self.late and self.reads == 1
+            held = self.held if self.held is not None else (
+                f"Required before Sign and submit: “{self.label()}”" if "check" in self.holds else "")
+            return {"sign": "disabled" if self.holds else "enabled", "held": "" if hide else held,
+                    "blockers": [{"id": k, "text": v} for k, v in self.holds.items() if not (hide and k == "check")],
+                    "checks": list(self.checks), "flags": [] if hide else list(self.flags),
+                    "checkAck": None if hide or not self.flags else ("unchecked" if "check" in self.holds else "checked"),
+                    "checkAckLabel": self.label(), "attest": "checked", "restore": "restore" in self.holds}
+        if (o == "check" and sel == CHECK_ACK) or (o == "click" and sel == RESTORE):
+            self.ops.append(cmd)
+            self.holds.pop("check" if sel == CHECK_ACK else "restore", None)
+            return {"ok": True}
+        if o == "waitsel" and sel == SIGN_READY:
+            self.ops.append(cmd)
+            return {"error": "TimeoutError: locator.waitFor: Timeout 60000ms exceeded."} if self.holds else {"ok": True}
+        if o == "click" and cmd.get("text") == "Sign and submit →" and self.holds:
+            self.ops.append(cmd)
+            return {"error": "TimeoutError: locator.click: Timeout 15000ms exceeded. - locator resolved to <button disabled "
+                             "type=\"button\" data-testid=\"encounter-sign-button\">"}
+        return super().op(cmd, timeout)
+
+
+def idx(ui, pred):
+    return [i for i, o in enumerate(ui.ops) if pred(o)]
+
+
+def test_j24_the_note_check_acknowledgement_is_ticked_by_testid_before_sign(env):
+    """[PILOT-T1-SIGN-BLOCKERS-1] the 01:16 ET 12-09 state: the AI note's check has 2 flags, so the bar's acknowledgement
+    box ("I have reviewed all 2 flags") holds Sign. T1 reads the bar, ticks the box by its test id (the flags kept in the
+    evidence), waits for Sign ENABLED by its test id, then presses it — after the summary settled."""
+    ui = BarUi(flags=FLAGS_0116)
+    r = journey(env, ui=ui)
+    assert r["outcome"] == "PASS", r["steps"]
+    ready = idx(ui, lambda o: o.get("op") == "waitsel" and o.get("sel") == AVS_READY)[0]
+    ack = idx(ui, lambda o: o.get("op") == "check" and o.get("sel") == CHECK_ACK)
+    enabled = idx(ui, lambda o: o.get("op") == "waitsel" and o.get("sel") == SIGN_READY)
+    sign = idx(ui, lambda o: o.get("text") == "Sign and submit →")
+    assert len(ack) == 1 and len(enabled) == 1 and len(sign) == 1
+    assert ready < ack[0] < enabled[0] < sign[0]
+    assert ui.ops[enabled[0]]["ms"] == t1.T1_DEFAULTS["sign_ready_s"] * 1000
+    ev = r["steps"][t1.STEPS.index("sign")]["evidence"]
+    assert "I have reviewed all 2 flags" in ev["note_check"] and "2 flag(s)" in ev["note_check"]
+    assert "works is denied here" in ev["note_check"]
+    assert not [o for o in ui.ops if o.get("op") == "check" and "reviewed" in str(o.get("label", ""))]
+
+
+def test_j25_a_box_that_comes_late_is_ticked_on_the_second_look(env):
+    """[PILOT-T1-SIGN-BLOCKERS-1] the note check is still loading at the first look (no box, Sign disabled): the wait for
+    Sign fails once, the bar is read again, the box is there and ticked, and the second wait finds Sign enabled."""
+    ui = BarUi(flags=FLAGS_0116[1:], late=True)
+    r = journey(env, ui=ui)
+    assert r["outcome"] == "PASS", r["steps"]
+    assert len(idx(ui, lambda o: o.get("op") == "check" and o.get("sel") == CHECK_ACK)) == 1
+    assert len(idx(ui, lambda o: o.get("op") == "waitsel" and o.get("sel") == SIGN_READY)) == 2
+    assert "I have reviewed the flag" in r["steps"][t1.STEPS.index("sign")]["evidence"]["note_check"]
+
+
+def test_j26_a_safety_hold_fails_sign_named_never_cleared(env):
+    """[PILOT-T1-SIGN-BLOCKERS-1] a C-SSRS hold, a med-rec hold and an unanswered hard stop stand at Sign: T1 clears none
+    of them — sign FAILS first naming them as SAFETY holds (a product or journey fault), with the bar's holds and lines;
+    Sign and submit is never pressed and the whole message is logged."""
+    hard = {"id": "hard-stop-unassessed-s1", "cls": "hold", "text": "Omega-3: answer each hard stop before Sign — Bleeding"}
+    ui = BarUi(holds={"cssrs": "C-SSRS assessment", "med-rec": "Medication reconciliation — complete it, or skip with a "
+                                                               "reason"}, checks=[hard])
+    r = journey(env, ui=ui)
+    sign = r["steps"][t1.STEPS.index("sign")]
+    assert r["outcome"] == "FAIL" and sign["outcome"] == "FAIL", r["steps"]
+    err = sign["error"]
+    assert err.startswith("SAFETY hold(s) T1 never clears: C-SSRS item 9 assessment, medication reconciliation, "
+                          "Longevity hard stop unanswered") and "not the T1 script's" in err
+    assert "encounter-sign-button" in err and "stayed disabled" in err and "locator.click" not in err
+    assert not idx(ui, lambda o: o.get("text") == "Sign and submit →")
+    assert not idx(ui, lambda o: o.get("op") in ("check", "click") and "cssrs" in str(o.get("sel", "")) + str(o.get("text", "")))
+    assert [ln for ln in env["lines"] if "SAFETY hold(s)" in ln and "Omega-3: answer each hard stop" in ln]
+    assert r["steps"][t1.STEPS.index("baseline")]["outcome"] == "SKIPPED"
+
+
+def test_j27_a_hold_t1_does_not_answer_fails_with_the_bar_held_reason_and_lines(env):
+    """[PILOT-T1-SIGN-BLOCKERS-1] the attest box and an AI line still stand after T1's answers: sign FAILS with the bar's
+    held reason, its holds and its lines — not a bare 15 s click timeout, not a safety hold; Sign is never pressed."""
+    held = "Required before Sign and submit: “I have reviewed and attest to the AI-assisted content in this note”"
+    ui = BarUi(holds={"attest": "Acknowledge the AI-assisted note", "marks": "1 AI line still needs Confirm or Remove · "
+                                                                             "Review the AI lines"},
+               checks=[{"id": "mark-mark:subjective:s2:f1", "cls": "hold", "text": "AI line · Subjective"},
+                       {"id": "plan", "cls": "stop", "text": "No Plan · A&P"}], held=held)
+    r = journey(env, ui=ui)
+    sign = r["steps"][t1.STEPS.index("sign")]
+    assert sign["outcome"] == "FAIL", r["steps"]
+    err = sign["error"]
+    assert held in err and "attest “Acknowledge the AI-assisted note”" in err and "marks “1 AI line" in err
+    assert "hold “AI line · Subjective”" in err and not err.startswith("SAFETY") and "Timeout 15000ms" not in err
+    assert not idx(ui, lambda o: o.get("text") == "Sign and submit →")
+    assert [ln for ln in env["lines"] if "stop “No Plan · A&P”" in ln]
+
+
+def test_j28_ai_text_a_reload_could_not_mark_is_reviewed_by_testid(env):
+    """[PILOT-T1-SIGN-BLOCKERS-1] the "Review the AI-drafted sections" hold (AI text a reload could not mark again): T1
+    presses the banner's "I reviewed them" by its test id, as the clinician does, records it, and signs."""
+    ui = BarUi(restore=True)
+    r = journey(env, ui=ui)
+    assert r["outcome"] == "PASS", r["steps"]
+    rev = idx(ui, lambda o: o.get("op") == "click" and o.get("sel") == RESTORE)
+    sign = idx(ui, lambda o: o.get("text") == "Sign and submit →")
+    assert len(rev) == 1 and rev[0] < sign[0]
+    assert "I reviewed them" in r["steps"][t1.STEPS.index("sign")]["evidence"]["ai_restore"]

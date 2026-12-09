@@ -73,6 +73,7 @@ T1_DEFAULTS = {
     "draft_wait_s": 300,     # [PILOT-T1-SIGN-STEP-1] now the whole draft's end (rate-window waits included), not its first section
     "draft_land_s": 60,      # [PILOT-T1-SIGN-STEP-1] the landed AI draft's autosave, read back by id
     "avs_wait_s": 300,       # [PILOT-T1-RELEASE-STEP-1] Finalize's after-visit summary settling (AI draft + rewrite, rate-window waits included)
+    "sign_ready_s": 60,      # [PILOT-T1-SIGN-BLOCKERS-1] Sign and submit enabled once T1 has answered the bar's holds
     "refused_owner_ids": ["824403cc", "ab0def82"],
     "refused_names": ["Vance", "Andrew", "Halvorsen"],
 }
@@ -117,6 +118,18 @@ AVS_READY_SEL = '[data-testid="finalize-avs-section"] button:has-text("Download 
 AVS_TEXT_CATEGORY = "http://terminology.hl7.org/CodeSystem/communication-category|instruction"
 RELEASE_SEL = '[data-testid="signed-summary-release"]'   # SignedSummarySection: disabled={empty || !payload}
 RELEASE_READY_SEL = RELEASE_SEL + ":not([disabled])"
+# [PILOT-T1-SIGN-BLOCKERS-1] FinalizeBottomBar (clinical-mp a170c00e) disables Sign and submit while any hold stands:
+# submitting || checkPending || attest || check || question || restore || marks || cssrs || medRec || hardStop. T1 answers
+# the ones a clinician answers on Finalize (the note check's acknowledgement box, the "I reviewed them" of AI text a reload
+# could not mark again; Enrol, attest and the AI lines as before), then waits for the button ENABLED by its test id.
+SIGN_BTN_SEL = '[data-testid="encounter-sign-button"]'
+SIGN_READY_SEL = SIGN_BTN_SEL + ":not([disabled])"
+CHECK_ACK_SEL = '[data-testid="soap-check-ack-checkbox"]'   # checkAckLabel: "I have reviewed the flag" / "… all N flags" / …
+RESTORE_SEL = '[data-testid="ai-marks-restore-reviewed"]'   # AiMarksRestoreBanner's "I reviewed them"
+# the safety holds T1 never clears: standing at Sign they are a product or journey fault, named as such (the journey
+# completes the reconciliation on the visit page; its intake has no C-SSRS item 9; it stages no Longevity suggestion)
+SAFETY_HOLDS = {"cssrs": "C-SSRS item 9 assessment", "med-rec": "medication reconciliation",
+                "hard-stop-unassessed": "Longevity hard stop unanswered"}
 
 
 class StepFail(Exception):
@@ -657,8 +670,58 @@ class Journey:
             self.do({"op": "check", "label": "Enrol", "exact": True})
             self.attest()
         self.summary_ready()
+        self.sign_ready()
         self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
         self.readback_sign()
+
+    def sign_ready(self) -> None:
+        """[PILOT-T1-SIGN-BLOCKERS-1] Sign and submit is pressed only ENABLED: T1 answers the holds a clinician answers on
+        Finalize (answer_holds), then waits for the button by its test id. A box that came late (the note check still
+        loading at the first look) is answered once more. Still disabled → FAIL with the bar's held reason, its holds and
+        its lines (a C-SSRS, med-rec or hard-stop hold named as a product or journey fault) — never a bare click timeout
+        (01:17 ET 12-09: the note check's 2 flags held Sign, its acknowledgement box unticked)."""
+        s = self.cfg["sign_ready_s"]
+        self.answer_holds(self.do({"op": "signstate"}, optional=True))
+        r = self.do({"op": "waitsel", "sel": SIGN_READY_SEL, "state": "visible", "ms": s * 1000}, optional=True)
+        if r.get("error") and self.answer_holds(self.do({"op": "signstate"}, optional=True)):
+            r = self.do({"op": "waitsel", "sel": SIGN_READY_SEL, "state": "visible", "ms": s * 1000}, optional=True)
+        if r.get("error"):
+            msg = self.held_message(self.do({"op": "signstate"}, optional=True), s)
+            self.log(f"t1: {msg}")   # whole here; the report's error is cut at 500 characters
+            raise StepFail(msg)
+
+    def answer_holds(self, st: dict) -> bool:
+        """The holds a clinician answers on Finalize, as the bar shows them: the note check's acknowledgement box (its flags
+        reviewed — kept in the evidence) and the "I reviewed them" of AI text a reload could not mark again. True when it
+        answered one. Never a C-SSRS, med-rec or hard-stop hold."""
+        did = False
+        if st.get("checkAck") == "unchecked":
+            flags = [str(f) for f in st.get("flags") or []]
+            self.do({"op": "check", "sel": CHECK_ACK_SEL})
+            self.ev["note_check"] = (f"acknowledged “{st.get('checkAckLabel') or '?'}” — {len(flags)} flag(s)"
+                                     + (": " + " | ".join(f[:160] for f in flags) if flags else ""))
+            did = True
+        if st.get("restore"):
+            self.do({"op": "click", "sel": RESTORE_SEL, "ms": 1500})
+            self.ev["ai_restore"] = "I reviewed them (AI text a reload could not mark again)"
+            did = True
+        return did
+
+    def held_message(self, st: dict, s: int) -> str:
+        """The FAIL words: a safety hold first (the report keeps 500 characters), then the bar's held reason, its holds
+        (`sign-blockers`) and its lines (`sign-checks`), as the bar showed them."""
+        holds, lines = st.get("blockers") or [], st.get("checks") or []
+        ids = [str(h.get("id")) for h in holds] + [str(c.get("id")) for c in lines]
+        safety = [v for k, v in SAFETY_HOLDS.items() if any(i == k or i.startswith(k + "-") for i in ids)]
+        head = (f"SAFETY hold(s) T1 never clears: {', '.join(safety)} — a product or journey fault (the journey completed "
+                f"the reconciliation; its intake has no item 9), not the T1 script's. " if safety else "")
+        return (head + f"Sign and submit ({SIGN_BTN_SEL}) stayed {st.get('sign') or 'disabled'} {s} s after T1 answered "
+                f"Enrol, attest, the AI lines and the note check — the bar says: {st.get('held') or 'no held reason'}; holds: "
+                + ("; ".join(f"{h.get('id')} “{h.get('text')}”" for h in holds) if holds else
+                   "none listed (a wait: the note check, the Longevity question, the C-SSRS or the medications still read)")
+                + "; lines: " + ("; ".join(f"{c.get('cls')} “{c.get('text')}”" for c in lines) if lines else "none")
+                + (f" (the bar could not be read: {str(st['error'])[:160]})" if st.get("error") else "")
+                + " — the visit was not signed")
 
     def readback_sign(self) -> None:
         enc = self.ctx["enc"]
