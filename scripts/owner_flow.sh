@@ -17,11 +17,22 @@
 # Each step's own output goes to the flow log. Step results are also kept in a state file, so a step run in a
 # subshell (where its `exit` cannot end the script) still blocks READY. Exit codes: a failed step's own code;
 # 2 = misuse (no of_begin, no command); 3 = of_ready refused (no step ran, or a step failed).
+#
+# [OWNER-FLOW-CRED-SHRED-1] (D-S7CORE75-03 credential delete-after-use, ruled George 2026-12-07 09:51 ET, beside #18;
+# LESSONS L-715: a credential file George typed for one sign-in stayed on disk after its step.) A step that uses an
+# owner credential file names it first:
+#   of_cred ~/_eos/sNN/owner.cred           # must be a regular file; nothing is read or printed from it
+#   of_step O-1-sign-in npx tsx … --cred ~/_eos/sNN/owner.cred
+# The NEXT of_step shreds every named credential file right after its command returns — pass or fail, before the
+# STOP — and logs "credential <name> shredded after <step> (pass|fail)" (the file name only, never its content).
+# A credential still on disk when the script exits (no step ran, an early exit) is shredded by an EXIT trap;
+# of_ready refuses (exit 3) while one is still waiting for its step. Exit 4 = a credential file could not be removed.
 
 OF_NAME=""
 OF_LOG=""
 OF_SESSION_LOG=""
 OF_STATE=""
+OF_CREDS=()
 
 _of_now() { date "+%H:%M:%S"; }
 
@@ -31,6 +42,68 @@ _of_say() {
     echo "$line"
     [ -n "$OF_LOG" ] && echo "$(_of_now) $line" >> "$OF_LOG"
     [ -n "$OF_SESSION_LOG" ] && echo "- $(date "+%H:%M") $line" >> "$OF_SESSION_LOG"
+    return 0
+}
+
+_of_shred_one() {
+    # _of_shred_one <path> — remove one credential file; shred(1) when present, else zero-fill then rm. 0 = gone.
+    local f="$1"
+    [ -e "$f" ] || return 0
+    if command -v shred >/dev/null 2>&1; then
+        shred -u -z -n 1 -- "$f" 2>/dev/null
+    else
+        local size
+        size=$(wc -c < "$f" 2>/dev/null || echo 0)
+        dd if=/dev/zero of="$f" bs=1 count="$size" conv=notrunc 2>/dev/null
+        rm -f -- "$f"
+    fi
+    [ ! -e "$f" ]
+}
+
+_of_shred_creds() {
+    # _of_shred_creds <why> — shred every named credential; 0 when all are gone, 4 when one stays on disk
+    local why="$1" f rc=0
+    for f in "${OF_CREDS[@]}"; do
+        if _of_shred_one "$f"; then
+            _of_say "credential $(basename -- "$f") shredded ${why}"
+        else
+            _of_say "credential $(basename -- "$f") NOT removed ${why} - remove it by hand now (exit 4)"
+            rc=4
+        fi
+    done
+    OF_CREDS=()
+    return "$rc"
+}
+
+_of_cred_exit() {
+    # EXIT trap: a credential still waiting for its step is shredded however the script ends
+    local rc=$?
+    if [ "${#OF_CREDS[@]}" -gt 0 ]; then
+        _of_shred_creds "at exit (its step never ran)" || [ "$rc" -ne 0 ] || rc=4
+    fi
+    exit "$rc"
+}
+
+of_cred() {
+    # of_cred <path> [<path>...] — the next of_step uses these credential files; they are shredded right after it
+    if [ -z "$OF_STATE" ]; then
+        echo "owner_flow: of_cred before of_begin" >&2
+        exit 2
+    fi
+    if [ $# -lt 1 ]; then
+        _of_say "${OF_NAME} STOPPED at of_cred (exit 2: no credential file named) - not ready"
+        exit 2
+    fi
+    local f
+    for f in "$@"; do
+        if [ ! -f "$f" ] || [ -L "$f" ]; then
+            _of_say "${OF_NAME} STOPPED at of_cred (exit 2: $(basename -- "$f") is not a regular file) - not ready"
+            exit 2
+        fi
+        OF_CREDS+=("$f")
+    done
+    trap _of_cred_exit EXIT
+    echo "$(_of_now) credential(s) named for the next step: ${#OF_CREDS[@]}" >> "$OF_LOG"
     return 0
 }
 
@@ -61,6 +134,14 @@ of_step() {
     local name="$1"; shift
     local rc=0
     "$@" >> "$OF_LOG" 2>&1 || rc=$?
+    if [ "${#OF_CREDS[@]}" -gt 0 ]; then   # [OWNER-FLOW-CRED-SHRED-1] pass or fail, before the verdict
+        local how="pass"; [ "$rc" -ne 0 ] && how="fail"
+        if ! _of_shred_creds "after ${name} (${how})"; then
+            echo "fail $name 4" >> "$OF_STATE"
+            _of_say "${OF_NAME} STOPPED at ${name} (exit 4: credential not removed) - not ready"
+            exit 4
+        fi
+    fi
     if [ "$rc" -ne 0 ]; then
         echo "fail $name $rc" >> "$OF_STATE"
         _of_say "${OF_NAME} STOPPED at ${name} (exit ${rc}) - not ready (see ${OF_LOG})"
@@ -78,6 +159,10 @@ of_ready() {
         exit 3
     fi
     local passed failed first
+    if [ "${#OF_CREDS[@]}" -gt 0 ]; then   # [OWNER-FLOW-CRED-SHRED-1] a named credential no step used
+        _of_say "${OF_NAME} not ready: a credential file was named but no step used it"
+        exit 3   # the EXIT trap shreds it
+    fi
     passed=$(grep -c '^pass ' "$OF_STATE" || true)
     failed=$(grep -c '^fail ' "$OF_STATE" || true)
     if [ "$failed" -gt 0 ]; then
