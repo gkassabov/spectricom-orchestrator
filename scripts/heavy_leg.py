@@ -32,6 +32,15 @@ Three lessons, turned into code checks (SD-6):
     U1_ON_E1 is the one switch that lifts it when full rigour returns off E1. The orchestrator's own route gate,
     `full-gate` and nightly do not run through this script.
 
+  * U-1 FILE CAP (HEAVY-LEG-U1-FILE-CAP-1; George 2026-12-10 15:12 ET, AUTHORING-RULES TIGHTENED; RA-3): a lane got
+    past the `related` refusal by naming the related set by hand — a pre-READY `vitest run` of 434 files for 35 min
+    (S7-CORE-79 Lane SIG). A vitest `run` leg whose distinct file operands (after --files-from) number more than
+    U1_FILE_CAP (25) is refused the same way (exit 6, U1_CAP_RULE, the count and the cap printed, nothing run, before
+    any lock wait); an allowed leg prints its count and the cap. The files a RULE #8 grant re-pins (they must run
+    whole) are named with `--granted-files LIST` and are not counted. --gate-call passes; U1_ON_E1 off lifts it.
+    Every U-1 refusal names where the rule is written (U1_WHERE) and the lean set to run instead (U1_LEAN)
+    (HEAVY-LEG-U1-RULE-TEXT-1).
+
   * GATE WORKERS (HEAVY-LEG-GATE-WORKERS-1; W-1, D-S7CORE73-17, George 2026-12-05 18:34 ET "yes."; L-686): the cap
     beside a live route / gate is `heavy_leg.gate_workers` in config/repos.yaml (shipped 4, temporary) while
     MemAvailable (/proc/meminfo) is at or above `admission.min_mem_available_gib` (the route admission floor, shipped
@@ -41,15 +50,17 @@ Three lessons, turned into code checks (SD-6):
 
 Usage:
   heavy_leg.py run --state S [--lock PATH | --lock-held PATH] [--lock-wait SEC] [--files-from LIST] [--whole-suite]
-                   [--gate-call route-gate|full-gate|nightly|on-demand-full-gate]
+                   [--gate-call route-gate|full-gate|nightly|on-demand-full-gate] [--granted-files LIST]
                    [--priority refill|normal|parked] [--expect-min N] [--queue-dir DIR]
                    [--gate-workers N] [--config FILE] [--queue-state FILE] [--log FILE] -- CMD [ARG …]
                    ({files} in CMD = the list)
   heavy_leg.py stop --state S
   heavy_leg.py gate [--queue-state FILE]        (prints the daemon's phase; exit 0 idle, 1 route live / gating)
-Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked); 4 heavy.lock not held / not taken;
+Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not asked / --granted-files
+      unreadable or empty); 4 heavy.lock not held / not taken;
       5 refused (a parked leg while the nightly full gate runs or in its window);
-      6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call);
+      6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call, or a vitest `run` leg
+        naming more than U1_FILE_CAP files not granted);
       7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait);
       8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos or $HOME).
 Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
@@ -85,6 +96,13 @@ EXIT_U1 = 6
 U1_RULE = "D-S7CORE70-04 U-1"
 U1_ON_E1 = True             # E1: synthetic data, no real patients; full rigour returns as one switch before real patients
 GATE_CALLS = ("route-gate", "full-gate", "nightly", "on-demand-full-gate")   # a gate's own run (U-1 lets it through)
+U1_FILE_CAP = 25            # U-1 FILE CAP: most files a pre-READY vitest `run` leg may name (granted re-pins not counted);
+                            # off with U1_ON_E1, passed by --gate-call (HEAVY-LEG-U1-FILE-CAP-1)
+U1_CAP_RULE = "D-S7CORE70-04 U-1 file cap"
+U1_WHERE = ('George 2026-12-10 15:12 ET, AUTHORING-RULES TIGHTENED: no hand-built "neighbours", "related" or '
+            '"measure" file lists pre-READY')          # where the rule is written (HEAVY-LEG-U1-RULE-TEXT-1)
+U1_LEAN = ("tsc (+ tsc -p server) + the change's own new tests (RED at base, GREEN after) + eslint on changed files "
+           "(+ no-clinical-literals / the scan files the change adds an entry to)")
 QUEUE_DIR = ORCH_DIR / "queue"
 PRIORITIES = ("refill", "normal", "parked")            # rank order: a lower index takes heavy.lock first (rule (o))
 POLL_S = 0.5
@@ -259,6 +277,20 @@ def u1_refusal(cmd: list[str], whole_suite: bool, gate_call) -> str:
     if whole_suite:
         return "a whole-suite vitest leg (--whole-suite)"
     return ""
+
+
+def u1_file_count(cmd: list[str], gate_call, granted):
+    """(counted, granted_in_leg) for U-1 FILE CAP, or None when the cap does not apply (U1_ON_E1 off, a gate's own run,
+    not a vitest `run` leg). counted = the leg's distinct file operands that no --granted-files line names; the files
+    a RULE #8 grant re-pins run whole and are not counted (HEAVY-LEG-U1-FILE-CAP-1)."""
+    if not U1_ON_E1 or gate_call:
+        return None
+    k, sub = vitest_sub(cmd)
+    if k is None or sub != "run":
+        return None
+    ops = list(dict.fromkeys(vitest_operands(cmd)))
+    g = {os.path.normpath(x) for x in granted or ()}            # `./src/a.test.ts` and `src/a.test.ts` are one file
+    return ([f for f in ops if os.path.normpath(f) not in g], [f for f in ops if os.path.normpath(f) in g])
 
 
 # ── WIDE GREP (HEAVY-LEG-NO-WIDE-GREP-1, Kanban 1311; SESSION-BOOT rule -19 (d), D-S7CORE76-19) ──────────────────────────
@@ -625,9 +657,34 @@ def cmd_run(a) -> int:
     if why:
         say(st_path, st, "REFUSED — %s: %s on E1 duplicates the route gate's related run; the E1 dry run is tsc + the "
                          "change's own new tests (RED at base, GREEN after) + eslint on changed files, and the route "
-                         "gate runs the related set once. Only a gate's own run passes --gate-call %s; nothing run"
-            % (U1_RULE, why, "|".join(GATE_CALLS)))
+                         "gate runs the related set once. Only a gate's own run passes --gate-call %s; rule: %s; "
+                         "run instead: %s; nothing run" % (U1_RULE, why, "|".join(GATE_CALLS), U1_WHERE, U1_LEAN))
         return EXIT_U1
+    granted = []
+    if a.granted_files:                                 # [HEAVY-LEG-U1-FILE-CAP-1] the files a RULE #8 grant re-pins
+        try:
+            granted = read_list(Path(a.granted_files))
+        except OSError as e:
+            say(st_path, st, "REFUSED — --granted-files %s cannot be read (%s); nothing run"
+                % (a.granted_files, e.strerror))
+            return EXIT_REFUSED
+        if not granted:
+            say(st_path, st, "REFUSED — --granted-files %s names no file; nothing run" % a.granted_files)
+            return EXIT_REFUSED
+    count = u1_file_count(cmd, a.gate_call, granted)
+    if count is not None:
+        counted, kept = count
+        st["u1_files"] = {"counted": len(counted), "cap": U1_FILE_CAP, "granted": len(kept)}
+        if len(counted) > U1_FILE_CAP:
+            say(st_path, st, "REFUSED — %s: a pre-READY vitest run leg names %d files, cap %d (U1_FILE_CAP; %d granted "
+                             "re-pin file(s) from --granted-files not counted). A hand-built neighbour / related / "
+                             "measure list is the related run under another name — the route gate runs it once (RA-5 "
+                             "re-cuts a pin it finds); rule: %s; run instead: %s. A gate's own run passes --gate-call %s; "
+                             "nothing run" % (U1_CAP_RULE, len(counted), U1_FILE_CAP, len(kept), U1_WHERE, U1_LEAN,
+                                              "|".join(GATE_CALLS)))
+            return EXIT_U1
+        say(st_path, st, "U-1 file cap: %d file(s) counted, cap %d; %d granted re-pin file(s) run whole"
+            % (len(counted), U1_FILE_CAP, len(kept)))
     why = wide_grep_refusal(cmd, Path.cwd(), Path(os.environ.get("HOME") or Path.home()))
     if why:                                             # [HEAVY-LEG-NO-WIDE-GREP-1] (1311) rule -19
         say(st_path, st, "REFUSED — %s: %s; name the narrower path the search needs (a folder or files under the repo, "
@@ -774,6 +831,7 @@ def main(argv=None) -> int:
     r.add_argument("--files-from")
     r.add_argument("--whole-suite", action="store_true")
     r.add_argument("--gate-call", choices=GATE_CALLS, default=None)   # U-1: a gate's own related / whole-suite run
+    r.add_argument("--granted-files")                  # U-1 file cap: the files a RULE #8 grant re-pins (run whole)
     r.add_argument("--gate-workers", type=int, default=None)   # None ⇒ heavy_leg.gate_workers above the memory floor
     r.add_argument("--config", default=str(CONFIG))
     r.add_argument("--meminfo", default=str(MEMINFO), help=argparse.SUPPRESS)   # tests: the MemAvailable source
