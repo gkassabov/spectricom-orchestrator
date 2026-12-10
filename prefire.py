@@ -1124,6 +1124,31 @@ def dependency_status(filepath: Path, queue_dir: Path,
     return judged, None
 
 
+# [A11-QUEUED-ENQUEUE-1] (BUNDLE-AS-ROUTE, L-756 / L-748; George 2026-12-09 19:18 ET "Yes to P1–P5"):
+# the daemon already holds a brief whose dependency is still in queue/ and fires it only after that route merges (D4,
+# _next_brief) — but A11 refused it at enqueue, so every chain needed a session waiter script (1e3a→1e3b idle 44 min,
+# L-748). `prefire.py --enqueue <brief>` judges A11 as the daemon does: a dependency whose brief sits in queue/ itself is
+# a wait, not a refusal. At the fire (no --enqueue) A11 is unchanged.
+def a11_queued_waits(filepath: Path) -> list[Dependency]:
+    """The declared dependencies not merged whose brief is still in queue/ itself (the daemon waits on those)."""
+    deps, why = dependency_status(filepath, QUEUE_DIR, queue_repo)
+    return [] if why else [d for d in deps if not d.merged and d.queued]
+
+
+def a11_queued_note(filepath: Path, waits: list[Dependency]) -> list[str]:
+    """The lines `--enqueue` prints for the waits: one ⏳ line, and a BUNDLE note when a wait is on the brief's own
+    repo (an A11 chain of 1-brief routes on one repo is not a bundle — rule -18, L-756)."""
+    if not waits:
+        return []
+    own = queue_header(filepath).get("repo")
+    out = ["A11 ⏳ enqueued to wait: %s — the daemon fires this brief only after it merges (D4)"
+           % "; ".join(map(str, waits))]
+    if any(d.target.split("/", 1)[0] == own for d in waits):
+        out.append("BUNDLE ⚠ an A11 chain of 1-brief routes on repo %s is not a bundle (rule -18, L-756): bundle them "
+                   "into one route unless the order is a real merge dependency" % own)
+    return out
+
+
 def other_repo_hints(filepath: Path, unmet: list[Dependency]) -> dict[str, str]:
     """[PREFIRE-TRAPS-1] (c) stem → what to write, for each unmet dependency the brief names WITHOUT `@<repo>` (so it
     was looked for on the brief's own repo) whose route IS merged on another configured repo: "`<stem>` IS merged on
@@ -1869,6 +1894,90 @@ def dry_run_summary(filepath: Path) -> str:
         first, sum(1 for _, l in lines if _RESULT.search(l)))
 
 
+# ── LIVE: a T1 / journey / owner script route shows one live run on its target (SCRIPT-LIVE-PROBE-1) ─────────────
+# [SCRIPT-LIVE-PROBE-1] (LESSONS L-746; George 2026-12-09 19:18 ET "Yes to P1–P5"): 1280's T1 steps
+# 6–9 had never run as a script before they gated a rollback → 7 pilot rollbacks in 9 h 35 m and five fix routes. A
+# brief whose ALLOWED FILES name a path its repo's `live_probe_paths` (config/repos.yaml) names carries a
+# '## LIVE RUN (pasted)' block outside a code fence: a `Target:` line (where it ran) and at least one run-result line
+# (DRY's own reading of a result). Judged beside DRY — PREFIRE_DRYRUN=off skips it too; PREFIRE_LIVE=off alone skips
+# only it. A repo with no `live_probe_paths` is not judged; test files never count.
+LIVE_ENV = "PREFIRE_LIVE"
+LIVE_PATHS_KEY = "live_probe_paths"
+LIVE_RULING = "SCRIPT-LIVE-PROBE-1, L-746, George 2026-12-09 19:18 ET"
+_LIVE_HEADING = re.compile(r'^##[ \t]+LIVE RUN \(pasted\)[ \t]*$')
+_LIVE_TARGET = re.compile(r'^\s*(?:[-*]\s*)?\**Target\**[ \t]*:\**[ \t]*\S', re.IGNORECASE)
+
+
+def live_off() -> bool:
+    """PREFIRE_LIVE=off (any case) — LIVE's own kill switch."""
+    return os.environ.get(LIVE_ENV, "").strip().lower() == "off"
+
+
+def live_probe_hits(filepath: Path) -> list[str]:
+    """The ALLOWED paths of the brief that a `live_probe_paths` glob of its repo names (test files never); [] when the
+    repo declares none, the brief names no repo or has no ALLOWED FILES list."""
+    globs = _repo_entry(queue_header(filepath).get("repo")).get(LIVE_PATHS_KEY) or []
+    globs = [globs] if isinstance(globs, str) else globs
+    if not isinstance(globs, list):
+        return []
+    globs = [str(g).strip() for g in globs if isinstance(g, str) and g.strip()]
+    return [p for p in (allowed_paths(filepath) or []) if not is_test_path(p) and any(path_matches(p, g) for g in globs)]
+
+
+def live_run_blocks(text: str) -> list[list[tuple[int, str]]]:
+    """Every '## LIVE RUN (pasted)' block outside a code fence: its lines, (number, text), heading excluded."""
+    blocks: list[list[tuple[int, str]]] = []
+    cur: Optional[list[tuple[int, str]]] = None
+    for n, raw in _unfenced(text):
+        if _LIVE_HEADING.match(raw):
+            cur = []
+            blocks.append(cur)
+            continue
+        if cur is not None and _SECTION_END.match(raw):
+            cur = None
+        if cur is not None:
+            cur.append((n, raw))
+    return blocks
+
+
+def live_run_problems(filepath: Path) -> list[str]:
+    """LIVE. [] when the brief changes no live-probe path, or its '## LIVE RUN (pasted)' block names a Target and holds
+    a run result; else one 'LIVE ❌ …' refusal per fault."""
+    if live_off():
+        return []
+    hits = live_probe_hits(filepath)
+    if not hits:
+        return []
+    said = ", ".join(hits[:4]) + (" …" if len(hits) > 4 else "")
+    lines = [l for b in live_run_blocks(_read(filepath)) for l in b]
+    if not lines:
+        return ["LIVE ❌ LIVE RUN — the brief changes %s (a `%s` path of its repo): a T1 / journey / owner script route "
+                "shows one live run on its target before READY. Paste it under '## LIVE RUN (pasted)', outside a code "
+                "fence: a `Target:` line and the run's result lines (%s)" % (said, LIVE_PATHS_KEY, LIVE_RULING)]
+    out: list[str] = []
+    if not any(_LIVE_TARGET.match(l) for _, l in lines):
+        out.append("LIVE ❌ LIVE RUN — no `Target:` line: say where the live run ran (the pilot, :3004, :8103, the "
+                   "owner's machine) for %s (%s)" % (said, LIVE_RULING))
+    if not any(_RESULT.search(l) and not _PLACEHOLDER.search(l) for _, l in lines):
+        out.append("LIVE ❌ LIVE RUN — the block holds no run result: no line gives an exit code or a count "
+                   "(%s)" % LIVE_RULING)
+    return out
+
+
+def live_run_summary(filepath: Path) -> Optional[str]:
+    """The pass line's detail, or None when LIVE does not apply to the brief."""
+    if live_off():
+        return None
+    hits = live_probe_hits(filepath)
+    if not hits:
+        return None
+    lines = [l for b in live_run_blocks(_read(filepath)) for l in b]
+    target = next((l.split(":", 1)[1].strip(" *`") for _, l in lines if _LIVE_TARGET.match(l)), "?")
+    return "'## LIVE RUN (pasted)' at line %d — target %s; %d run-result line(s); live-probe path(s) %s" % (
+        lines[0][0] - 1 if lines else 0, target[:60], sum(1 for _, l in lines if _RESULT.search(l)),
+        ", ".join(hits[:3]) + (" …" if len(hits) > 3 else ""))
+
+
 def verify_report_problems(report: Path) -> list[str]:
     """VERIFY. [] when the verifier's report makes no test-outcome claim it did not run; else 'VERIFY ❌ …' lines.
     A claim — holds / unchanged / keep-green / green on a line that names a test file — needs a run result (exit code
@@ -2068,9 +2177,9 @@ def handback_name_problems(filepath: Path) -> list[str]:
 def enqueue_problems(filepath: Path, config: Optional[Path] = None) -> list[str]:
     """What `queue_daemon.py enqueue` refuses a brief for: QHDR and HBN always (QUEUE-GUARDS-1), then DRY (SD-6(a):
     "or that is being enqueued"), switched by `config` (the daemon's config/repos.yaml) — [] from DRY when it is not on
-    (dryrun_on)."""
+    (dryrun_on). LIVE (SCRIPT-LIVE-PROBE-1) is judged beside DRY."""
     shape = queue_header_problems(filepath) + handback_name_problems(filepath)
-    return shape + (dry_run_problems(filepath) if dryrun_on(config) else [])
+    return shape + (dry_run_problems(filepath) + live_run_problems(filepath) if dryrun_on(config) else [])
 
 
 # ── HDR: a header line its reader cannot see (ORCH-PREFIRE-PARSE-HAZARDS-1 (iv)) ──────────────────────────────────
@@ -2115,8 +2224,9 @@ def header_window_problems(filepath: Path) -> list[str]:
     return out
 
 
-def check(filepath: Path) -> list[str]:
-    """Return a list of assertion failures. Empty list == all checks pass."""
+def check(filepath: Path, enqueue: bool = False) -> list[str]:
+    """Return a list of assertion failures. Empty list == all checks pass. `enqueue` (the CLI's --enqueue,
+    A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure."""
     failures: list[str] = []
 
     a1, _ = check_kanban(filepath)
@@ -2124,6 +2234,7 @@ def check(filepath: Path) -> list[str]:
         failures.append(a1)
     elif dryrun_on():
         failures += dry_run_problems(filepath)                          # DRY [ORCH-PREFIRE-DRYRUN-GATE-1]
+        failures += live_run_problems(filepath)                         # LIVE [SCRIPT-LIVE-PROBE-1]
 
     line = _runtime_line(filepath)
     estimate = parse_declared_estimate(filepath)
@@ -2190,7 +2301,7 @@ def check(filepath: Path) -> list[str]:
     if why:
         failures.append("A11 DEPENDS-ON — the '## Depends-on:' line cannot be read: %s. Write %s, or no line "
                         "when the brief depends on no route" % (why, A11_GRAMMAR))
-    unmet = [d for d in deps if not d.merged]
+    unmet = [d for d in deps if not d.merged and not (enqueue and d.queued)]
     for d in unmet:
         if d.landed_unmet:
             print("⛔ Depends-on %s: %s — not met" % (d.stem, d.landed_unmet))
@@ -2276,9 +2387,10 @@ def _timeout_detail(filepath: Path, timeout: Optional[tuple[int, str, int]]) -> 
             % (asks, RUNTIME_TIMEOUT_FACTOR))
 
 
-def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None) -> bool:
-    """Run the assertions and print the verdict. True == cleared to fire."""
-    failures = check(filepath)
+def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enqueue: bool = False) -> bool:
+    """Run the assertions and print the verdict. True == cleared to fire (with `enqueue`: cleared to enqueue — a
+    dependency still in queue/ is a wait the daemon keeps, A11-QUEUED-ENQUEUE-1)."""
+    failures = check(filepath, enqueue=True) if enqueue else check(filepath)
     bar = "━" * 60
     if opex_off():
         print("  ⚠⚠ %s=off — OPX-1/-2/-3 (D-S7CORE33-20: Operability & safety, agent policy, George go) "
@@ -2311,6 +2423,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None) -> bo
         deps, _ = dependency_status(filepath, QUEUE_DIR, queue_repo)
         if deps:                                                        # A11: what each dependency merged as
             print("  Depends-on: %s" % "; ".join(map(str, deps)))
+        if enqueue:                                                     # [A11-QUEUED-ENQUEUE-1]
+            for line in a11_queued_note(filepath, [d for d in deps if not d.merged and d.queued]):
+                print("  %s" % line)
         for line in opex:
             print("  %s" % line)
         if apply_line(filepath) is not None:                            # [ORCH-APPLY-PATCH-1]
@@ -2319,6 +2434,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None) -> bo
             print("  %s" % note)
         if dryrun_on():                                                 # [ORCH-PREFIRE-DRYRUN-GATE-1]
             print("  DRY ✅ %s" % dry_run_summary(filepath))
+            live = live_run_summary(filepath)                           # [SCRIPT-LIVE-PROBE-1]
+            if live:
+                print("  LIVE ✅ %s" % live)
             print("  %s" % verify_line(filepath))                    # [LANE-HEAVY-LEG-GUARD-1] L-561
             print("  INPUTS ✅ %s" % named_inputs_summary(filepath))
         return True
@@ -2349,8 +2467,9 @@ if __name__ == "__main__":
                 print("  • %s" % line)
             ok = ok and not problems
         raise SystemExit(0 if ok else 1)
-    for arg in sys.argv[1:]:
+    enqueue = "--enqueue" in sys.argv[1:]                               # [A11-QUEUED-ENQUEUE-1]
+    for arg in [a for a in sys.argv[1:] if a != "--enqueue"]:
         p = Path(arg)
         print("=== %s" % p.name)
-        ok = report(p) and ok
+        ok = report(p, enqueue=enqueue) and ok
     raise SystemExit(0 if ok else 1)

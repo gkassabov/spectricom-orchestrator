@@ -580,6 +580,35 @@ def post_switch_checks(cfg: dict, host: Host, sha: str, args, log: Log) -> dict:
         return {"outcome": "ERROR", "summary": f"T1 ERROR ({type(e).__name__}: {str(e)[:120]})"}
 
 
+# ── [ROLLBACK-CHECK-REPORT-ONLY-1] (L-746 second half; George 2026-12-09 19:18 ET "Yes to P1–P5") ──
+# A T1 step that has never passed on a pilot run is a new check: it reports, it does not roll the pilot back, until it
+# has been green once. 1280's steps 6–9 gated the rollback before they had ever run → 7 rollbacks in 9 h 35 m. "Green
+# once" = a step PASS in any T1 report in the work dir (pilot_t1.run_journey writes t1-<stamp>.json for every run, the
+# refresh's and a live probe's). Only the FIRST failing step is judged (the steps after it did not run). A FAIL with no
+# per-step result, an ERROR, or a failing step that has been green rolls back as before.
+REPORT_ONLY_ENV = "PILOT_T1_REPORT_ONLY"   # `off` ⇒ every T1 FAIL rolls back, as before
+
+
+def green_steps() -> set:
+    """The T1 step names that have passed at least once: a PASS in any t1-*.json report in the work dir."""
+    out = set()
+    for p in sorted(work_dir().glob("t1-*.json")):
+        for s in (read_json(p).get("steps") or []):
+            if isinstance(s, dict) and s.get("outcome") == "PASS" and s.get("name"):
+                out.add(str(s["name"]))
+    return out
+
+
+def report_only_step(t1: dict) -> Optional[str]:
+    """The first failing step's name when it has never been green (the FAIL reports, no rollback); else None."""
+    if os.environ.get(REPORT_ONLY_ENV, "").strip().lower() == "off" or t1.get("outcome") != "FAIL":
+        return None
+    first = next((s for s in (t1.get("steps") or []) if isinstance(s, dict) and s.get("outcome") == "FAIL"), None)
+    if not first or not first.get("name"):
+        return None
+    return None if str(first["name"]) in green_steps() else str(first["name"])
+
+
 # ── run ────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def main_sha(cfg: dict, host: Host) -> Optional[str]:
@@ -693,7 +722,17 @@ def cmd_run(cfg: dict, host: Host, args, log: Log) -> int:
                 return EXIT_FAIL
         write_json(running_path(), {**read_json(running_path()), "phase": "post-switch checks"})
         t1 = post_switch_checks(cfg, host, sha, args, log)
+        new_step = report_only_step(t1)                                 # [ROLLBACK-CHECK-REPORT-ONLY-1]
         t1 = {k: t1.get(k) for k in ("outcome", "passed", "total", "summary", "report", "twin") if k in t1}  # a digest
+        if new_step:
+            entry = {**base, "outcome": "PASS", "pilot_sha": sha, "t1": t1, "health": words, "report_only": new_step,
+                     "detail": f"switched {str(cur)[:8]} → {sha[:8]}; report-only: T1 step {new_step} FAIL has never "
+                               f"been green, so no rollback until it passes once (ROLLBACK-CHECK-REPORT-ONLY-1)"}
+            record(host, cfg, entry, scheduled)
+            log(f"run: post-switch checks FAIL on step {new_step}, which has never been green — report-only, "
+                f"no rollback")
+            log(summary_line(entry))
+            return EXIT_OK
         if t1.get("outcome") in ("PASS", "NOT RUN"):
             entry = {**base, "outcome": "PASS", "pilot_sha": sha, "t1": t1, "health": words,
                      "detail": f"switched {str(cur)[:8]} → {sha[:8]}" if sha != cur else words}

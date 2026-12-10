@@ -336,6 +336,27 @@ repos:
       - when: ["docs/portal-read-map.md"]
         when_named_in: "docs/portal-read-map.md"
         add: ["scripts/__tests__/gen-member-allowlist.test.ts"]
+    # SF23-HASHED-ANSWER-MAP-1 (L-745, 5th instance of L-719; George 2026-12-09 19:18 ET "Yes to P1–P5"): tests that pin a
+    # sha256 of a whole answer, by the source whose labels the answer carries — read as more unit_related_extra rules.
+    # SMALL-FIXES-23 due-context hashes the whole Longevity programme answer, which carries the cadence table's due
+    # labels; a hash holds no literal, so neither the import graph nor the literal expansion relates it. 1306r changed
+    # a label in cadence.ts → SF23 red on main 17:02 → 22:19 (P0 1310).
+    unit_hashed_answers:
+      - when: ["src/lib/clinical/longevity/cadence.ts"]
+        add: ["src/lib/cds/care-gaps/__tests__/small-fixes-23-due-context.test.ts"]
+    # SIT-DATA-MAP-1 (L-744 / D-S7CORE77-16; George 2026-12-09 19:18 ET "Yes to P1–P5"): SIT files the
+    # one-hop server/ import rule cannot relate — they read the cadence table, the Longevity baseline template, its
+    # default and seed, and the care-plan materializer through src/ modules. 1306r (cadence.ts) and 1287r
+    # (materialize-care-plan.ts) gated "sit: no SIT file relates" → nightly 12-09 NEW FAILURES in exactly these files.
+    # Same shape as unit_related_extra; the SIT scope line says `+ N declared (sit_related_extra: …)`.
+    sit_related_extra:
+      - when: ["src/lib/clinical/longevity/cadence.ts", "src/lib/clinical/longevity/baseline-v1-template.ts",
+               "src/lib/clinical/longevity/baseline-v1-default.ts", "scripts/seed-longevity-baseline-v1.ts",
+               "src/lib/clinical/care-plans/materialize-care-plan.ts"]
+        add: ["sit/integration/assign-default-baseline-v1.integration.test.tsx",
+              "sit/integration/longevity-baseline-v1.integration.test.ts",
+              "sit/integration/longevity-cadence-config.integration.test.ts",
+              "sit/integration/longevity-cadence.integration.test.ts"]
     # TWO-HOP-RELATED-1 (Kanban 1053; O-3, George 2026-12-07 10:36 ET "o-3 approved"; L-640, L-701, L-719): the route
     # gate's unit related set also runs the test files two hops from the change (a test that imports a module that
     # imports a changed file) and the test files that hold a string literal (>= 16 chars) the change removed.
@@ -355,6 +376,11 @@ repos:
     worktree_mode: single-stream
     meta_fire: true
     briefs_subdir: briefs
+    # SCRIPT-LIVE-PROBE-1 (L-746; George 2026-12-09 19:18 ET "Yes to P1–P5"): a brief whose ALLOWED
+    # FILES name one of these (the pilot T1 journey, its driver and notes, the refresh that rolls back on it, the owner
+    # flow) carries a '## LIVE RUN (pasted)' block — one live run on its target — or prefire refuses it (LIVE ❌).
+    live_probe_paths: ["scripts/pilot_t1.py", "scripts/pilot_t1_driver.mjs", "scripts/pilot_t1_notes.txt",
+                       "scripts/pilot_refresh.py", "scripts/owner_flow.sh"]
     test_cmd: "pytest -q tests/"
     # ORCH-LEAN-GATE-1 (D-S7CORE54-77): the build leg compiles; the suite runs ONCE per route, as the unit leg
     # (its test command) — it ran twice before (build 112 s + unit 108 s, route 000000697). AC-ORCH1-09 still gates the lane.

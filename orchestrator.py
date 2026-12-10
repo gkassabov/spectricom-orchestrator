@@ -2724,6 +2724,60 @@ def _sit_config_file(list_cmd: str) -> Optional[str]:
     return None
 
 
+# [SIT-DATA-MAP-1] (L-744 / D-S7CORE77-16; George 2026-12-09 19:18 ET "Yes to P1–P5"): SIT files the
+# one-hop rule (a) cannot relate — they read the cadence table, a baseline template or its seed through src/ modules,
+# not server/ — so 1306r and 1287r gated "sit: no SIT file relates" and the 12-09 nightly found 3 NEW FAILURES.
+# repos.yaml `sit_related_extra`: the shape of `unit_related_extra` ({when: [globs], add: [SIT files], when_named_in:
+# <doc>}); a diff path matching a `when` glob (or named in the doc) adds the `add` files the suite enumerates.
+SIT_RELATED_EXTRA_KEY = "sit_related_extra"
+
+
+def _sit_related_extra(repo_path: Path, changed: set, suite: set, chosen: set) -> tuple:
+    """(the SIT files the declared rules add for `changed`, `; + N declared (sit_related_extra: …)` or ""). A malformed
+    entry is one warning and adds nothing; a named file the suite does not enumerate is said and skipped."""
+    raw = ACTIVE_REPO_CONFIG.get(SIT_RELATED_EXTRA_KEY)
+    if raw is None:
+        return set(), ""
+    ok = isinstance(raw, list) and all(
+        isinstance(r, dict) and set(r) <= {"when", "add", "when_named_in"}
+        and isinstance(r.get("add"), list) and r["add"] and all(isinstance(a, str) and a.strip() for a in r["add"])
+        and isinstance(r.get("when", []), list) and all(isinstance(w, str) and w.strip() for w in r.get("when", []))
+        and (r.get("when") or isinstance(r.get("when_named_in"), str))
+        and (r.get("when_named_in") is None or (isinstance(r["when_named_in"], str) and r["when_named_in"].strip()))
+        for r in raw)
+    if not ok:
+        log.warning(f"⚠️  SIT gate: repos.yaml {SIT_RELATED_EXTRA_KEY} is malformed (a list of {{when: [globs], add: "
+                    f"[SIT files], when_named_in: <doc>}} expected; got {str(raw)[:120]!r}) — ignored; the related set "
+                    f"is as before")
+        return set(), ""
+    try:
+        added, said = set(), []
+        for r in raw:
+            globs = [str(w).strip() for w in r.get("when") or ()]
+            hit = sorted(p for p in changed if any(_unit_trigger_hit(p, g) for g in globs))
+            doc = (r.get("when_named_in") or "").strip()
+            if doc and not hit:
+                named = _unit_named_in(repo_path, doc)
+                hit = sorted(p for p in changed if p in named)
+            if not hit:
+                continue
+            adds = [_norm_test_path(a) for a in r["add"]]
+            unknown = [a for a in adds if a not in suite]
+            if unknown:
+                log.warning(f"⚠️  SIT gate: {SIT_RELATED_EXTRA_KEY} names file(s) the suite does not enumerate — "
+                            f"skipped: {', '.join(unknown)}")
+            new = [a for a in adds if a in suite and a not in chosen and a not in added]
+            added |= set(new)
+            rule = (", ".join(globs) or "-") + (f" or named in {doc}" if doc else "") + " → " + ", ".join(adds)
+            said.append(f"+ {len(new)} declared ({SIT_RELATED_EXTRA_KEY}: {rule}; touched {hit[0]}"
+                        + (f" +{len(hit) - 1} more" if len(hit) > 1 else "") + ")")
+        return added, "".join(f"; {s}" for s in said)
+    except Exception as e:   # a declared extra never breaks the gate: the set as before
+        log.warning(f"⚠️  SIT gate: {SIT_RELATED_EXTRA_KEY} not applied ({type(e).__name__}: {e}) — the related "
+                    f"set is as before")
+        return set(), ""
+
+
 def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tuple:
     """[ORCH-LEAN-GATE-1] (files, how) — the related set, in the suite's listing order — or (None, why) when the
     diff is unknown, which means the FULL suite. An empty list is "no SIT file relates".
@@ -2732,6 +2786,7 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
         (_direct_importers), never vitest's transitive `--changed` graph.
     (b) the SIT files the branch's diff itself adds or changes.
     (c) sit_core_files from repos.yaml — a name the suite does not enumerate is said and skipped.
+    (d) [SIT-DATA-MAP-1] sit_related_extra from repos.yaml — the declared map; said only when a rule applies.
     A diff that changes the SIT config named by `--config` is said; the nightly full gate runs the whole suite on it."""
     if diff is None or diff.paths is None or not diff.base:
         return None, f"the branch's diff is unknown ({diff.error if diff else 'not computed'})"
@@ -2751,10 +2806,12 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
         log.warning(f"⚠️  SIT gate: {SIT_CORE_FILES_KEY} names file(s) the suite does not enumerate — "
                     f"skipped: {', '.join(unknown)}")
     chosen = set(affected) | set(touched) | {f for f in core if f in suite}
+    extra, extra_said = _sit_related_extra(repo_path, changed, suite, chosen)   # (d) [SIT-DATA-MAP-1]
+    chosen |= extra
     files = [f for f in plan.files if f in chosen]
     return files, (f"{len(affected)} directly import a changed {'/'.join(SIT_DIRECT_ROOTS)} file (one hop), "
                    f"{len(touched)} changed by the branch, "
-                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + cfg_said)
+                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + cfg_said)
 
 
 # ── [ORCH-SIT-ENUM-PARALLEL-1] 1a · the SIT enumeration beside the build (D-S7CORE33-36 fix #4) ──────────────────
@@ -5516,10 +5573,22 @@ def _unit_named_in(repo_path: Path, doc: str) -> set:
     return {s for s in spans if s in tracked}
 
 
+# [SF23-HASHED-ANSWER-MAP-1] (L-745; George 2026-12-09 19:18 ET "Yes to P1–P5"): a test that pins a sha256 of a whole
+# answer holds no literal, so neither the import graph nor the literal expansion relates it to a label change inside the
+# answer (1306r → SMALL-FIXES-23 red on main 17:02 → 22:19). repos.yaml `unit_hashed_answers`: rules of the same shape,
+# read as more `unit_related_extra` rules (their own key, so the read-map list stays as it is).
+UNIT_HASHED_ANSWERS_KEY = "unit_hashed_answers"
+
+
 def _unit_related_extra(repo_path: Path, changed: set, member: set, chosen: set) -> tuple:
     """G-C1: (the suite files the declared rules add for `changed`, `, + N declared extra (unit_related_extra: …)`
-    or ""). A malformed entry is one warning line and adds nothing — today's related set, never an exception."""
+    or ""). A malformed entry is one warning line and adds nothing — today's related set, never an exception.
+    [SF23-HASHED-ANSWER-MAP-1] the `unit_hashed_answers` rules are read after the `unit_related_extra` ones."""
     raw = ACTIVE_REPO_CONFIG.get(UNIT_RELATED_EXTRA_KEY)
+    hashed = ACTIVE_REPO_CONFIG.get(UNIT_HASHED_ANSWERS_KEY)
+    if hashed is not None:
+        raw = ((raw if isinstance(raw, list) else [] if raw is None else [raw])
+               + (hashed if isinstance(hashed, list) else [hashed]))
     if raw is None:
         return set(), ""
     ok = isinstance(raw, list) and all(
