@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+# filename: scripts/t2_prompt_check.py
+"""[T2-PROMPT-BUILD-CHECK-1] Is every thing a T2 prompt names really in the build and the dev store? Exit 0 only then.
+
+Why (retro S7-CORE-78 fix 2; George 2026-12-10 15:55 ET "G1-5 Aligned", G-1; enforces D-S7CORE78-03): on 12-09 four T2
+hand-overs blocked in one afternoon — a visit type that did not fit, a Longevity initial consultation that starts only
+from a booked visit with intake, estradiol / progesterone choices that were never built — ≈ 3.5 of George's hours. The
+T2 class has 8 written lessons and still recurs: prose does not hold, so a script does. Gemma says a T2 prompt is
+"ready" ONLY when this exits 0 on it.
+
+The prompt carries a `## BUILD CHECK` section (outside the block George copies) — one bullet per named thing:
+  - label: "Start visit" | "Begin visit"        a UI label (any one of the quoted alternatives; … matches anything)
+  - visit-type: "Longevity initial consultation" the build's visit type (its source line is printed: gates show)
+  - medicine: "estradiol"                        a medicine the build offers
+  - regimen: "estradiol patch 0.0375 mg/24 h"    a regimen / order set the build offers
+        label / visit-type / medicine / regimen: found in the build source at the build's commit (git grep, src/ and
+        server/, tests and sit/ excluded); `…` splits a label into pieces that must all be in one file
+  - plan: "HRT — menopausal hormone therapy"     an active PlanDefinition whose title contains it (dev store)
+  - fact: Patient/1308c5e1-…                     the resource exists (dev store, GET)
+  - fact: Patient/1308c5e1-… contains "sulfa"    … and its JSON contains the text (case-insensitive)
+  - fact: Patient/1308c5e1-… name.0.family = "Hartwell"   … and the value at the dotted path equals it
+  - count: MedicationRequest?subject=Patient/1308c5e1-…&status=active == 0     a search's total (==, >=, <=, >, <)
+  - login: sit-chen-park@spectricom.local        a Practitioner with that email exists (dev store)
+  - typed: "Starting menopausal hormone …"       words the agent types: nothing to find, listed so it is covered
+Coverage — the script also reads the prompt itself (outside BUILD CHECK) and refuses anything named there that no
+entry covers: every "double-quoted" or “curly-quoted” text, every `<Type>/<id>` reference, every email, every
+medicine-looking phrase (`<words> <number> mg|mcg|g|mL|IU|units`), and the words "visit type" with no visit-type entry.
+
+  python3 scripts/t2_prompt_check.py <prompt.md> [--source DIR] [--ref REF | --app URL] [--store URL]
+                                     [--env-file FILE] [--project ID] [--no-store] [--json]
+Defaults: --source = clinical-mp's project_dir (config/repos.yaml); --ref = the `sha` of <--app>/build-info.json
+(--app http://localhost:3004 — the build George's agent will use); --store http://localhost:8103/; --env-file
+<source>/.env (MEDPLUM_CLIENT_ID / MEDPLUM_CLIENT_SECRET, read, never printed); --project the dev project
+4ca5c6cd-a81f-43c0-b6c9-6d2e19ae20c3 — the store's login must be in it, else nothing is read (never the pilot's, never
+Dr K's). Read-only: git grep / git show, and HTTP GET (the token exchange aside). The live checkout's working tree is
+never read — the ref is (rule B).
+Exit: 0 every entry found and everything named covered — say "ready" · 1 something missing or uncovered — NOT ready ·
+2 not judged (usage, no BUILD CHECK section, the source / ref / build-info / store / login / project unusable).
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Callable, Optional
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+REPOS_CONFIG = HERE.parent / "config" / "repos.yaml"
+DEV_PROJECT = "4ca5c6cd-a81f-43c0-b6c9-6d2e19ae20c3"
+DEFAULT_APP = "http://localhost:3004"
+DEFAULT_STORE = "http://localhost:8103/"
+EXIT_READY, EXIT_NOT_READY, EXIT_NOT_JUDGED = 0, 1, 2
+RULING = "D-S7CORE78-03 (George 2026-12-09 13:45 ET), T2-PROMPT-BUILD-CHECK (George 2026-12-10 15:55 ET G-1)"
+SOURCE_KINDS = ("label", "visit-type", "medicine", "regimen")
+STORE_KINDS = ("plan", "fact", "count", "login")
+KINDS = SOURCE_KINDS + STORE_KINDS + ("typed",)
+EXCLUDE = (":(exclude)**/__tests__/**", ":(exclude)**/*.test.*", ":(exclude)**/*.spec.*", ":(exclude)sit/**",
+           ":(exclude)**/__fixtures__/**", ":(exclude)**/__mocks__/**")
+
+_SECTION = re.compile(r"^##\s*BUILD CHECK\b.*$", re.IGNORECASE | re.MULTILINE)
+_ENTRY = re.compile(r"^\s*[-*]\s*(?P<kind>[a-z][a-z-]*)\s*:\s*(?P<rest>.+?)\s*$")
+_QUOTED = re.compile(r'"([^"\n]+)"|“([^”\n]+)”')
+_REF = re.compile(r"\b([A-Z][A-Za-z]{2,40})/([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)\b")
+_EMAIL = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
+_DOSE = re.compile(r"\b((?:[A-Za-z][A-Za-z-]+ ){0,2}[A-Za-z][A-Za-z-]+),? (\d+(?:\.\d+)?) ?(mg|mcg|µg|g|mL|ml|IU|units?)\b")
+_VISIT_TYPE = re.compile(r"\bvisit type\b", re.IGNORECASE)
+_FACT = re.compile(r'^(?P<ref>[A-Z][A-Za-z]+/[\w-]+)(?:\s+contains\s+"(?P<text>[^"]+)"|\s+(?P<path>[\w.]+)\s*=\s*"(?P<value>[^"]*)")?$')
+_COUNT = re.compile(r"^(?P<query>[A-Z][A-Za-z]+\?\S*)\s*(?P<op>==|>=|<=|>|<)\s*(?P<n>\d+)$")
+_DOSE_STOP = {"patch", "tablet", "tablets", "capsule", "capsules", "cream", "daily", "night", "nights", "bedtime",
+              "at", "and", "the", "her", "his", "takes", "take", "some", "with", "every", "once", "twice", "dose"}
+_ELLIPSIS = re.compile(r"\s*(?:…|\.\.\.)\s*")
+
+
+def norm(s: str) -> str:
+    return " ".join(_ELLIPSIS.sub(" … ", s).replace("’", "'").lower().split()).strip(" .,:;")
+
+
+def quoted_all(text: str) -> list[str]:
+    return [a or b for a, b in _QUOTED.findall(text)]
+
+
+def split_prompt(text: str) -> tuple[Optional[str], str]:
+    """(the BUILD CHECK section's text or None, the rest of the prompt). The section is the heading's run of bullet
+    and blank lines: the first other line (a heading, the ===== fence, prose) ends it."""
+    m = _SECTION.search(text)
+    if not m:
+        return None, text
+    lines = text[m.end():].split("\n")
+    keep = 1                                    # the heading line's own remainder
+    for line in lines[1:]:
+        if line.strip() and not _ENTRY.match(line) and not line.startswith((" ", "\t")):
+            break
+        keep += 1
+    section = "\n".join(lines[:keep])
+    return section, text[:m.start()] + "\n".join(lines[keep:])
+
+
+def parse_entries(section: str) -> tuple[list[dict], list[str]]:
+    """([{kind, rest, values, line}], problems)."""
+    entries, problems = [], []
+    for raw in section.splitlines():
+        m = _ENTRY.match(raw)
+        if not m:
+            continue
+        kind, rest = m.group("kind"), m.group("rest")
+        if kind not in KINDS:
+            problems.append("BUILD CHECK line has an unknown kind %r: %s" % (kind, raw.strip()))
+            continue
+        values = quoted_all(rest) if kind in SOURCE_KINDS + ("plan", "typed") else [rest.strip("` ")]
+        if not values:
+            problems.append("BUILD CHECK %s line names nothing in quotes: %s" % (kind, raw.strip()))
+            continue
+        entries.append({"kind": kind, "rest": rest, "values": values, "line": raw.strip()})
+    return entries, problems
+
+
+# ── the build source, at a ref (never the working tree) ────────────────────────────────────────────────────────────
+class Source:
+    def __init__(self, path: Path, ref: str):
+        self.path, self.ref = Path(path), ref
+
+    def usable(self) -> Optional[str]:
+        r = subprocess.run(["git", "-C", str(self.path), "rev-parse", "--verify", "--quiet", self.ref + "^{commit}"],
+                           capture_output=True, text=True)
+        return None if r.returncode == 0 else "%s is not a commit in %s" % (self.ref, self.path)
+
+    def files_with(self, fragment: str) -> dict[str, str]:
+        """{path: first matching line} for each source file (src/, server/; no tests) holding `fragment`."""
+        r = subprocess.run(["git", "-C", str(self.path), "grep", "-n", "-i", "-F", "-e", fragment, self.ref, "--",
+                            "src", "server", *EXCLUDE], capture_output=True, text=True)
+        out: dict[str, str] = {}
+        for line in r.stdout.splitlines():
+            parts = line.split(":", 3)              # <ref>:<path>:<n>:<text>
+            if len(parts) == 4 and parts[1] not in out:
+                out[parts[1]] = "%s:%s: %s" % (parts[1], parts[2], parts[3].strip()[:160])
+        return out
+
+
+def find_in_source(src: Source, value: str) -> Optional[str]:
+    """The first source line holding `value` (… splits it into pieces that must all be in one file), or None."""
+    pieces = [p.strip(" ,") for p in _ELLIPSIS.split(value) if len(p.strip(" ,")) >= 2]
+    if not pieces:
+        return None
+    hits = None
+    for p in pieces:
+        found = src.files_with(p)
+        hits = found if hits is None else {k: v for k, v in hits.items() if k in found}
+        if not hits:
+            return None
+    return sorted(hits.values())[0]
+
+
+# ── the dev store, GET only ────────────────────────────────────────────────────────────────────────────────────────
+class StoreError(Exception):
+    pass
+
+
+class Store:
+    """Medplum FHIR through a client login: one token POST, then GET only."""
+
+    def __init__(self, base: str, client_id: str, secret: str, opener: Callable = urllib.request.urlopen):
+        self.base = base if base.endswith("/") else base + "/"
+        self._cid, self._sec, self._open = client_id, secret, opener
+        self._tok, self._at = None, 0.0
+
+    def _token(self) -> str:
+        if self._tok and time.time() - self._at < 1200:
+            return self._tok
+        if not self._cid or not self._sec:
+            raise StoreError("no MEDPLUM_CLIENT_ID / MEDPLUM_CLIENT_SECRET in the env file")
+        body = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self._cid,
+                                       "client_secret": self._sec}).encode()
+        try:
+            with self._open(urllib.request.Request(self.base + "oauth2/token", data=body), timeout=20) as r:
+                self._tok, self._at = json.load(r)["access_token"], time.time()
+        except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+            raise StoreError("the store's token exchange failed (%s)" % type(e).__name__) from None
+        return self._tok
+
+    def _get(self, url: str) -> Optional[dict]:
+        req = urllib.request.Request(url, headers={"Authorization": "Bearer " + self._token()}, method="GET")
+        try:
+            with self._open(req, timeout=30) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 410):
+                return None
+            raise StoreError("GET %s → HTTP %d" % (url.split("?")[0], e.code)) from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise StoreError("GET %s failed (%s)" % (url.split("?")[0], type(e).__name__)) from None
+
+    def project(self) -> Optional[str]:
+        me = self._get(self.base + "auth/me") or {}
+        ref = ((me.get("project") or {}).get("reference") or "") if isinstance(me, dict) else ""
+        return ref.split("/")[-1] or (me.get("project") or {}).get("id")
+
+    def get(self, path: str) -> Optional[dict]:
+        return self._get(self.base + "fhir/R4/" + path)
+
+
+def env_values(path: Path, keys: tuple) -> dict:
+    out = {}
+    try:
+        for ln in Path(path).read_text(encoding="utf-8").splitlines():
+            if "=" in ln and not ln.lstrip().startswith("#"):
+                k, v = ln.strip().split("=", 1)
+                if k in keys:
+                    out[k] = v.strip().strip("'\"")
+    except OSError:
+        pass
+    return out
+
+
+def _dotted(obj, path: str):
+    for part in path.split("."):
+        if isinstance(obj, list) and part.isdigit() and int(part) < len(obj):
+            obj = obj[int(part)]
+        elif isinstance(obj, dict) and part in obj:
+            obj = obj[part]
+        else:
+            return None
+    return obj
+
+
+def _total(store, query: str) -> Optional[int]:
+    b = store.get(query + ("&" if "?" in query else "?") + "_summary=count")
+    return b.get("total") if isinstance(b, dict) and isinstance(b.get("total"), int) else None
+
+
+def judge_store(e: dict, store) -> tuple[bool, str]:
+    kind, v = e["kind"], e["values"][0]
+    if kind == "plan":
+        b = store.get("PlanDefinition?" + urllib.parse.urlencode({"title:contains": v, "status": "active",
+                                                                  "_count": "5"}))
+        titles = [x["resource"].get("title") for x in (b or {}).get("entry", []) if "resource" in x]
+        return (bool(titles), "active PlanDefinition: %s" % "; ".join(map(str, titles)) if titles
+                else "no active PlanDefinition title contains %r" % v)
+    if kind == "login":
+        n = _total(store, "Practitioner?" + urllib.parse.urlencode({"email": v}))
+        return (bool(n), "%s Practitioner(s) with that email" % n if n is not None else "no total for the search")
+    if kind == "count":
+        m = _COUNT.match(v)
+        if not m:
+            return False, "count line is not `<Type>?<query> <op> <n>`"
+        n = _total(store, m.group("query"))
+        want, op = int(m.group("n")), m.group("op")
+        ok = n is not None and {"==": n == want, ">=": n >= want, "<=": n <= want, ">": n > want,
+                                "<": n < want}[op]
+        return ok, "total %s (wanted %s %d)" % (n, op, want)
+    m = _FACT.match(v)
+    if not m:
+        return False, "fact line is not `<Type>/<id>[ contains \"…\" | <path> = \"…\"]`"
+    res = store.get(m.group("ref"))
+    if not isinstance(res, dict) or not res.get("resourceType"):
+        return False, "%s not found" % m.group("ref")
+    if m.group("text"):
+        ok = m.group("text").lower() in json.dumps(res, ensure_ascii=False).lower()
+        return ok, ("contains %r" if ok else "does not contain %r") % m.group("text")
+    if m.group("path"):
+        got = _dotted(res, m.group("path"))
+        ok = str(got).strip().lower() == m.group("value").strip().lower()
+        return ok, "%s = %r" % (m.group("path"), got)
+    return True, "%s exists" % m.group("ref")
+
+
+# ── coverage: what the prompt names that no entry covers ───────────────────────────────────────────────────────────
+def uncovered(rest: str, entries: list[dict]) -> list[str]:
+    vals = [norm(x) for e in entries for x in e["values"]]
+    lines = " ".join(e["line"].lower() for e in entries)
+    out = []
+    for q in quoted_all(rest):
+        n = norm(q)
+        if len(n) >= 3 and not any(n == v or (len(v) >= 3 and (n in v or v in n)) for v in vals):
+            out.append('quoted "%s"' % q)
+    for t, i in _REF.findall(rest):
+        if ("%s/%s" % (t, i)).lower() not in lines:
+            out.append("reference %s/%s" % (t, i))
+    for em in _EMAIL.findall(rest):
+        if em.lower() not in lines:
+            out.append("email %s" % em)
+    for words, num, unit in _DOSE.findall(rest):
+        toks = [w for w in re.findall(r"[a-z][a-z-]{4,}", words.lower()) if w not in _DOSE_STOP]
+        if toks and not any(w in lines for w in toks):
+            out.append("medicine-like %r" % ("%s %s %s" % (words, num, unit)))
+    if _VISIT_TYPE.search(rest) and not any(e["kind"] == "visit-type" for e in entries):
+        out.append('the words "visit type" with no visit-type entry')
+    seen, uniq = set(), []
+    for o in out:
+        if o not in seen:
+            seen.add(o)
+            uniq.append(o)
+    return uniq
+
+
+def check(text: str, source: Optional[Source], store) -> tuple[int, list[str]]:
+    """(exit code, report lines). `store` None ⇒ store entries are not judged (exit 2 if any)."""
+    section, rest = split_prompt(text)
+    if section is None:
+        return EXIT_NOT_JUDGED, ["✗ no `## BUILD CHECK` section — nothing can be checked; NOT ready (%s)" % RULING]
+    entries, problems = parse_entries(section)
+    lines = ["✗ %s" % p for p in problems]
+    bad, unjudged = len(problems), 0
+    if not entries:
+        lines.append("✗ the BUILD CHECK section has no entries")
+        bad += 1
+    for e in entries:
+        kind = e["kind"]
+        if kind == "typed":
+            lines.append("· typed %s — words the agent types; nothing to find" % e["values"][0][:60])
+            continue
+        if kind in SOURCE_KINDS:
+            if source is None:
+                unjudged += 1
+                lines.append("? %s %s — no build source" % (kind, e["values"]))
+                continue
+            found = next(((v, w) for v in e["values"] for w in [find_in_source(source, v)] if w), None)
+            if found:
+                lines.append("✅ %s %r — %s" % (kind, found[0], found[1]))
+            else:
+                bad += 1
+                lines.append("❌ %s %s — not in the build source at %s" % (kind, " | ".join(map(repr, e["values"])),
+                                                                          source.ref[:12]))
+            continue
+        if store is None:
+            unjudged += 1
+            lines.append("? %s %s — no store (--no-store)" % (kind, e["values"][0]))
+            continue
+        try:
+            ok, why = judge_store(e, store)
+        except StoreError as err:
+            unjudged += 1
+            lines.append("? %s %s — %s" % (kind, e["values"][0], err))
+            continue
+        bad += 0 if ok else 1
+        lines.append("%s %s %s — %s" % ("✅" if ok else "❌", kind, e["values"][0], why))
+    for u in uncovered(rest, entries):
+        bad += 1
+        lines.append("❌ named in the prompt, no BUILD CHECK entry covers it: %s" % u)
+    if bad:
+        code = EXIT_NOT_READY
+        lines.append("NOT READY — %d missing or uncovered; do not say ready (%s)" % (bad, RULING))
+    elif unjudged:
+        code = EXIT_NOT_JUDGED
+        lines.append("NOT JUDGED — %d entr%s could not be checked; do not say ready" % (unjudged,
+                                                                                       "y" if unjudged == 1 else "ies"))
+    else:
+        code = EXIT_READY
+        lines.append("READY — every named thing is in the build and the dev store (%d entries)" % len(entries))
+    return code, lines
+
+
+def _clinical_dir() -> Optional[Path]:
+    try:
+        repos = (yaml.safe_load(REPOS_CONFIG.read_text(encoding="utf-8")) or {}).get("repos") or {}
+        d = (repos.get("clinical-mp") or {}).get("project_dir")
+        return Path(d) if d else None
+    except Exception:
+        return None
+
+
+def build_sha(app: str, opener: Callable = urllib.request.urlopen) -> Optional[str]:
+    try:
+        with opener(app.rstrip("/") + "/build-info.json", timeout=10) as r:
+            sha = json.load(r).get("sha")
+        return sha if isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{7,40}", sha) else None
+    except Exception:
+        return None
+
+
+def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
+         opener: Callable = urllib.request.urlopen) -> int:
+    ap = argparse.ArgumentParser(prog="t2_prompt_check.py", description="exit 0 only when a T2 prompt's named "
+                                 "things are all in the build and the dev store")
+    ap.add_argument("prompt")
+    ap.add_argument("--source")
+    ap.add_argument("--ref")
+    ap.add_argument("--app", default=DEFAULT_APP)
+    ap.add_argument("--store", default=DEFAULT_STORE)
+    ap.add_argument("--env-file")
+    ap.add_argument("--project", default=DEV_PROJECT)
+    ap.add_argument("--no-store", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
+        return EXIT_NOT_JUDGED
+    try:
+        text = Path(a.prompt).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        print("✗ cannot read %s (%s) — NOT JUDGED" % (a.prompt, e))
+        return EXIT_NOT_JUDGED
+    src_dir = Path(a.source) if a.source else _clinical_dir()
+    ref = a.ref or build_sha(a.app, opener)
+    head = []
+    if src_dir is None or ref is None:
+        print("✗ no build source (%s) or no build ref (%s/build-info.json unreadable; pass --ref) — NOT JUDGED"
+              % (src_dir, a.app))
+        return EXIT_NOT_JUDGED
+    source = Source(src_dir, ref)
+    why = source.usable()
+    if why:
+        print("✗ %s — NOT JUDGED" % why)
+        return EXIT_NOT_JUDGED
+    head.append("build source %s at %s%s" % (src_dir, ref[:12], "" if a.ref else " (the sha %s serves)" % a.app))
+    store = None
+    if not a.no_store:
+        env = env_values(Path(a.env_file) if a.env_file else src_dir / ".env",
+                         ("MEDPLUM_CLIENT_ID", "MEDPLUM_CLIENT_SECRET"))
+        store = (store_factory or Store)(a.store, env.get("MEDPLUM_CLIENT_ID", ""),
+                                         env.get("MEDPLUM_CLIENT_SECRET", ""))
+        try:
+            proj = store.project()
+        except StoreError as e:
+            print("✗ the store at %s cannot be read: %s — NOT JUDGED" % (a.store, e))
+            return EXIT_NOT_JUDGED
+        if proj != a.project:
+            print("✗ the store login is in project %s, not the dev project %s — refused, nothing read (never the "
+                  "pilot's or Dr K's) — NOT JUDGED" % (proj, a.project))
+            return EXIT_NOT_JUDGED
+        head.append("dev store %s, project %s (GET only)" % (a.store, proj))
+    code, lines = check(text, source, store)
+    if a.json:
+        print(json.dumps({"exit": code, "context": head, "lines": lines}, indent=2, ensure_ascii=False))
+    else:
+        for line in head + lines:
+            print(line)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

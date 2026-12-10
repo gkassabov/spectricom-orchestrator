@@ -84,6 +84,12 @@ ENFORCED:
                       [ORCH-PREFIRE-DRYRUN-GATE-1] retro fix 6. All three judge when config/repos.yaml has
                       `prefire_dryrun: required` (the live config does; a drift test pins it); PREFIRE_DRYRUN=off skips
                       them, said on every fire.
+  MED               — a brief on a repo prefire_med_dosage_paths.json lists (clinical-mp), on Kanban row >= its
+                      from_row, whose ALLOWED FILES name a prescribing path (a listed glob, or a file whose text at the
+                      merge target writes MedicationRequest dosage) carries '## Med-dosage truth test: <test file>[, …]'
+                      naming a test (added by the brief's patch, or on the merge target) whose text names doseAndRate,
+                      timing, route and the Sig — else "MED ❌ MED-DOSAGE-TRUTH — …". PREFIRE_MED_DOSAGE=off skips it,
+                      said on every fire.  [MED-DOSAGE-TRUTH-1] George 2026-12-10 15:55 ET G-1, SAF-1 escape.
 
   Re-gate          — a brief whose header has '## Re-gate of: <route branch> <sha>' is a gates-only route
                       (orchestrator ORCH-REGATE-GATE-ONLY-1: no executor runs): A2's sizing floor is waived and the
@@ -2224,6 +2230,157 @@ def header_window_problems(filepath: Path) -> list[str]:
     return out
 
 
+# [MED-DOSAGE-TRUTH-1] retro S7-CORE-78 fix 3, George 2026-12-10 15:55 ET "G1-5 Aligned" (G-1). The SAF-1 escape: the
+# shared Sig parser stored "twice weekly" as once weekly and "mg/24 hr" as a dose; Lane HRT's tests asserted the order
+# existed and its text, never the stored dosage, and no gate caught it (George's Edge persona did, 17:06 12-09). A
+# brief whose ALLOWED FILES touch prescribing now names a test that asserts the STORED doseAndRate + timing + route
+# against the Sig — `## Med-dosage truth test: <test file>[, <test file>…]` — or prefire refuses it, with the rule id.
+# Data in prefire_med_dosage_paths.json (the paths, derived from the code; the writer markers; from_row). An unreadable
+# file refuses (fails closed) only a brief the rule could apply to. PREFIRE_MED_DOSAGE=off skips it, said on every fire.
+MED_PATHS = Path(__file__).resolve().parent / "prefire_med_dosage_paths.json"    # tests patch it
+MED_ENV = "PREFIRE_MED_DOSAGE"
+MED_RULE = "MED-DOSAGE-TRUTH"
+MED_FAIL_CLOSED_REPOS = (None, "clinical-mp")    # an unreadable data file refuses these briefs; others are not judged
+MED_RULING = "George 2026-12-10 15:55 ET \"G1-5 Aligned\" (G-1), retro S7-CORE-78 fix 3, SAF-1 escape"
+_MED_LINE = re.compile(r'^##[ \t]*Med-dosage truth test:[ \t]*(?P<text>.*?)[ \t]*$', re.MULTILINE | re.IGNORECASE)
+_PATCH_REF = re.compile(r'(?:~|/home/[\w.-]+)/_eos/[^\s`\'"()\[\]|,;]+?\.patch\b')
+
+
+def med_off() -> bool:
+    return os.environ.get(MED_ENV, "").strip().lower() == "off"
+
+
+def _med_config() -> dict:
+    """prefire_med_dosage_paths.json; raises ValueError naming what is wrong (the caller fails closed)."""
+    try:
+        data = json.loads(MED_PATHS.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError("%s unreadable (%s)" % (MED_PATHS.name, e)) from None
+    if not isinstance(data, dict) or not isinstance(data.get("prescribing"), dict) \
+            or not isinstance(data.get("from_row"), int):
+        raise ValueError("%s has no 'prescribing' object or integer 'from_row'" % MED_PATHS.name)
+    return data
+
+
+def _at_target(repo: Optional[str], path: str) -> Optional[str]:
+    """`path`'s text at the brief repo's merge target, or None (no repo, not there, git cannot answer)."""
+    q = queue_repo(repo) if repo else None
+    if q is None:
+        return None
+    return canon_assert.git(q.path, "show", "%s:%s" % (q.merge_target, path))
+
+
+def _patch_added(filepath: Path, path: str) -> Optional[str]:
+    """The lines the brief's patch adds to `path` (each `~/_eos/….patch` the brief names, and its '## Apply patch:'),
+    or None when no named patch touches it."""
+    text = _read(filepath)
+    refs = [m.group(0) for m in _PATCH_REF.finditer(text)]
+    applied = parse_apply(filepath)
+    refs += [str(applied[0])] if applied else []
+    for ref in refs:
+        try:
+            patch = Path(os.path.expanduser(ref)).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        added, inside = [], False
+        for line in patch.splitlines():
+            m = _DIFF_GIT.match(line)
+            if m:
+                inside = m.group(2) == path
+            elif inside and line.startswith("+") and not line.startswith("+++"):
+                added.append(line[1:])
+        if added:
+            return "\n".join(added)
+    return None
+
+
+def prescribing_paths(filepath: Path, paths: list[str], cfg: dict) -> list[str]:
+    """Each ALLOWED FILES path that is prescribing: a `prescribing` glob of the brief's repo, or a non-test file whose
+    text at the merge target carries a `writer_markers` regex; `skip` globs and test paths never are."""
+    repo = queue_header(filepath).get("repo")
+    globs = cfg["prescribing"].get(repo) or []
+    skip = [g for g in cfg.get("skip") or [] if isinstance(g, str)]
+    markers = [re.compile(m) for m in cfg.get("writer_markers") or [] if isinstance(m, str)]
+    out = []
+    for p in paths:
+        if is_test_path(p) or any(path_matches(p, g) for g in skip):
+            continue
+        if any(path_matches(p, g) for g in globs):
+            out.append(p)
+            continue
+        if markers and not any(c in p for c in "*?"):
+            text = _at_target(repo, p)
+            if text and any(m.search(text) for m in markers):
+                out.append(p + " (writes MedicationRequest dosage at the merge target)")
+    return out
+
+
+def med_dosage_problems(filepath: Path) -> list[str]:
+    """MED. [] when the rule does not apply or is met; else one 'MED ❌ MED-DOSAGE-TRUTH — …' line per problem."""
+    if med_off():
+        return []
+    repo = queue_header(filepath).get("repo")
+    try:
+        cfg = _med_config()
+    except ValueError as e:
+        return ["MED ❌ %s — %s; the check cannot judge this brief (fails closed)" % (MED_RULE, e)] \
+            if repo in MED_FAIL_CLOSED_REPOS else []
+    if repo not in cfg["prescribing"]:
+        return []
+    row = _kanban_row_number(filepath)
+    if row is None or row < cfg["from_row"]:
+        return []                                                     # A1 judges a missing row; older rows grandfathered
+    paths = allowed_paths(filepath) or []
+    hits = prescribing_paths(filepath, paths, cfg)
+    if not hits:
+        return []
+    named = [t.strip(" `") for m in _MED_LINE.finditer(_read(filepath))
+             for t in re.split(r"[,\s]+", _MD.sub("", m.group("text"))) if t.strip(" `")]
+    if not named:
+        return ["MED ❌ %s — ALLOWED FILES touch prescribing (%s) and no '## Med-dosage truth test: <test file>' line "
+                "names a test that asserts the STORED doseAndRate + timing + route against the Sig (%s)"
+                % (MED_RULE, _list(hits), MED_RULING)]
+    need = [t for t in cfg.get("required_terms") or [] if isinstance(t, str)]
+    out = []
+    for t in named:
+        if not is_test_path(t):
+            out.append("MED ❌ %s — '%s' on the Med-dosage truth test line is not a test file" % (MED_RULE, t))
+            continue
+        text = _patch_added(filepath, t)
+        where = "the lines this route's patch adds"
+        if text is None:
+            text, where = _at_target(repo, t), "the merge target"
+        if text is None:
+            out.append("MED ❌ %s — %s is neither added by a patch the brief names nor on %s's merge target"
+                       % (MED_RULE, t, repo))
+            continue
+        missing = [w for w in need if not (re.search(r"sig", text, re.IGNORECASE) if w.lower() == "sig"
+                                           else re.search(r"\b%s\b" % re.escape(w), text))]
+        if missing:
+            out.append("MED ❌ %s — %s (%s) never names %s: it does not assert the stored doseAndRate + timing + "
+                       "route against the Sig" % (MED_RULE, t, where, ", ".join(missing)))
+    return out
+
+
+def med_dosage_summary(filepath: Path) -> Optional[str]:
+    """The pass line, or None when the rule did not apply."""
+    if med_off():
+        return None
+    try:
+        cfg = _med_config()
+    except ValueError:
+        return None
+    repo = queue_header(filepath).get("repo")
+    row = _kanban_row_number(filepath)
+    if repo not in cfg["prescribing"] or row is None or row < cfg["from_row"]:
+        return None
+    hits = prescribing_paths(filepath, allowed_paths(filepath) or [], cfg)
+    if not hits:
+        return None
+    named = [m.group("text") for m in _MED_LINE.finditer(_read(filepath))]
+    return "%s — prescribing paths %s; stored-dosage test %s" % (MED_RULE, _list(hits, 3), "; ".join(named))
+
+
 def check(filepath: Path, enqueue: bool = False) -> list[str]:
     """Return a list of assertion failures. Empty list == all checks pass. `enqueue` (the CLI's --enqueue,
     A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure."""
@@ -2318,6 +2475,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     if dryrun_on():
         failures += brief_verify_problems(filepath)                     # VERIFY [ORCH-PREFIRE-DRYRUN-GATE-1]
         failures += named_input_problems(filepath)                      # INPUTS [ORCH-PREFIRE-DRYRUN-GATE-1]
+    failures += med_dosage_problems(filepath)                           # MED [MED-DOSAGE-TRUTH-1]
 
     return failures
 
@@ -2398,6 +2556,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if dryrun_off():
         print("  ⚠⚠ %s=off — DRY / VERIFY / INPUTS (%s: the pasted dry run, the verifier's runs, the named inputs) "
               "SKIPPED for %s. Unset it to turn them back on." % (DRYRUN_ENV, DRYRUN_RULING, filepath.name))
+    if med_off():                                                       # [MED-DOSAGE-TRUTH-1]
+        print("  ⚠⚠ %s=off — MED (%s: a prescribing route names its stored-dosage test) SKIPPED for %s. Unset it to "
+              "turn it back on." % (MED_ENV, MED_RULE, filepath.name))
     opex = [v.line for v in check_opex(filepath) if v.ok]               # OPX-1/-2/-3: one line each; a ❌ is a failure
     opex += ["DEPCHANGE ✅ %s@%s (%s) — George go: '%s'" % (e["pkg"], e["version"], e["kind"],
                                                          q if len(q) <= 60 else q[:59] + "…")
@@ -2439,6 +2600,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
                 print("  LIVE ✅ %s" % live)
             print("  %s" % verify_line(filepath))                    # [LANE-HEAVY-LEG-GUARD-1] L-561
             print("  INPUTS ✅ %s" % named_inputs_summary(filepath))
+        med = med_dosage_summary(filepath)                              # [MED-DOSAGE-TRUTH-1]
+        if med:
+            print("  MED ✅ %s" % med)
         return True
 
     print("\n%s" % bar)

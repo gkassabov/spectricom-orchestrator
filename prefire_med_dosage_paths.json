@@ -1,0 +1,36 @@
+{
+  "_about": "[MED-DOSAGE-TRUTH-1] retro S7-CORE-78 fix 3, George 2026-12-10 15:55 ET \"G1-5 Aligned\" (G-1); the SAF-1 escape (12-09: 'twice weekly' stored as once weekly, 'mg/24 hr' stored as a dose, cyclic schedules with no timing — no test read the STORED dosage). prefire's MED check: a brief on a repo listed here, on Kanban row >= from_row, whose ALLOWED FILES name a prescribing path (a glob below, or a file whose text at the merge target writes a MedicationRequest's dosage — writer_markers), must carry a '## Med-dosage truth test: <test file>[, …]' line naming a test that asserts the STORED doseAndRate + timing + route against the Sig. Globs as prefire_opex_paths.json. Derived 2026-12-10 from clinical-mp main c754a8e5: git grep -l -E 'sig-?parser|parseSig' (src, not tests) · git grep -l PrescribeWidget · git grep -n -E '(create|update)Resource<MedicationRequest>' · git grep -l -E 'dosageInstruction\\s*:' · git ls-tree -r main -- src | grep -i -E 'regimen|prescrib'. Synthetic seeders (src/lib/synth/**) and the NCPDP dev tester page are left out: they write no clinician's order. Keys starting with '_' are notes.",
+  "from_row": 1410,
+  "_from_row": "the first row minted after George's ruling (SCP_Kanban v0-1949's highest row was 1409): rows below were READY before the rule and are not re-judged (OPX-1's grandfathering, OPEX_FROM_ROW).",
+  "required_terms": ["doseAndRate", "timing", "route", "sig"],
+  "_required_terms": "every term must occur in the named test's text (the file at the merge target, or the lines the brief's patch adds to it); 'sig' case-insensitive, the rest as whole words.",
+  "prescribing": {
+    "clinical-mp": [
+      "src/lib/clinical/sig-parser.ts",
+      "src/components/medications/PrescribeWidget.tsx",
+      "src/components/medications/PrescribeCatalogueLine.tsx",
+      "src/components/medications/MedsTabPrescribe.tsx",
+      "src/components/medications/MedicationRegimenStart.tsx",
+      "src/components/medications/AdjustDoseModal.tsx",
+      "src/components/medications/RefillRequestModal.tsx",
+      "src/components/encounter-compose/hrt/HrtRegimenOrderBlock.tsx",
+      "src/components/healthspan/PrescribeInterventionSection.tsx",
+      "src/components/med-reconciliation/MedRecActionPicker.tsx",
+      "src/components/med-reconciliation/ProviderAddedMedRow.tsx",
+      "src/lib/orders/medication-regimens.ts",
+      "src/lib/llm/hrt-regimen-proposal.ts",
+      "src/lib/clinical/longevity/interventions/prescribe.ts",
+      "src/lib/clinical/med-reconciliation/actions.ts",
+      "src/lib/refills/refill-workflow.ts",
+      "src/lib/encounter/prescribed-at-visit.ts"
+    ]
+  },
+  "writer_markers": [
+    "(?:create|update|upsert)Resource<MedicationRequest>",
+    "(?:create|update|patch)Resource\\(\\s*['\"]MedicationRequest['\"]",
+    "dosageInstruction\\s*:",
+    "from\\s+['\"][^'\"]*sig-parser['\"]"
+  ],
+  "_writer_markers": "regexes read over each non-test ALLOWED FILES path's text at the brief repo's merge target (a path new in this route has none); a hit makes the path prescribing even when no glob names it, so a new writer is caught without editing this file.",
+  "skip": ["src/lib/synth/**", "src/pages/admin/AdminNcpdpDevTesterPage.tsx"]
+}

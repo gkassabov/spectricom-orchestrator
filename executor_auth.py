@@ -166,6 +166,40 @@ def probe(env: Optional[Mapping[str, str]] = None, now: Optional[datetime] = Non
     return _env_live("is_error true" if isinstance(out, dict) else "its output is not a JSON object")
 
 
+def status_probe(env: Optional[Mapping[str, str]] = None, now: Optional[datetime] = None) -> AuthProbe:
+    """[EXECUTOR-AUTH-WATCH-1] the daemon's watch: step 1 alone — `claude auth status --json`, read-only, no live call,
+    so it costs no model call and can run every few minutes. Kinds as probe(): "auth" when the login is absent or
+    its loginExpiresAt has passed, "environment" when no verdict. probe() itself is unchanged."""
+    run_env = dict(os.environ if env is None else env)
+    run_env.pop("ANTHROPIC_API_KEY", None)
+    now = now or datetime.now(timezone.utc)
+    exe = shutil.which("claude", path=run_env.get("PATH"))
+    if not exe:
+        return _env_probe("the claude CLI is not on PATH")
+    try:
+        r = subprocess.run([exe, "auth", "status", "--json"], env=run_env, capture_output=True, text=True,
+                           timeout=STATUS_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return _env_probe("`claude auth status` did not answer in %d s" % STATUS_TIMEOUT_S)
+    except OSError as e:
+        return _env_probe("`claude auth status` could not run (%s)" % e)
+    if r.returncode != 0:
+        return _env_probe("`claude auth status` exited %d: %s" % (r.returncode, _first_line(r.stderr or r.stdout)))
+    try:
+        status = json.loads(r.stdout)
+    except ValueError:
+        status = None
+    if not isinstance(status, dict) or not isinstance(status.get("loggedIn"), bool):
+        return _env_probe("`claude auth status --json` has no boolean loggedIn")
+    expires = _parse_iso(status.get("loginExpiresAt"))
+    if not status["loggedIn"]:
+        return AuthProbe(False, "auth", "the executor (Toni — the claude CLI) is not logged in", expires)
+    if expires is not None and expires <= now:
+        return AuthProbe(False, "auth", "the executor's login expired at %s" % iso_z(expires), expires)
+    return AuthProbe(True, "ok", "logged in; login expires %s (status only, no live call)"
+                     % (iso_z(expires) if expires else "not stated"), expires)
+
+
 def checked_by_daemon(env: Optional[Mapping[str, str]] = None, now: Optional[datetime] = None) -> Optional[str]:
     """EXECUTOR_AUTH_CHECKED when the daemon set it for this route: it parses and is at most CHECKED_MAX_AGE_S old.
     Unparseable, future or older (a stale export, an inherited value) reads as unset — the caller probes itself."""

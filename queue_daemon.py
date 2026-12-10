@@ -40,7 +40,7 @@ Can also run standalone for testing:
 import os, re, sys, json, time, shlex, shutil, signal, threading, subprocess
 from pathlib import Path
 from datetime import datetime, time as dtime, timezone
-from typing import Optional
+from typing import Callable, Optional
 
 import yaml
 
@@ -350,6 +350,134 @@ def pause_notice_line(n: dict) -> str:
     """[ORCH-LANE-1] O2: what `status` adds to line 1 for a paused daemon."""
     return (f"⏸ next brief {n.get('next_brief') or '- (queue empty)'} · resume: {n.get('resume')} · "
             f"{n.get('slack') or 'Slack pending'}")
+
+
+# [EXECUTOR-AUTH-WATCH-1] retro S7-CORE-78 fix 1, George 2026-12-10 15:55 ET "G1-5 Aligned" (G-1). On 12-09 Toni's login
+# expired at 22:32 ET while a route ran; nothing said so until the next fire paused the queue at 23:10 and the 02:30
+# nightly was skipped ("daemon paused") — 9 h 07 m lost. A watch thread beside the loop reads `claude auth status`
+# (executor_auth.status_probe: read-only, no live call) every EXECUTOR_AUTH_WATCH_S seconds, routes running or not. At
+# the FIRST failure it writes state/executor-auth-alert.json, prints one loud line and sends the alert through the
+# daemon's one push path (notify_slack — it says when Slack is not configured); `status` shows the alert on line 1 and
+# as `executor_auth_alert` in --json (Gemma's tick reads it). One alert per failure; a later pass clears it. It never
+# pauses, resumes or fires anything — the per-fire probe (G-C2) still pauses the queue. EXECUTOR_AUTH_WATCH=off, or
+# EXECUTOR_AUTH_PROBE=off, ⇒ no watch (said at start).
+AUTH_WATCH_VAR = "EXECUTOR_AUTH_WATCH"
+AUTH_WATCH_EVERY_VAR = "EXECUTOR_AUTH_WATCH_S"
+AUTH_WATCH_EVERY_S = 300
+AUTH_WATCH_FIRST_S = 30     # the first reading, after start; a loop that ends sooner (a test's main()) reads nothing
+AUTH_ALERT_NAME = "executor-auth-alert.json"
+NIGHTLY_ON_AUTH_PAUSE_VAR = "ORCH_NIGHTLY_ON_AUTH_PAUSE"   # =off ⇒ an executor-auth pause defers the nightly again
+
+
+def auth_watch_off(env=None) -> bool:
+    v = (os.environ if env is None else env).get(AUTH_WATCH_VAR, "")
+    return "".join(v.split()).lower() == "off"
+
+
+def auth_watch_every(env=None) -> int:
+    """EXECUTOR_AUTH_WATCH_S when it is a whole number of seconds >= 30, else AUTH_WATCH_EVERY_S."""
+    v = str((os.environ if env is None else env).get(AUTH_WATCH_EVERY_VAR, "")).strip()
+    return int(v) if v.isdigit() and int(v) >= 30 else AUTH_WATCH_EVERY_S
+
+
+def auth_alert_file() -> Path:
+    """state/executor-auth-alert.json, resolved per call like pause_notice_file()."""
+    return ORCH_DIR / "state" / AUTH_ALERT_NAME
+
+
+def auth_alert() -> Optional[dict]:
+    """The standing alert, or None."""
+    return _read_json(auth_alert_file()) or None
+
+
+def auth_alert_line(a: dict) -> str:
+    """What `status` adds to line 1 while an alert stands."""
+    return (f"🚨 EXECUTOR-AUTH ALERT since {a.get('first_at')}: {a.get('detail')} — {a.get('fix')} "
+            f"({a.get('notify') or 'push pending'})")
+
+
+def auth_alert_text(a: dict) -> str:
+    """The alert as one push message."""
+    return (f":rotating_light: Spectricom executor login FAILED at {a.get('first_at')} — {a.get('detail')}. "
+            f"{a.get('fix')} The next brief will not fire until then; the nightly full gate still runs.")
+
+
+def auth_watch_tick(probe: Optional[Callable] = None, now: Optional[datetime] = None) -> tuple[str, Optional[dict]]:
+    """One watch reading: ("ok" | "cleared" | "standing" | "alerted", the alert). Never raises."""
+    try:
+        v = (probe or executor_auth.status_probe)()
+    except Exception as e:
+        v = executor_auth.AuthProbe(False, "environment", f"the watch could not run the status check ({e})", None)
+    at = (now or datetime.now()).isoformat(timespec="seconds")
+    cur = auth_alert()
+    if v.ok:
+        if cur:
+            try:
+                auth_alert_file().unlink(missing_ok=True)
+            except OSError as e:
+                print(f"[QUEUE] could not remove {auth_alert_file()}: {e}")
+            print(f"[QUEUE] 🛡 executor-auth watch: CLEARED at {at} — {v.detail} (alert of {cur.get('first_at')})")
+            return "cleared", None
+        return "ok", None
+    if cur and cur.get("kind") == v.kind:
+        cur["last_seen"] = at
+        try:
+            _write_json_atomic(auth_alert_file(), cur)
+        except OSError:
+            pass
+        return "standing", cur
+    alert = {"kind": v.kind, "detail": v.detail, "fix": executor_auth.fix_for(v.kind), "first_at": at,
+             "last_seen": at, "pid": os.getpid(), "notify": None}
+    try:
+        auth_alert_file().parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(auth_alert_file(), alert)
+    except OSError as e:
+        print(f"[QUEUE] could not write {auth_alert_file()}: {e}")
+    print(f"[QUEUE] 🚨🚨 EXECUTOR-AUTH ALERT — first failure {at}: {v.detail} — {alert['fix']} "
+          f"(the watch found it; the next fire would pause the queue)")
+    alert["notify"] = notify_slack(auth_alert_text(alert))
+    try:
+        _write_json_atomic(auth_alert_file(), alert)
+    except OSError:
+        pass
+    print(f"[QUEUE] 📣 executor-auth alert {auth_alert_file()} — {alert['notify']}")
+    return "alerted", alert
+
+
+def start_auth_watch(daemon, every_s: Optional[int] = None, tick: Optional[Callable] = None,
+                     stop: Optional[threading.Event] = None, first_s: float = AUTH_WATCH_FIRST_S
+                     ) -> Optional[threading.Thread]:
+    """The watch thread (daemon=True): the first reading `first_s` after start, then one every `every_s`, until
+    `stop` is set (stop_auth_watch, when the loop ends) or the daemon's status is "stopped". None when it is off."""
+    if executor_auth.probe_off() or auth_watch_off():
+        print(f"[QUEUE] 🛡 executor-auth watch: OFF ({AUTH_WATCH_VAR}=off or {executor_auth.PROBE_VAR}=off)")
+        return None
+    every = every_s or auth_watch_every()
+    stop = stop or threading.Event()
+    daemon._auth_watch_stop = stop
+    tick = tick or auth_watch_tick
+
+    def _loop():
+        wait = first_s
+        while not stop.wait(wait) and daemon.status != "stopped":
+            try:
+                tick()
+            except Exception as e:   # never takes the daemon down
+                print(f"[QUEUE] 🛡 executor-auth watch: reading failed ({e})")
+            wait = every
+
+    t = threading.Thread(target=_loop, daemon=True, name="executor-auth-watch")
+    t.start()
+    print(f"[QUEUE] 🛡 executor-auth watch: every {every}s — `claude auth status` (no live call); the first failure "
+          f"is alerted at once ({AUTH_ALERT_NAME} + push), {AUTH_WATCH_VAR}=off stops it")
+    return t
+
+
+def stop_auth_watch(daemon) -> None:
+    """Ends the watch start_auth_watch began for `daemon` (nothing when none)."""
+    stop = getattr(daemon, "_auth_watch_stop", None)
+    if stop is not None:
+        stop.set()
 
 
 # [EXECUTOR-DEFAULT-1] S7-CORE-16 · D-S7CORE15-01. A brief with no `#!queue model=… effort=…` header
@@ -2689,6 +2817,14 @@ class QueueDaemon:
         self._send_pause_notice()
         print("[QUEUE] Daemon stopped.")
 
+    def _nightly_through_pause(self) -> bool:
+        """[EXECUTOR-AUTH-WATCH-1] George 2026-12-10 15:55 ET G-1: the nightly full gate needs no executor, so a pause
+        on executor-auth:<brief> does not skip it (12-10 02:30 was skipped "daemon paused"). Every other pause still
+        defers it. ORCH_NIGHTLY_ON_AUTH_PAUSE=off ⇒ as before."""
+        if os.environ.get(NIGHTLY_ON_AUTH_PAUSE_VAR, "").strip().lower() == "off":
+            return False
+        return self.status == "paused" and str(self.paused_reason or "").startswith("executor-auth:")
+
     def _full_gate_step(self) -> bool:
         """[ORCH-GATE-COST-1] D4: run one nightly full gate that is due, if the daemon is running and idle. True
         when it ran one (the loop polls the control file again before its next brief). Due: the repo's
@@ -2710,7 +2846,7 @@ class QueueDaemon:
                 changed = True
             if rec.get("ran_day") == today or now.time() < dtime(hh, mm):
                 continue
-            if self.status != "running":
+            if self.status != "running" and not self._nightly_through_pause():
                 why = f"daemon {self.status}" + (f" ({self.paused_reason})" if self.paused_reason else "")
             else:
                 ok, adm = admission.admit(repo, f"{FULL_GATE_PREFIX}nightly", orch_dir=ORCH_DIR,
@@ -2725,6 +2861,9 @@ class QueueDaemon:
                     changed = True
                 continue
             rec.update(ran_day=today, deferred_day=None, deferred=None, deferred_kind=None)
+            if self.status != "running":   # [EXECUTOR-AUTH-WATCH-1] only _nightly_through_pause lets a pause get here
+                print(f"[QUEUE] 🌙 full-gate {repo}: running through the pause ({self.paused_reason}) — the full gate "
+                      f"needs no executor; nothing else fires ({NIGHTLY_ON_AUTH_PAUSE_VAR}=off stops this)")
             self._run_full_gate(repo, hhmm)
             return True
         if changed:
@@ -3103,11 +3242,14 @@ def main(argv: list) -> int:
     if not argv or argv == ["--start-running"]:
         d = QueueDaemon()
         d.start_running = bool(argv)   # [ORCH-CONTROL-SCOPE-1] C2
+        start_auth_watch(d)            # [EXECUTOR-AUTH-WATCH-1] beside the loop, routes running or not
         try:
             d.run_loop()
         except KeyboardInterrupt:
             d.stop()
             print("\\nQueue daemon stopped.")
+        finally:
+            stop_auth_watch(d)         # [EXECUTOR-AUTH-WATCH-1] the watch ends with the loop
         return 0
     cmd = argv[0]
     if cmd in ("kill", "unkill"):
@@ -3187,16 +3329,19 @@ def main(argv: list) -> int:
         if merge_held:
             park += (" | " if park else "") + "⏸ held for a human merge: " + ", ".join(p["file"] for p in merge_held)
         stops = [str(p) for p in stop_markers()]   # [TICK-STOP-MARKER-1]
+        alert = auth_alert()                       # [EXECUTOR-AUTH-WATCH-1]
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
-                  + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else ""))
+                  + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
+                  + (f" | {auth_alert_line(alert)}" if alert else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
         r["pause_notice"] = notice
         r["full_gate"] = summary
         r["stop_marker"] = stops   # [TICK-STOP-MARKER-1] [] when none
+        r["executor_auth_alert"] = alert   # [EXECUTOR-AUTH-WATCH-1] None when none
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])
