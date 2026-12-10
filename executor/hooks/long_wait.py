@@ -22,8 +22,17 @@ the hook's environment allows everything.
 finds PIDs by name (`pgrep` / `pidof`) and runs `kill` — one `🛡 pattern kill:` line. `kill <pid>` stays allowed.
 TONI_PATTERN_KILL=off turns that half off; TONI_LONG_WAIT=off turns the whole hook off, as before.
 
-Reads only stdin, its env and a script file passed to a shell (npm_frozen's reader). Writes nothing. Standard library
-only. Residual (said in the brief): a loop of short literal sleeps, or a sleep inside another interpreter
+[LANE-GREP-HOOK-1] (Kanban 1380; retro S7-CORE-77 P7; SESSION-BOOT rule -19 (d), L-753 / L-728) The same walk
+refuses a read-only search over the whole workspace: a recursive grep / rg (heavy_leg's _grep_paths reading, the one
+owner since 1311) or a `find` whose searched path — none = the working directory — is $HOME, ~/_eos or `/`. A
+subdirectory or a file is allowed, and so is a repo root (`grep -rn x .` in the route's tree is a normal executor
+read; heavy_leg refuses it in its legs only). One `🛡 wide grep:` line, and one NDJSON line with source "wide-grep"
+appended to <state dir>/logs/opx/denials.ndjson (best effort, as kill_switch.sh does; scripts/opx5.py counts them in
+OPX-5 cell 4). TONI_WIDE_GREP=off turns this half off. If heavy_leg cannot be loaded, a grep is denied (fails
+closed) and every other command is judged as before.
+
+Reads only stdin, its env and a script file passed to a shell (npm_frozen's reader); writes only the wide-grep denial
+line. Standard library only. Residual (said in the brief): a loop of short literal sleeps, or a sleep inside another interpreter
 (`python3 -c "time.sleep(…)"`), is not caught.
 """
 
@@ -51,6 +60,18 @@ PATTERN_KILLERS = ("pkill", "killall")
 PID_FINDERS = ("pgrep", "pidof")
 MSG_KILL = ("🛡 pattern kill: %s — stop a process by the PID / PGID you recorded when it started (rule #27, L-563), "
             "never by a name or pattern; run `pgrep` alone to look, then `kill <pid>` in its own call")
+# [LANE-GREP-HOOK-1] (1380) rule -19 (d): no read-only search over $HOME, ~/_eos or `/`.
+GREP_OFF_VAR = "TONI_WIDE_GREP"
+GREPS = ("grep", "egrep", "fgrep", "rg")
+FINDS = ("find",)
+MSG_GREP = ("🛡 wide grep: `%s` searches %s — rule -19 (d): search a named subdirectory or file, never ~/_eos, $HOME "
+            "or / (inside the repo: `git grep` or a path under it)")
+MSG_GREP_READER = ("🛡 wide grep: heavy_leg's grep reader could not be loaded (%s) — the grep is denied (fails closed). "
+                   "Stop and say so in the handback.")
+DENIAL_SOURCE = "wide-grep"
+_GREP = {"on": True, "home": None}
+_FIND_VALUE_OPTS = ("-D",)
+_FIND_STOP = ("(", ")", "!", ",")
 _DURATION = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?([smhd]?)")
 _UNIT_S = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
 _SLEEP_OPTS = ("--help", "--version")
@@ -93,15 +114,84 @@ def sleep_seconds(args: list):
     return total
 
 
+def _grep_paths_reader():
+    """heavy_leg._grep_paths (scripts/heavy_leg.py beside this checkout's executor/hooks), the one reader of what a
+    recursive grep / rg searches."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    scripts = os.path.join(root, "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import heavy_leg   # noqa: E402
+    return heavy_leg._grep_paths
+
+
+def find_paths(words: list) -> list:
+    """The start paths of a `find` (none = the working directory): the words after its -H/-L/-P/-D/-O options and
+    before the first expression word."""
+    out, i = [], 1
+    while i < len(words) and words[i] in ("-H", "-L", "-P") or (i < len(words) and words[i][:2] == "-O"):
+        i += 1
+    while i < len(words) and words[i] in _FIND_VALUE_OPTS:
+        i += 2
+    while i < len(words) and not words[i].startswith("-") and words[i] not in _FIND_STOP:
+        out.append(words[i])
+        i += 1
+    return out
+
+
+def _where(raw: str, d):
+    """RAW as an absolute real path (~ and $HOME read), or None when it cannot be known (another variable, a
+    substitution, or a relative path with no known directory)."""
+    home = _GREP["home"]
+    if raw == "~" or raw.startswith("~/"):
+        raw = home + raw[1:]
+    raw = raw.replace("${HOME}", home).replace("$HOME", home)
+    if "$" in raw or "`" in raw or raw.startswith("~"):
+        return None
+    if not os.path.isabs(raw):
+        if not d:
+            return None
+        raw = os.path.join(d, raw)
+    return os.path.realpath(raw)
+
+
+def wide_search(words: list, d):
+    """[LANE-GREP-HOOK-1] The refusal line when WORDS (a grep / rg / find from its command word on) searches $HOME,
+    ~/_eos or `/`, else None."""
+    if not _GREP["on"] or not _GREP["home"] or not words:
+        return None
+    name = os.path.basename(words[0])
+    if name in FINDS:
+        paths = find_paths(words)
+    elif name in GREPS:
+        try:
+            paths = _grep_paths_reader()(list(words))
+        except Exception as e:                       # the reader is gone or broken: a grep fails closed
+            return MSG_GREP_READER % type(e).__name__
+        if paths is None:
+            return None
+    else:
+        return None
+    home = os.path.realpath(_GREP["home"])
+    wide = {home, os.path.realpath(os.path.join(home, "_eos")), "/"}
+    for raw in paths or ["."]:
+        p = _where(raw, d)
+        if p is not None and p in wide:
+            return MSG_GREP % (_short(words), p)
+    return None
+
+
 def judge_words(nf, words: list, d, depth: int):
     k, words = nf.command_index(list(words))
     if k is None:
         return None, d
     name, args = os.path.basename(words[k]), words[k + 1:]
-    if name in ("cd", "pushd"):
-        return None, nf._cd(d, args)
+    if name in ("cd", "pushd"):   # [LANE-GREP-HOOK-1] `cd ~/…` followed to this env's HOME (npm_frozen's rule, 979)
+        return None, nf._cd(d, args, {"HOME": _GREP["home"] or ""})
     if name == "popd":
         return None, None
+    if name in GREPS or name in FINDS:
+        return wide_search(words[k:], d), d
     if name == "sleep":
         secs = sleep_seconds(args)
         return (MSG_WAIT % _short(words[k:]) if secs is None or secs >= LIMIT_S else None), d
@@ -193,6 +283,10 @@ def fallback(nf, text: str):
     m = pattern_kill(_fallback_words(nf, text))
     if m:
         return m
+    for w in _fallback_words(nf, text):            # [LANE-GREP-HOOK-1] absolute, ~ and $HOME paths only
+        m = wide_search(w, None)
+        if m:
+            return m
     for seg in nf._CMD_POS.split(nf._drop_bodies_roughly(text)):
         words = [w.strip("\"'\\") for w in seg.split()]
         k, words = nf.command_index(words)
@@ -223,6 +317,24 @@ def _deny(err, msg: str) -> int:
     return 2
 
 
+def log_denial(env, msg: str, cwd: str) -> None:
+    """[LANE-GREP-HOOK-1] One NDJSON line (source wide-grep) in <state dir>/logs/opx/denials.ndjson — the kill hook's
+    state dir rule. Best effort: a failure to log never changes the verdict."""
+    try:
+        sdir = env.get("TONI_GUARDS_HOME") or os.path.join(env.get("HOME") or "", "spectricom-orchestrator")
+        if not sdir or not os.path.isdir(sdir):
+            return
+        logdir = os.path.join(sdir, "logs", "opx")
+        os.makedirs(logdir, exist_ok=True)
+        import time
+        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": DENIAL_SOURCE,
+                "tool": "Bash", "cwd": cwd, "detail": msg[:200]}
+        with open(os.path.join(logdir, "denials.ndjson"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 def main(stdin=None, env=None, err=None) -> int:
     env = os.environ if env is None else env
     err = sys.stderr if err is None else err
@@ -230,6 +342,8 @@ def main(stdin=None, env=None, err=None) -> int:
         if "".join(env.get(OFF_VAR, "").split()).lower() == "off":
             return 0
         _KILL_ON[0] = "".join(env.get(KILL_OFF_VAR, "").split()).lower() != "off"
+        _GREP["on"] = "".join(env.get(GREP_OFF_VAR, "").split()).lower() != "off"
+        _GREP["home"] = env.get("HOME") or None
         raw = stdin.read() if stdin is not None else sys.stdin.buffer.read().decode("utf-8", "replace")
         try:
             data = json.loads(raw)
@@ -247,6 +361,8 @@ def main(stdin=None, env=None, err=None) -> int:
         cwd = os.path.abspath(cwd) if isinstance(cwd, str) and cwd else os.getcwd()
         nf = _parser()
         msg = judge_text(nf, cmd, cwd, 0)
+        if msg and msg.startswith("🛡 wide grep:"):
+            log_denial(env, msg, cwd)
         return _deny(err, msg) if msg else 0
     except Exception as e:                             # any crash denies, as npm_frozen.py does
         return _deny(err, MSG_CRASH % type(e).__name__)
