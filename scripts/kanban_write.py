@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+# filename: scripts/kanban_write.py
+"""[KANBAN-MINT-LINT-1] + [KANBAN-AUTO-CLOSE-1] The repo's one Kanban writer: mint READY rows, close merged rows.
+
+Why (George 2026-12-09 19:18 ET "Yes to P1–P5", retro S7-CORE-77 P5): every session wrote its own minter
+(~/_eos/<session>/kanban-mint.py, mint3.py …) and none called the row lint 1354 landed (scripts/kanban_row.py, L-749:
+two failed mints); merged routes' rows stayed READY until a close-out by hand (L-758: 10+ owed at the 12-09 EOS).
+
+Every write is one copy-forward bump of the newest `SCP_Kanban_v0-N.md` in the Kanban dir: under the Kanban locks (taken
+in order, each within --lock-wait seconds, else nothing is written), the newest version is read, edited in memory, every
+row written is linted by kanban_row.lint_row against the board's own header, `v0-(N+1)` is written through a temp file
+and an atomic replace, read back, and the predecessor moves to `Old/`. A change block line goes under the title (the
+two first lines stay as they are). Every other row is untouched.
+
+  python3 scripts/kanban_write.py mint --row-file F [--row-file F …] --by "<who>" [--expect N]
+      each file holds one row whose first cell is NEW (`| NEW | `NAME` (…) | … | READY (…) | … |`); the rows get the
+      numbers after the board's highest, in order (--expect: the first must be N). State must start READY (rule #10).
+  python3 scripts/kanban_write.py close --row N [--row N …] --sha SHA --route STEM --by "<who>"
+      State of each READY row → "merged `<sha8>` (auto-close <time> by <who>; route <stem>; …) · was READY" — lower
+      case (kanban_row refuses upper-case MERGED in State; prefire A1 reads any State not starting READY as not READY).
+  common: [--kanban-dir D] [--config config/repos.yaml] [--lock-wait S]
+
+Config (config/repos.yaml): `kanban_dir` (as prefire), `kanban_locks` (a list of lock files; default the two session
+locks every session minter takes: ~/_eos/s7core63/kanban.lock, ~/_eos/s7core59/canon.lock).
+Exit: 0 written · 1 refused (a lint problem, a State not READY, a row missing, --expect wrong — nothing written) ·
+2 usage, unreadable board, a lock not taken in time, or the next version already exists (nothing written).
+"""
+
+import argparse
+import fcntl
+import os
+import re
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+import yaml
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import kanban_row  # noqa: E402
+
+ROOT = HERE.parent
+REPOS_CONFIG = ROOT / "config" / "repos.yaml"
+KANBAN_DIR_DEFAULT = Path("/mnt/c/Users/gkass/OneDrive/Documents/Spectricom")
+LOCKS_DEFAULT = (str(Path.home() / "_eos" / "s7core63" / "kanban.lock"),
+                 str(Path.home() / "_eos" / "s7core59" / "canon.lock"))
+FAMILY = "SCP_Kanban"
+LOCK_WAIT_S = 120
+EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
+_VERSION = re.compile(rf"^{FAMILY}_v0-(\d+)\.md$")
+_ROW = re.compile(r"^\| (\d{3,5}) \|")
+_NEW_ROW = re.compile(r"^\| NEW \| ")
+
+
+class Refused(Exception):
+    """Nothing written; `code` is the exit code."""
+
+    def __init__(self, words: str, code: int = EXIT_REFUSED):
+        super().__init__(words)
+        self.code = code
+
+
+def _config(config: Optional[Path]) -> dict:
+    try:
+        return yaml.safe_load(Path(config or REPOS_CONFIG).read_text(encoding="utf-8")) or {}
+    except Exception:
+        return {}
+
+
+def kanban_dir(config: Optional[Path] = None) -> Path:
+    named = _config(config).get("kanban_dir")
+    return Path(named) if named else KANBAN_DIR_DEFAULT
+
+
+def kanban_locks(config: Optional[Path] = None) -> list:
+    named = _config(config).get("kanban_locks")
+    if isinstance(named, list) and named and all(isinstance(p, str) and p.strip() for p in named):
+        return [os.path.expanduser(p) for p in named]
+    return list(LOCKS_DEFAULT)
+
+
+def newest(kdir: Path) -> Optional[tuple[int, Path]]:
+    """(N, path) of the highest SCP_Kanban_v0-N.md in `kdir`; None when there is none."""
+    found = [(int(m.group(1)), p) for p in kdir.glob(f"{FAMILY}_v0-*.md") for m in [_VERSION.match(p.name)] if m]
+    return max(found) if found else None
+
+
+def _take(path: str, wait_s: float):
+    """An open file holding an exclusive flock on `path` (flock(1)-compatible), or None when not taken in time."""
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a")
+    end = time.monotonic() + max(0.0, wait_s)
+    while True:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except OSError:
+            if time.monotonic() >= end:
+                f.close()
+                return None
+            time.sleep(0.2)
+
+
+def bump(edit: Callable[[list], tuple], by: str, kdir: Path, locks: list,
+         lock_wait_s: float = LOCK_WAIT_S) -> tuple[str, str]:
+    """Run `edit(lines) -> (new body lines, change words)` on the newest version under the locks and write v0-(N+1).
+    Returns (the new file's name, the change words). Raises Refused (nothing written)."""
+    held = []
+    try:
+        for p in locks:
+            f = _take(p, lock_wait_s)
+            if f is None:
+                raise Refused(f"lock {p} not taken within {lock_wait_s:g}s — nothing written", EXIT_USAGE)
+            held.append(f)
+        cur = newest(kdir)
+        if cur is None:
+            raise Refused(f"no {FAMILY}_v0-*.md in {kdir}", EXIT_USAGE)
+        n, path = cur
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as e:
+            raise Refused(f"{path.name} unreadable: {e}", EXIT_USAGE)
+        lines = text.split("\n")
+        body, words = edit(lines)
+        name = f"{FAMILY}_v0-{n + 1}.md"
+        new, tmp = kdir / name, kdir / f".{FAMILY}_v0-{n + 1}.tmp"
+        if new.exists():
+            raise Refused(f"{name} exists already — another writer bumped; nothing written", EXIT_USAGE)
+        block = (f"## v0-{n + 1} — {by} ({datetime.now().strftime('%Y-%m-%d %H:%M')}; scripts/kanban_write.py under "
+                 f"{len(locks)} Kanban lock(s)) — {words} Every other row untouched.")
+        out = "\n".join(body[:2] + [block, ""] + body[2:])
+        tmp.write_text(out, encoding="utf-8")
+        os.replace(tmp, new)
+        if new.read_text(encoding="utf-8") != out:
+            raise Refused(f"{name} read back differs from what was written — check it by hand", EXIT_USAGE)
+        (kdir / "Old").mkdir(exist_ok=True)
+        os.replace(path, kdir / "Old" / path.name)
+        return name, words
+    finally:
+        for f in held:
+            f.close()
+
+
+def _cells_of(lines: list) -> int:
+    n = kanban_row.header_cells("\n".join(lines))
+    if n is None:
+        raise Refused("the board has no '| # | …' header line", EXIT_USAGE)
+    return n
+
+
+def mint_edit(rows: list, expect: Optional[int] = None) -> Callable[[list], tuple]:
+    """The edit that appends `rows` (each `| NEW | … |`) after the board's highest row, numbered in order."""
+    def edit(lines: list) -> tuple:
+        cells = _cells_of(lines)
+        ids = [int(m.group(1)) for l in lines for m in [_ROW.match(l)] if m]
+        if not ids:
+            raise Refused("the board has no numbered row")
+        top = max(ids)
+        if expect is not None and top + 1 != expect:
+            raise Refused(f"--expect {expect}, but the next row is {top + 1} (the board's highest is {top})")
+        made, problems = [], []
+        for k, raw in enumerate(rows, 1):
+            raw = raw.strip("\n")
+            if not _NEW_ROW.match(raw):
+                problems.append(f"row {k}: does not start with '| NEW | '")
+                continue
+            row = f"| {top + k} | " + raw[len("| NEW | "):]
+            problems += [f"row {top + k}: {p}" for p in kanban_row.lint_row(row, cells)]
+            state = kanban_row.split_cells(row)[kanban_row.STATE_COL - 1] if row.endswith(" |") else ""
+            if not re.match(r"^\W*READY\b", state):
+                problems.append(f"row {top + k}: State does not start READY (rule #10: a row is minted READY)")
+            made.append(row)
+        if problems:
+            raise Refused("; ".join(problems))
+        last = max(i for i, l in enumerate(lines) if l.startswith(f"| {top} |"))
+        nums = ", ".join(str(top + k) for k in range(1, len(made) + 1))
+        return lines[:last + 1] + made + lines[last + 1:], f"row(s) {nums} minted READY after the highest row ({top}, read under the lock), each linted by scripts/kanban_row.py ({cells} cells)."
+    return edit
+
+
+def close_state(sha: str, route: str, by: str, at: datetime) -> str:
+    # no other capitalised word: prefire A1 names a non-READY State by its first one (_state_word)
+    return (f"merged `{sha[:8]}` (auto-close {at.strftime('%Y-%m-%d %H:%M')} by {by}; route {route}; its log says "
+            f"merged; rule #15 handback read owed) · was READY")
+
+
+def close_edit(rows: list, sha: str, route: str, by: str, said: list) -> Callable[[list], tuple]:
+    """The edit that sets each READY row's State to close_state; rows not READY or missing are said in `said` and
+    left; none closable ⇒ Refused."""
+    def edit(lines: list) -> tuple:
+        cells = _cells_of(lines)
+        state = close_state(sha, route, by, datetime.now())
+        out, closed = list(lines), []
+        for row in rows:
+            at = [i for i, l in enumerate(out) if l.startswith(f"| {row} |")]
+            if not at:
+                said.append(f"row {row}: not on the board — left")
+                continue
+            done = False
+            for i in at:
+                c = kanban_row.split_cells(out[i]) if out[i].endswith(" |") else []
+                if len(c) != cells or not re.match(r"^\W*READY\b", c[kanban_row.STATE_COL - 1]):
+                    said.append(f"row {row}: State is not READY ({(c[kanban_row.STATE_COL - 1] if len(c) >= kanban_row.STATE_COL else '?')[:40]}…) — left")
+                    continue
+                c[kanban_row.STATE_COL - 1] = state
+                new = "| " + " | ".join(c) + " |"
+                problems = kanban_row.lint_row(new, cells)
+                if problems:
+                    said.append(f"row {row}: the closed row would not lint ({problems[0]}) — left")
+                    continue
+                out[i], done = new, True
+            if done:
+                closed.append(str(row))
+        if not closed:
+            raise Refused("no row closed — " + "; ".join(said))
+        return out, f"row(s) {', '.join(closed)} READY → merged `{sha[:8]}` (route {route}), each linted by scripts/kanban_row.py."
+    return edit
+
+
+def close_rows(rows: list, sha: str, route: str, by: str, config: Optional[Path] = None,
+               lock_wait_s: float = LOCK_WAIT_S) -> tuple[int, str]:
+    """(exit code, one line) — the daemon's and the CLI's close. Never raises."""
+    said: list = []
+    try:
+        name, _ = bump(close_edit([str(r) for r in rows], sha, route, by, said), by, kanban_dir(config),
+                       kanban_locks(config), lock_wait_s)
+    except Refused as e:
+        return e.code, f"not closed — {e}"
+    except Exception as e:
+        return EXIT_USAGE, f"not closed — {type(e).__name__}: {e}"
+    return EXIT_OK, f"closed in {name}: row(s) {', '.join(map(str, rows))} → merged `{sha[:8]}`" + (
+        f" ({'; '.join(said)})" if said else "")
+
+
+def main(argv: list) -> int:
+    ap = argparse.ArgumentParser(prog="kanban_write.py", description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    for name in ("mint", "close"):
+        p = sub.add_parser(name)
+        p.add_argument("--by", required=True, help="who writes (the change block names it)")
+        p.add_argument("--kanban-dir")
+        p.add_argument("--config", default=str(REPOS_CONFIG))
+        p.add_argument("--lock-wait", type=float, default=LOCK_WAIT_S)
+    sub.choices["mint"].add_argument("--row-file", action="append", required=True)
+    sub.choices["mint"].add_argument("--expect", type=int)
+    c = sub.choices["close"]
+    c.add_argument("--row", action="append", required=True)
+    c.add_argument("--sha", required=True)
+    c.add_argument("--route", required=True)
+    a = ap.parse_args(argv)
+    cfg = Path(a.config)
+    kdir = Path(a.kanban_dir) if a.kanban_dir else kanban_dir(cfg)
+    if a.cmd == "close":
+        if not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
+            print(f"kanban_write: --sha {a.sha!r} is not a commit sha", file=sys.stderr)
+            return EXIT_USAGE
+        said: list = []
+        try:
+            name, _ = bump(close_edit(a.row, a.sha, a.route, a.by, said), a.by, kdir, kanban_locks(cfg), a.lock_wait)
+        except Refused as e:
+            print(f"✗ {e}", file=sys.stderr)
+            return e.code
+        print(f"ok {name}: row(s) {', '.join(a.row)} → merged `{a.sha[:8]}`" + (f" ({'; '.join(said)})" if said else ""))
+        return EXIT_OK
+    try:
+        rows = [Path(f).read_text(encoding="utf-8").strip("\n") for f in a.row_file]
+    except OSError as e:
+        print(f"kanban_write: cannot read a row file: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if any("\n" in r for r in rows):
+        print("✗ a row file holds more than one line — one row per file", file=sys.stderr)
+        return EXIT_REFUSED
+    try:
+        name, words = bump(mint_edit(rows, a.expect), a.by, kdir, kanban_locks(cfg), a.lock_wait)
+    except Refused as e:
+        print(f"✗ {e}", file=sys.stderr)
+        return e.code
+    print(f"ok {name}: {words}")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

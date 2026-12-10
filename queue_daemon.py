@@ -44,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import admission   # [ORCH-CAPACITY-1] C1: whether a route may start now; C4: the wall it runs under
 import executor_auth   # [ORCH-EXECUTOR-AUTH-PROBE-1] G-C2: is the executor logged in, once per fire after admission
 import prefire     # [ORCH-DEPENDS-ON-1] D4: a brief's `## Depends-on:` routes, judged as A11 judges them
+import canon_assert   # [KANBAN-AUTO-CLOSE-1] route_merged: the commit a passed route merged as
 import ledger_chain      # [ORCH-LEDGER-CHAIN-1] (623): kill, unkill, override and release-hold append to logs/ledger.jsonl
 # QUEUE-RETIRE-1: one implementation of the trunk invariant, shared by the boot path and the
 # tests. It lives with the other boot asserts; nothing here reimplements it.
@@ -506,6 +507,125 @@ KILLED_LEG = re.compile(r"\bexit -\d+")    # a leg killed (signal, timeout), not
 
 def park_off() -> bool:
     return os.environ.get(PARK_ENV, "").strip().lower() == "off"
+
+
+# ── [RED-MAIN-LANE-1] (retro S7-CORE-77 P3; LESSONS L-752; George 2026-12-09 19:18 ET "Yes to P1–P5") ─────────────────
+# A red already on main pauses everything — including the P0 that fixes it: 1287's FAIL 17:57 named SF23 red at the
+# merge base, 1310 (tests only) was enqueued 19:46 and waited behind the pause until 21:58. While the daemon is paused
+# `red-on-main:<brief>`, a queued brief that (1) has a `## Red-on-main fix: <file>[, <file>…]` line naming a file the
+# red verdict names, (2) lists only test files in ALLOWED FILES (its handback under briefs/ aside), (3) declares a P0/P1
+# `## Micro-fire trigger:` and (4) is on the red's repo fires ALONE through the pause. Whatever it ends in, the queue is
+# paused again with the same reason (or the one its own red gave): resuming stays a person's act. ORCH_RED_LANE=off ⇒
+# nothing passes the pause, as before.
+RED_LANE_ENV = "ORCH_RED_LANE"
+RED_ON_MAIN_PREFIX = "red-on-main:"
+_RED_FIX_LINE = re.compile(r"^##\s*Red-on-main fix:\s*(?P<text>.*?)\s*$", re.MULTILINE)
+
+
+def red_lane_off() -> bool:
+    return os.environ.get(RED_LANE_ENV, "").strip().lower() == "off"
+
+
+def red_fix_paths(brief: Path) -> list:
+    """The files a brief's `## Red-on-main fix:` line names (header window, markdown stripped), in order."""
+    try:
+        text = brief.read_text(encoding="utf-8", errors="replace")[:prefire._HEADER_CHARS]
+    except OSError:
+        return []
+    m = _RED_FIX_LINE.search(text)
+    if not m:
+        return []
+    words = re.split(r"[\s,;]+", re.sub(r"[*`]", "", m.group("text")))
+    return [w.rstrip(".:") for w in words if "/" in w or "." in w.strip(".")]
+
+
+def red_lane_problems(brief: Path, red: Optional[dict]) -> list:
+    """[] when `brief` may fire through the red-on-main pause `red` ({brief, repo, error}); else why not, one line
+    each."""
+    if not red:
+        return ["no red-on-main verdict is recorded"]
+    named = red_fix_paths(brief)
+    if not named:
+        return ["no `## Red-on-main fix: <red test file>` line"]
+    out = []
+    error = str(red.get("error") or "")
+    if not any(p in error for p in named):
+        out.append(f"it names {', '.join(named)}; the red verdict names none of them ({error[:160]})")
+    not_tests = [p for p in named if not prefire.is_test_path(p)]
+    if not_tests:
+        out.append(f"its fix line names non-test file(s) {', '.join(not_tests)}")
+    allowed = prefire.allowed_paths(brief)
+    if allowed is None:
+        out.append("it has no ALLOWED FILES list")
+    else:
+        extra = [p for p in allowed if not prefire.is_test_path(p) and not p.startswith("briefs/")]
+        if extra:
+            out.append(f"ALLOWED FILES name non-test path(s) {', '.join(extra[:4])} — a red-main lane route is tests only")
+    if prefire.parse_microfire_trigger(brief) is None:
+        out.append("no `## Micro-fire trigger:` naming a P0 / P1 trigger")
+    repo = _parse_batch_header(brief).get("repo")
+    if repo != red.get("repo"):
+        out.append(f"repo {repo}, the red is on {red.get('repo')}")
+    return out
+
+
+# ── [KANBAN-AUTO-CLOSE-1] (retro S7-CORE-77 P5; LESSONS L-758; George 2026-12-09 19:18 ET "Yes to P1–P5") ─────────────
+# A route that passed and merged has its Kanban row(s) closed by the daemon itself, right after the route returns: every
+# row its `## Kanban:` line names (a bundle names several) whose State is READY becomes "merged `<sha8>` (auto-close …;
+# route <stem>; …) · was READY" — lower case (kanban_row refuses upper-case MERGED in State; prefire A1 reads it as not
+# READY) — through scripts/kanban_write.py (Kanban locks, copy-forward, lint). Only exit 0 with the route's log saying
+# merged and canon_assert.route_merged naming the commit; a STOPPED / PARTIAL / held / red route is never closed. A
+# refusal (lock busy, row not READY) is one line; the queue goes on. ORCH_KANBAN_AUTO_CLOSE=off ⇒ nothing is written.
+KANBAN_CLOSE_ENV = "ORCH_KANBAN_AUTO_CLOSE"
+KANBAN_CLOSE_BY = "queue daemon"   # lower case: prefire A1 names a non-READY State by its first capitalised word
+KANBAN_CLOSE_LOCK_WAIT_S = 120
+_KANBAN_LINE = re.compile(r"^##\s*Kanban:(?P<text>.*)$", re.MULTILINE)
+_KANBAN_ROW_NUM = re.compile(r"\brows?\s+(\d{3,5})\b")
+
+
+def kanban_rows_of(brief: Path) -> list:
+    """Every row number the brief's `## Kanban:` line names ("row 1353 … row 1354 …"), in order, once each."""
+    try:
+        m = _KANBAN_LINE.search(brief.read_text(encoding="utf-8", errors="replace")[:prefire._HEADER_CHARS])
+    except OSError:
+        return []
+    out = []
+    for n in _KANBAN_ROW_NUM.findall(m.group("text")) if m else []:
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def kanban_writer():
+    """scripts/kanban_write.py, imported from ORCH_DIR's scripts (tests patch ORCH_DIR), else this file's."""
+    scripts = str(ORCH_DIR / "scripts") if (ORCH_DIR / "scripts" / "kanban_write.py").is_file() else \
+        str(Path(__file__).resolve().parent / "scripts")
+    if scripts not in sys.path:
+        sys.path.insert(0, scripts)
+    import kanban_write
+    return kanban_write
+
+
+def auto_close(brief: Path, batch_name: str, repo_name: str, log_file) -> str:
+    """One line: what the daemon did about the merged route's Kanban row(s). Never raises."""
+    try:
+        if os.environ.get(KANBAN_CLOSE_ENV, "").strip().lower() == "off":
+            return f"auto-close off ({KANBAN_CLOSE_ENV}=off)"
+        outcome = route_outcome(log_file)
+        if outcome != "merged":
+            return f"not closed — the route's log says {outcome}"
+        r = repo_route(repo_name)
+        landed = canon_assert.route_merged(r, batch_name) if r else None
+        if not landed:
+            return "not closed — canon_assert.route_merged finds no merge of the route"
+        rows = kanban_rows_of(brief)
+        if not rows:
+            return "not closed — the brief's '## Kanban:' line names no row"
+        _, words = kanban_writer().close_rows(rows, landed[0], Path(batch_name).stem, KANBAN_CLOSE_BY,
+                                              config=REPOS_CONFIG, lock_wait_s=KANBAN_CLOSE_LOCK_WAIT_S)
+        return words
+    except Exception as e:   # never the loop's end
+        return f"not closed — {type(e).__name__}: {e}"
 
 
 def parked_dir() -> Path:
@@ -1300,6 +1420,11 @@ class QueueDaemon:
         self.product_reds = []
         self.recheck = None
         self.park_waiting = {}
+        # [RED-MAIN-LANE-1] the red-on-main verdict the queue is paused on ({brief, repo, error, at}; persisted), the
+        # brief firing through that pause (None when none), and the briefs already said not to qualify.
+        self.red_on_main = None
+        self.red_lane = None
+        self._red_lane_said = {}
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -1328,6 +1453,8 @@ class QueueDaemon:
                 self.full_gate = fg if isinstance(fg, dict) else {}
                 ack = data.get("control_ack")
                 self.control_ack = ack if isinstance(ack, int) and not isinstance(ack, bool) else 0
+                rom = data.get("red_on_main")                    # [RED-MAIN-LANE-1]
+                self.red_on_main = rom if isinstance(rom, dict) else None
             except Exception:
                 pass
 
@@ -1344,6 +1471,8 @@ class QueueDaemon:
                 "control_result": self.control_result,
                 "waiting": self.waiting,               # [ORCH-CAPACITY-1] C1
                 "depends_waiting": self.depends_waiting,   # [ORCH-DEPENDS-ON-1] D4
+                "red_on_main": self.red_on_main,       # [RED-MAIN-LANE-1]
+                "red_lane": self.red_lane,
                 "full_gate_nightly": self.full_gate,   # [ORCH-GATE-COST-1] D4
                 "full_gate_running": self.full_gate_running,
                 "queue": [f.name for f in self._scan_queue()],
@@ -1627,6 +1756,12 @@ class QueueDaemon:
         no line is taken as today; so is one whose line cannot be read — A11 refuses it at the fire. None: nothing
         may fire now."""
         names = {b.name for b in queue}
+        if self.red_lane:                       # [RED-MAIN-LANE-1] only the lane brief fires through the pause
+            if self.red_lane in names:
+                return QUEUE_DIR / self.red_lane
+            print(f"[QUEUE] 🚑 red-main lane brief {self.red_lane} is no longer in queue/ — the queue is paused again")
+            self._end_red_lane()
+            return None
         waiting = {b: s for b, s in self.depends_waiting.items() if b in names}
         self._depends_unmovable &= names
         # [ORCH-QUEUE-PARK-RED-1] (b): the automatic re-check fires next, before any other brief
@@ -1774,7 +1909,11 @@ class QueueDaemon:
         _safe_move(brief, QUEUE_FAILED / name)
         if kind == RED_ON_MAIN:
             print(f"[QUEUE] ⛔ {name}: BLOCKED(environment) {ALREADY_RED_SIGNAL} — main is red; the queue stops")
-            return f"red-on-main:{name}"
+            record = route_record(name, entry.get("started_at")) or {}      # [RED-MAIN-LANE-1]
+            self.red_on_main = {"brief": name, "repo": _parse_batch_header(QUEUE_FAILED / name).get("repo"),
+                                "error": str(record.get("error") or ""), "at": datetime.now().isoformat()}
+            self._red_lane_said = {}
+            return f"{RED_ON_MAIN_PREFIX}{name}"
         if kind == RED_ENV:
             why = ("it is itself a gates-only re-gate" if is_regate
                    else self._queue_recheck(QUEUE_FAILED / name, name))
@@ -1782,6 +1921,43 @@ class QueueDaemon:
                 return None
             print(f"[QUEUE] {name}: BLOCKED(environment), no automatic re-check — {why}; the queue stops")
         return stop_all
+
+    def _red_lane_step(self) -> bool:
+        """[RED-MAIN-LANE-1] While paused red-on-main: the first queued brief (filename order) that qualifies
+        (red_lane_problems) fires alone through the pause — status running, red_lane set — True. Else False; each
+        brief that does not qualify is said once with why."""
+        reason = self.paused_reason or ""
+        rom = self.red_on_main or {}
+        if red_lane_off() or not reason.startswith(RED_ON_MAIN_PREFIX) or rom.get("brief") != reason[len(RED_ON_MAIN_PREFIX):]:
+            return False
+        for brief in self._scan_queue():
+            problems = red_lane_problems(brief, rom)
+            if not problems:
+                print(f"[QUEUE] 🚑 RED-MAIN LANE: {brief.name} — a tests-only P0 fix naming "
+                      f"{', '.join(red_fix_paths(brief))} fires alone through the pause ({reason}); nothing else fires, "
+                      f"and the queue is paused again after it")
+                with self.lock:
+                    self.red_lane = brief.name
+                    self.status = "running"
+                    self._save_state()
+                return True
+            if red_fix_paths(brief) and self._red_lane_said.get(brief.name) != problems:
+                print(f"[QUEUE] 🚑 {brief.name} does not pass the red-on-main pause: {'; '.join(problems)}")
+                self._red_lane_said[brief.name] = problems
+        return False
+
+    def _end_red_lane(self, batch_name: Optional[str] = None, exit_code: Optional[int] = None):
+        """[RED-MAIN-LANE-1] The lane brief ended (or left queue/): the queue is paused again — with the reason its own
+        red gave, else the red-on-main reason it fired through. Resuming stays a person's act."""
+        with self.lock:
+            name, self.red_lane = self.red_lane, None
+            if self.status == "running":
+                self.status = "paused"
+            self._save_state()
+        if batch_name is not None:
+            how = "PASSED" if exit_code == 0 else f"ended (exit {exit_code})"
+            print(f"[QUEUE] 🚑 RED-MAIN LANE: {name} {how} — the queue is paused ({self.paused_reason}); resume once "
+                  f"main is green: python3 queue_daemon.py resume --reason {self.paused_reason}")
 
     def _set_aside_prefire(self, brief: Path, name: str, stop_all: str) -> Optional[str]:
         """[ORCH-QUEUE-LOOSEN-1] (1) HOOK-1 refused the brief at fire — no branch, no worktree, no gate: nothing to
@@ -2135,7 +2311,7 @@ class QueueDaemon:
         while self.status != "stopped":
             self._poll_control()
             self._send_pause_notice()
-            if self.status == "paused":
+            if self.status == "paused" and not self._red_lane_step():   # [RED-MAIN-LANE-1]
                 self._full_gate_step()   # [ORCH-GATE-COST-1] D4: says a window missed while paused; never runs one
                 time.sleep(PAUSED_POLL_S)
                 continue
@@ -2146,10 +2322,10 @@ class QueueDaemon:
                 self._save_state()
                 continue
 
-            if self._full_gate_step():   # D4: a scheduler step between routes — never over one
+            if not self.red_lane and self._full_gate_step():   # D4: a scheduler step between routes — never over one
                 continue
 
-            if self._pilot_refresh_step():   # [PILOT-REFRESH-SCHEDULE-1] likewise, after a PASS nightly
+            if not self.red_lane and self._pilot_refresh_step():   # [PILOT-REFRESH-SCHEDULE-1] likewise
                 continue
             busy = pilot_refresh_busy()      # an on-demand refresh holds the queue until it ends
             if busy:
@@ -2375,6 +2551,16 @@ class QueueDaemon:
                 self.current_batch = None
                 self.current_process = None
                 self._save_state()
+
+            if exit_code == 0:                       # [KANBAN-AUTO-CLOSE-1] outside self.lock: it may wait on a lock
+                said = auto_close(QUEUE_DONE / batch_name if (QUEUE_DONE / batch_name).exists() else next_batch,
+                                  batch_name, b_repo, log_path)
+                print(f"[QUEUE] 📋 Kanban: {batch_name}: {said}")
+                with self.lock:
+                    entry["kanban"] = said
+                    self._save_state()
+            if self.red_lane == batch_name:          # [RED-MAIN-LANE-1] paused again after the lane brief
+                self._end_red_lane(batch_name, exit_code)
 
             if self.status == "running" and self.config["cooldown_seconds"] > 0:
                 print(f"[QUEUE] Cooldown {self.config['cooldown_seconds']}s...")
