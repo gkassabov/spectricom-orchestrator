@@ -10,21 +10,25 @@ measures cell 5 (denials) from logs/opx/denials.ndjson, which executor/hooks/kil
 executor/hooks/denial_log.py write; cells 1–4 say what they wait for. The Bash sandbox is not running (Kanban 392),
 so cell 5 always says so. Times are UTC; `--since` / `--until` take ISO 8601 (a time without a zone is UTC).
 
-[OPX5-CELLS-1-3] (Kanban 1379; retro S7-CORE-77 P6) Cells 1 and 3 are measured from the route logs, seeded from
-~/_eos/s7core77/laneEOSC/fires.py: every logs/<repo>/orch-*.log whose `Started:` falls in the window is one fire —
-its last `FINAL STATUS:` word (passed / failed / blocked / …), `Started:` and `Finished:`. A fire counts as merged
-when it passed and a `git log --first-parent <merge_target>` commit of its repo (config/repos.yaml project_dir and
-merge_target), committed at or after its start and by --until, names it: `fix: <stem> `, the stem, its upper-case
-name (ORCH-GLUE-BUNDLE-1) or its row token as `(<token>,` / `(<token>;` / `(<token> ` / `(<token>)`.
-  · Cell 1 CFR <n>/<m>: m merged routes; n of them reverted by a later first-parent commit (a `Revert` subject whose
-    subject or body names the stem or the merge commit). Fix routes and nightly full-gate failures are not
-    attributed — the cell says `not measured —` for them, never 0.
-  · Cell 3 FAIL→merge median / max: a route key is its stem with the row token's leading zeros and trailing `r`
-    re-fire marks dropped (00001298r-x-1 ≡ 1298-x-1). For each key with a `failed` fire in the window: first FAIL =
-    the earliest such fire's `Finished:`; repaired = the key's first merge at or after it, up to --until (merged at
-    = the merging fire's `Finished:`, the daemon merges and then finishes; the commit's time when it has none); else
-    open (listed). `blocked` (environment) is not a FAIL (EOS §9 cell 3: the route's gate returned FAIL).
-The `Started:` / `Finished:` lines carry no zone: they are the box's local time (the daemon's datetime.now()).
+[OPX5-CELLS-1-3] (Kanban 1379; retro S7-CORE-77 P6; reproduces the S7-CORE-77 hand count, Retrospective §OPX-5
+footnote) Cells 1 and 3 from the route logs and git, seeded from ~/_eos/s7core77/laneEOSC/fires.py.
+  · A fire = one logs/<repo>/orch-*.log whose `Started:` is in the window: its last `FINAL STATUS:` word and that
+    line's time (the verdict), `Finished:`. It is merged when it passed and `git log --first-parent <merge_target>`
+    (config/repos.yaml project_dir / merge_target) holds commits between its start and its finish (+ slack) that
+    name it: `fix: <stem> `, the stem, its upper-case name (ORCH-GLUE-BUNDLE-1) or its row token opening a
+    parenthesis. Merged at = the fire's `Finished:` (the daemon merges, then finishes).
+  · Red episodes — what made main red:
+      red on main: a fire's FINAL STATUS says `merge-base <sha> run of … — red there too: <files>`; the culprit is the
+        merged route one of whose commits is <sha>; first seen = the earliest such verdict.
+      nightly: a logs/<repo>/full-gate-*.log line `🌙 full-gate <repo> @ <sha> (main): NEW FAILURES … confirmed
+        failing alone: <files>`; the culprits are the merged routes its fix's commit messages name.
+    The fix of an episode = the first merged route of that repo finishing after it whose diff touches a red file.
+  · Cell 1 CFR <n>/<m>: m merged routes; n of them a culprit of a red episode or reverted by a later first-parent
+    `Revert` commit naming them. Split by repo.
+  · Cell 3 FAIL→merge median / max (H:MM:SS): one case per route key (stem without the row token's leading zeros
+    or trailing `r` re-fire marks) with a `failed` or `blocked` verdict in the window — first such verdict → the
+    key's first merge; and one per red episode — first seen → its fix. No merge by --until = open (listed).
+The `Started:` / `Finished:` / log-line clocks carry no zone: they are the box's local time (datetime.now()).
 Cell 2 (escaped defects) stays `not measured` — the Bug Registry is canon, outside these logs.
 """
 
@@ -34,7 +38,7 @@ import re
 import statistics
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,9 +49,13 @@ NOT_MEASURED = {
     "escaped": "not measured — the Bug Registry is canon, outside the orchestrator's logs",
     "policy": "not measured — prefire A12–A14 refusals are not logged to a file this script reads",
 }
-CFR_UNATTRIBUTED = ("fix routes and nightly full-gate failures not measured — no log this script reads ties them to "
-                    "a merged route")
 LOG_NAME = re.compile(r"^orch-(?P<stem>.+)-(?P<at>\d{8}-\d{6})\.log$")
+FINAL = re.compile(r"^(?:(\d\d:\d\d:\d\d) )?.*?FINAL STATUS: ([A-Za-z_-]+)(.*)$", re.M)
+RED_THERE = re.compile(r"merge-base ([0-9a-f]{7,40}) run of \d+ file\(s\)[^—]*— red there too: (.*?); green there")
+NIGHTLY = re.compile(r"^(\d\d:\d\d:\d\d) .*?🌙 full-gate \S+ @ ([0-9a-f]{7,40}) \(\S+\): NEW FAILURES(.*)$", re.M)
+ALONE = re.compile(r"confirmed failing alone: ([^)|;]+)")
+NOT_PASSED = ("failed", "blocked")
+MERGE_SLACK = timedelta(minutes=2)
 GIT_TIMEOUT_S = 60
 _SEP = "\x1f"
 _REC = "\x1e"
@@ -107,6 +115,34 @@ def _local(text: str, log_tz=None) -> datetime:
     return t.astimezone(timezone.utc)
 
 
+def _clock(hms: str, near: datetime, log_tz=None):
+    """A log line's HH:MM:SS as UTC: the latest such local time at or before NEAR's local time + 1 s (a log line is
+    written before the log's `Finished:`)."""
+    if not hms or near is None:
+        return None
+    tz = log_tz if log_tz is not None else near.astimezone().tzinfo
+    loc = near.astimezone(tz)
+    h, m, s = (int(x) for x in hms.split(":"))
+    t = loc.replace(hour=h, minute=m, second=s, microsecond=0)
+    if t > loc + timedelta(seconds=1):
+        t -= timedelta(days=1)
+    return t.astimezone(timezone.utc)
+
+
+def _clock_after(hms: str, start: datetime, log_tz=None):
+    """A log line's HH:MM:SS as UTC: the first such local time at or after START's local time − 1 s (a line is
+    written after the log's `Started:`)."""
+    if not hms or start is None:
+        return None
+    tz = log_tz if log_tz is not None else start.astimezone().tzinfo
+    loc = start.astimezone(tz)
+    h, m, s = (int(x) for x in hms.split(":"))
+    t = loc.replace(hour=h, minute=m, second=s, microsecond=0)
+    if t < loc - timedelta(seconds=1):
+        t += timedelta(days=1)
+    return t.astimezone(timezone.utc)
+
+
 def _token(stem: str) -> str:
     return stem.partition("-")[0]
 
@@ -119,8 +155,8 @@ def route_key(stem: str) -> str:
 
 
 def names_route(subject: str, stem: str) -> bool:
-    """A first-parent commit subject names the fire STEM: `fix: <stem> `, the stem, its upper-case name or its row
-    token (leading zeros dropped) opening a parenthesis."""
+    """A commit message (subject, or subject + body) names the fire STEM: `fix: <stem> `, the stem, its upper-case
+    name or its row token (leading zeros dropped) opening a parenthesis."""
     if f"fix: {stem} " in subject + " " or re.search(r"(?<![\w-])%s(?!\w)" % re.escape(stem), subject):
         return True
     rest = stem.partition("-")[2]
@@ -131,7 +167,8 @@ def names_route(subject: str, stem: str) -> bool:
 
 
 def read_fires(orch_dir: Path, repo: str, since: datetime, until: datetime, log_tz=None) -> list:
-    """Every fire of REPO whose Started is in [since, until]: dicts repo, stem, key, status, started, finished, log."""
+    """Every fire of REPO whose Started is in [since, until]: dicts repo, stem, key, status, verdict_at, final,
+    started, finished, log."""
     out = []
     base = orch_dir / "logs" / repo
     if not base.is_dir():
@@ -156,10 +193,34 @@ def read_fires(orch_dir: Path, repo: str, since: datetime, until: datetime, log_
             finished = _local(fi.group(1), log_tz) if fi else None
         except ValueError:
             finished = None
-        fs = re.findall(r"FINAL STATUS: ([A-Za-z_-]+)", txt)
+        fs = FINAL.findall(txt)
+        hms, status, rest = fs[-1] if fs else ("", "", "")
         stem = m.group("stem")
-        out.append({"repo": repo, "stem": stem, "key": route_key(stem), "status": fs[-1].lower() if fs else "",
-                    "started": started, "finished": finished, "log": p.name})
+        verdict_at = _clock(hms, finished, log_tz) or finished
+        out.append({"repo": repo, "stem": stem, "key": route_key(stem), "status": status.lower(), "final": rest,
+                    "verdict_at": verdict_at, "started": started, "finished": finished, "log": p.name})
+    return out
+
+
+def read_nightlies(orch_dir: Path, repo: str, since: datetime, until: datetime, log_tz=None) -> list:
+    """[(sha, at UTC, [failing files])] for every NEW FAILURES full gate of REPO in the window."""
+    out = []
+    base = orch_dir / "logs" / repo
+    if not base.is_dir():
+        return out
+    for p in sorted(base.glob("full-gate-*.log")):
+        try:
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            st = re.search(r"^Started: (\S+)", txt, re.M)
+            start = _local(st.group(1), log_tz) if st else None
+        except (OSError, ValueError):
+            continue
+        for hms, sha, rest in NIGHTLY.findall(txt):
+            at = _clock_after(hms, start, log_tz)
+            alone = ALONE.search(rest)
+            files = [f.strip() for f in alone.group(1).split(",") if f.strip()] if alone else []
+            if at is not None and since <= at <= until and files:
+                out.append((sha, at, files))
     return out
 
 
@@ -186,6 +247,20 @@ def first_parent(project_dir: str, target: str, since: datetime):
     return out
 
 
+def changed_paths(project_dir: str, shas: list) -> set:
+    """The paths the commits SHAS change (each against its first parent); empty when git cannot say."""
+    out = set()
+    for sha in shas:
+        try:
+            r = subprocess.run(["git", "-C", str(project_dir), "diff", "--name-only", "--no-renames", f"{sha}^1", sha],
+                               capture_output=True, text=True, timeout=GIT_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            out |= {l.strip() for l in r.stdout.splitlines() if l.strip()}
+    return out
+
+
 def load_repos(orch_dir: Path):
     """{log dir name: (project_dir, merge_target)} from config/repos.yaml, or the reason it cannot be read."""
     try:
@@ -202,18 +277,31 @@ def load_repos(orch_dir: Path):
     return repos
 
 
+def _fix_for(merges: dict, repo: str, pdir: str, after: datetime, files: list, paths: dict):
+    """The first merged route of REPO finishing after AFTER whose commits change one of FILES, or None."""
+    for (r, stem), mg in sorted(merges.items(), key=lambda kv: kv[1]["at"]):
+        if r != repo or mg["at"] <= after:
+            continue
+        if (r, stem) not in paths:
+            paths[(r, stem)] = changed_paths(pdir, mg["shas"])
+        if paths[(r, stem)] & set(files):
+            return stem, mg
+    return None
+
+
 def measure(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> dict:
-    """The window's fires, merges {(repo, stem): {fire, sha, at}} and reverts; `reason` when nothing is measurable."""
+    """The window's fires, merges {(repo, stem): {fire, sha, shas, msgs, at}}, change failures {(repo, stem): why},
+    red episodes and the unreadable repos; `reason` when nothing is measurable."""
     repos = load_repos(orch_dir)
     if isinstance(repos, str):
         return {"reason": repos}
-    fires, merges, reverts, unread, targets = [], {}, set(), [], []
+    fires, merges, failures, episodes, unread, targets = [], {}, {}, [], [], []
     for repo, (pdir, target) in sorted(repos.items()):
         rf = read_fires(orch_dir, repo, since, until, log_tz)
         if not rf:
             continue
         fires += rf
-        log = first_parent(pdir, target, min(f["started"] for f in rf))
+        log = first_parent(pdir, target, min(f["started"] for f in rf) - timedelta(hours=1))
         if log is None:
             unread.append(repo)
             continue
@@ -223,23 +311,51 @@ def measure(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> di
         for f in sorted(rf, key=lambda f: f["started"]):
             if f["status"] != "passed" or f["stem"] in mine:
                 continue
-            hit = next((c for c in log if c[1] >= f["started"] and names_route(c[2], f["stem"])), None)
-            if hit:   # merged at: the fire's Finished (the daemon merges, then finishes); else the commit's time
-                mine[f["stem"]] = {"fire": f, "sha": hit[0], "at": f["finished"] or hit[1]}
+            end = (f["finished"] or until) + MERGE_SLACK
+            hits = [c for c in log if f["started"] <= c[1] <= end and names_route(c[2], f["stem"])]
+            if hits:   # merged at: the fire's Finished (the daemon merges, then finishes); else the last commit's time
+                mine[f["stem"]] = {"fire": f, "sha": hits[0][0], "shas": [c[0] for c in hits],
+                                   "msgs": [c[2] + "\n" + c[3] for c in hits], "at": f["finished"] or hits[-1][1]}
         for stem, mg in mine.items():
             merges[(repo, stem)] = mg
             for _, at, subj, body in log:
                 if at > mg["at"] and subj.startswith("Revert") and (
                         stem in subj + body or mg["sha"][:7] in body or names_route(subj, stem)):
-                    reverts.add((repo, stem))
+                    failures.setdefault((repo, stem), "reverted")
+        paths = {}
+        reds = {}
+        for f in rf:
+            for base, files in RED_THERE.findall(f["final"]):
+                fl = [x.strip() for x in files.split(",") if x.strip() and x.strip() != "none"]
+                if fl and f["verdict_at"] is not None:
+                    seen, old = reds.get(base, (f["verdict_at"], set()))
+                    reds[base] = (min(seen, f["verdict_at"]), old | set(fl))
+        for base, (seen, files) in sorted(reds.items(), key=lambda kv: kv[1][0]):
+            culprit = next((s for s, mg in mine.items()
+                            if any(x.startswith(base) or base.startswith(x[:len(base)]) for x in mg["shas"])), None)
+            if culprit is None:
+                continue                                 # red at a base no route of the window merged: not ours
+            fix = _fix_for(merges, repo, pdir, seen, sorted(files), paths)
+            failures.setdefault((repo, culprit), f"red on main → {fix[0] if fix else 'open'}")
+            episodes.append({"repo": repo, "what": f"red on main at {base[:8]}", "seen": seen,
+                             "fixed": fix[1]["at"] if fix else None})
+        for sha, at, files in read_nightlies(orch_dir, repo, since, until, log_tz):
+            fix = _fix_for(merges, repo, pdir, at, files, paths)
+            if fix:
+                for s, mg in mine.items():
+                    if s != fix[0] and mg["at"] < at and any(names_route(msg, s) for msg in fix[1]["msgs"]):
+                        failures.setdefault((repo, s), f"nightly {sha[:8]} → {fix[0]}")
+            episodes.append({"repo": repo, "what": f"nightly {sha[:8]}", "seen": at,
+                             "fixed": fix[1]["at"] if fix else None})
     if not fires:
         return {"reason": "no route log (logs/<repo>/orch-*.log) started in the window"}
-    return {"fires": fires, "merges": merges, "reverts": reverts, "unread": unread, "targets": targets}
+    return {"fires": fires, "merges": merges, "failures": failures, "episodes": episodes, "unread": unread,
+            "targets": targets}
 
 
 def _src(m: dict) -> str:
     unread = f"; git unreadable for {', '.join(m['unread'])}" if m["unread"] else ""
-    return (f"logs/<repo>/orch-*.log FINAL STATUS + git log --first-parent ({'; '.join(m['targets']) or 'none'})"
+    return (f"logs/<repo>/orch-*.log + full-gate-*.log + git log --first-parent ({'; '.join(m['targets']) or 'none'})"
             f"{unread}")
 
 
@@ -248,43 +364,54 @@ def cfr_cell(m: dict) -> str:
         return f"CFR not measured — {m['reason']}"
     if not m["merges"]:
         return f"CFR not measured — no merged route in the window ({len(m['fires'])} fire(s); {_src(m)})"
-    return f"CFR {len(m['reverts'])}/{len(m['merges'])} (reverted of merged; {CFR_UNATTRIBUTED}; {_src(m)})"
+    repos = sorted({r for r, _ in m["merges"]})
+    split = " · ".join(f"{r} {sum(1 for k in m['failures'] if k[0] == r)}/{sum(1 for k in m['merges'] if k[0] == r)}"
+                       for r in repos)
+    why = ", ".join(f"{s} ({w})" for (_, s), w in sorted(m["failures"].items())) or "none"
+    return f"CFR {len(m['failures'])}/{len(m['merges'])} ({split}; change failures: {why}; {_src(m)})"
 
 
-def _dur(seconds: float) -> str:
-    mins = int(round(seconds / 60))
-    return f"{mins // 60}h{mins % 60:02d}m"
+def _hms(seconds: float) -> str:
+    s = int(seconds + 0.5)
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
 
 
 def repair(m: dict, until: datetime) -> tuple:
-    """([repair seconds], [open keys]) over the window's FAIL route keys."""
-    first_fail = {}
+    """([(case, seconds)], [open cases]) — one case per route key with a failed / blocked verdict, one per red
+    episode."""
+    first = {}
     for f in m["fires"]:
-        if f["status"] == "failed" and f["finished"] is not None:
+        if f["status"] in NOT_PASSED and f["verdict_at"] is not None:
             k = (f["repo"], f["key"])
-            first_fail[k] = min(first_fail.get(k, f["finished"]), f["finished"])
-    times, open_keys = [], []
-    for (repo, key), at in sorted(first_fail.items()):
+            first[k] = min(first.get(k, f["verdict_at"]), f["verdict_at"])
+    closed, opened = [], []
+    for (repo, key), at in sorted(first.items()):
         fixes = sorted(x["at"] for (r, _), x in m["merges"].items()
                        if r == repo and x["fire"]["key"] == key and at <= x["at"] <= until)
         if fixes:
-            times.append((fixes[0] - at).total_seconds())
+            closed.append((key, (fixes[0] - at).total_seconds()))
         else:
-            open_keys.append(key)
-    return times, open_keys
+            opened.append(key)
+    for e in m["episodes"]:
+        if e["fixed"] is not None and e["fixed"] <= until:
+            closed.append((e["what"], (e["fixed"] - e["seen"]).total_seconds()))
+        else:
+            opened.append(e["what"])
+    return closed, opened
 
 
 def repair_cell(m: dict, until: datetime) -> str:
     if "reason" in m:
         return f"FAIL→merge not measured — {m['reason']}"
-    times, open_keys = repair(m, until)
-    if not times and not open_keys:
-        return f"FAIL→merge none — no FAIL route among {len(m['fires'])} fire(s) ({_src(m)})"
-    opened = f"{len(open_keys)} open: {', '.join(open_keys)}" if open_keys else "none open"
-    if not times:
-        return f"FAIL→merge not measured — no FAIL route merged yet ({opened}; {_src(m)})"
-    return (f"FAIL→merge median {_dur(statistics.median(times))} / max {_dur(max(times))} ({len(times)} repaired, "
-            f"{opened}; first FAIL Finished → merging fire Finished; {_src(m)})")
+    closed, opened = repair(m, until)
+    if not closed and not opened:
+        return f"FAIL→merge none — no FAIL or red episode among {len(m['fires'])} fire(s) ({_src(m)})"
+    ops = f"{len(opened)} open: {', '.join(opened)}" if opened else "0 open"
+    if not closed:
+        return f"FAIL→merge not measured — nothing repaired yet ({ops}; {_src(m)})"
+    secs = [s for _, s in closed]
+    return (f"FAIL→merge median {_hms(statistics.median(secs))} / max {_hms(max(secs))} (n {len(closed)} closed; "
+            f"{ops}; FAIL / blocked verdict or red first seen → the merging fire's Finished; {_src(m)})")
 
 
 def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> str:
