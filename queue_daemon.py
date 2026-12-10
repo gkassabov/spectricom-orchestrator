@@ -19,7 +19,11 @@ Can also run standalone for testing:
   python3 queue_daemon.py pause        # ask the RUNNING daemon to pause (control file; no restart)
   python3 queue_daemon.py resume [--reset-consecutive] [--reason <paused_reason>]   # ask it to resume the pause
                                        # it is in when asked (or the one named); a pause it was not asked about
-                                       # is not lifted — the request expires (ORCH-CONTROL-SCOPE-1)
+                                       # is not lifted — the request expires (ORCH-CONTROL-SCOPE-1); a pause only
+                                       # George lifts is refused to every resume form (ORCH-RESUME-GUARD-1)
+  python3 queue_daemon.py owner-resume --reason <paused_reason> --by George --words "<his words>"   # lifts the
+                                       # George-only pause it names, exactly; who and his words go to the daemon log
+                                       # and queue-state.json `owner_resumes` (ORCH-RESUME-GUARD-1)
   python3 queue_daemon.py config <key> <value>   # max_consecutive | cooldown_seconds | stop_on_failure,
                                                  # no daemon running; anything else is refused, exit 1
   python3 queue_daemon.py check        # boot assert B6: queued briefs whose route already merged
@@ -82,7 +86,7 @@ CONTROL_ACK_WAIT_S = 15    # how long `pause` / `resume` wait for the acknowledg
 # reset) writes these back as it found them, never its own — it is not the daemon.
 DAEMON_OWNED_KEYS = ("daemon_status", "started_at", "current_batch", "paused_reason", "paused_at",
                      "pid", "control_ack", "control_result", "waiting", "full_gate_nightly", "full_gate_running",
-                     "depends_waiting")
+                     "depends_waiting", "owner_resumes")
 # [ORCH-LANE-1] O2 · S7-CORE-19: 104 sat unfired behind `[QUEUE] PAUSED — max-consecutive:10`, a line in the
 # daemon log and nowhere else, until Gemma read that log. Every pause the daemon takes writes its NOTICE
 # here (reason, at, next brief, the exact resume command) and sends it to Slack when a webhook is
@@ -93,7 +97,8 @@ PAUSE_NOTICE_NAME = "queue-paused.json"
 # of order). A start with work queued is a pause, until an operator resumes it or starts it --start-running.
 START_PAUSED_REASON = "start:queue-non-empty"
 USAGE = ("Usage: python3 queue_daemon.py [--start-running] | enqueue <file> | status [--json] | pause | "
-         "resume [--reset-consecutive] [--reason <paused_reason>] | config <key> <value> | check | check-logs "
+         "resume [--reset-consecutive] [--reason <paused_reason>] | owner-resume --reason <paused_reason> --by George "
+         "--words \"<his words>\" | config <key> <value> | check | check-logs "
          "| clear | kill [--reason \"<text>\"] | unkill --reason \"<text>\" | override <repo> <route branch> "
          "--verdict <V> --by <approver> --reason \"<text>\" | release-hold <repo> <route branch> --by <approver> "
          "--reason \"<text>\" | accept-main <repo> --reason \"<text>\" | stop-check "
@@ -221,10 +226,65 @@ def accept_main(repo_name: str, reason: str) -> tuple[int, str]:
     return 0, line
 
 
+# [ORCH-RESUME-GUARD-1] RA-3 (George 2026-11-28 10:13 ET "yes on ra 1-8": an orchestrator change that only adds a
+# check); RM-OPS-34 v0-3 OA-11 step 1, VERIFY-RM-OPS-34-v0-3 N-2 / m-1. Until this, `resume` — bare, or with a --reason
+# naming the pause exactly, the form every pause notice prints — lifted ANY pause, George's own stops included
+# (_resume_expired: `ok = (named if named else ipr) == now`); only a free-text --reason was refused on safety-red: /
+# executor-auth:. Now a pause only George lifts is refused to every `resume` form, before anything is written (the
+# CLI) and again when the daemon reads the request; the refusal names the rule and the one command that lifts it:
+# `owner-resume --by George --words "<his words>" --reason <the pause, exactly>`, which records who and his words in
+# the daemon log and in queue-state.json `owner_resumes`. George's stops: two product reds in a row and a red
+# re-check (SD-2, D-S7CORE55-28); a SAFETY-tier red (D-S7CORE55-50 / D-S7CORE54-74: safety-red:<brief>, the
+# self-merge hold safety-red:demotion-self-merge:…, and a stop-on-failure:<brief> whose brief has 7 leading zeros);
+# executor-auth: ("only George can fix it", ORCH-EXECUTOR-AUTH-PROBE-1 — so the resume after each re-login moves to
+# owner-resume). Every other pause — operator, start:, max-consecutive:, stop-on-failure: of a non-SAFETY brief,
+# red-on-main:, refused-unmovable:, executor-check:, a dead route's start: hold — is lifted by `resume` as before.
+OWNER_STOP_RULE = "ORCH-RESUME-GUARD-1 (RA-3)"
+OWNER_STOP_PREFIXES = (("two-product-reds:", "two product reds in a row (SD-2)"),
+                       ("recheck-red:", "a red re-check (SD-2)"),
+                       ("safety-red:", "a SAFETY-tier red (D-S7CORE55-50)"),
+                       ("executor-auth:", "the executor's login (only George can fix it)"))
+OWNER_SAFETY_STOP_PREFIX = "stop-on-failure:"   # … a George stop when the brief it names is SAFETY tier
+OWNER_BY = "George"
+OWNER_RESUMES_KEPT = 20
+OWNER_WORDS_PLACEHOLDER = "<his words>"
+
+
+def owner_stop(reason) -> Optional[str]:
+    """[ORCH-RESUME-GUARD-1] what makes `reason` a pause only George lifts, or None when `resume` may lift it."""
+    r = str(reason or "")
+    for prefix, why in OWNER_STOP_PREFIXES:
+        if r.startswith(prefix):
+            return why
+    if r.startswith(OWNER_SAFETY_STOP_PREFIX) and SAFETY_TIER.match(r[len(OWNER_SAFETY_STOP_PREFIX):]):
+        return "a SAFETY-tier red (D-S7CORE55-50)"
+    return None
+
+
+def owner_resume_command(reason: str) -> str:
+    """[ORCH-RESUME-GUARD-1] the one command that lifts a George-only pause: from the daemon's dir, naming the pause
+    exactly. `--reason` is last, so the command's last word is the pause (as resume_command's)."""
+    return (f"cd {shlex.quote(str(ORCH_DIR))} && python3 queue_daemon.py owner-resume --by {OWNER_BY} "
+            f"--words \"{OWNER_WORDS_PLACEHOLDER}\" --reason {shlex.quote(reason)}")
+
+
+def owner_stop_refusal(reason: str, form: str) -> str:
+    """[ORCH-RESUME-GUARD-1] why `resume` (`form`: bare, --reason …) does not lift `reason`, and what does."""
+    return (f"resume refused — {OWNER_STOP_RULE}: the pause {reason} is {owner_stop(reason)}, a stop only George "
+            f"lifts; `resume` ({form}) does not lift it. George lifts it with: {owner_resume_command(reason)}")
+
+
+def _resume_form(reason: Optional[str], reset: bool = False) -> str:
+    return ("--reason " + str(reason) if reason else "bare") + (" --reset-consecutive" if reset else "")
+
+
 def resume_command(reason: str) -> str:
     """[ORCH-LANE-1] O2: the command that lifts THIS pause, runnable as written: from the daemon's dir,
     naming the pause (`--reason`, so it cannot lift a later one — ORCH-CONTROL-SCOPE-1 C1), and resetting
-    the count when the pause is the count's."""
+    the count when the pause is the count's. [ORCH-RESUME-GUARD-1] a pause only George lifts names
+    owner-resume instead (George puts his words in place of the placeholder)."""
+    if owner_stop(reason):
+        return owner_resume_command(reason)
     reset = " --reset-consecutive" if reason.startswith("max-consecutive:") else ""
     return f"cd {shlex.quote(str(ORCH_DIR))} && python3 queue_daemon.py resume{reset} --reason {shlex.quote(reason)}"
 
@@ -903,7 +963,7 @@ def _release_args(args: list) -> Optional[tuple]:
 
 
 def request_control(action: str, reset_consecutive: bool = False, wait_s: float = CONTROL_ACK_WAIT_S,
-                    poll_s: float = 0.5, reason: Optional[str] = None) -> tuple:
+                    poll_s: float = 0.5, reason: Optional[str] = None, owner: Optional[dict] = None) -> tuple:
     """[QUEUE-PAUSE-OPAQUE] P-RESUME, the CLI half of `pause` / `resume [--reset-consecutive]`: write
     one request with the next monotonic id, then wait up to `wait_s` for the daemon's ack.
 
@@ -914,7 +974,9 @@ def request_control(action: str, reset_consecutive: bool = False, wait_s: float 
     (exit code, message): 0 — acknowledged and the daemon is where it was asked to be, or a stated
     no-op (resume when not paused, pause when paused; nothing is written); 1 — not acknowledged in
     `wait_s`, or acknowledged without getting there (a bare resume against max-consecutive); 2 — no
-    running daemon to ask (pid dead, or none recorded — a daemon that predates this cannot read it)."""
+    running daemon to ask (pid dead, or none recorded — a daemon that predates this cannot read it); 3 —
+    [ORCH-RESUME-GUARD-1] refused before anything is written: a `resume` of a pause only George lifts, or an
+    `owner-resume` (`owner` = {"by", "words"}) that does not name the George-only pause standing now."""
     st = read_persisted_state()
     status, pid = st.get("daemon_status"), st.get("pid")
     if pid is None:
@@ -924,6 +986,19 @@ def request_control(action: str, reset_consecutive: bool = False, wait_s: float 
         return 2, f"daemon not running (pid {pid} dead, daemon_status={status}) — nothing to {action}"
     if action == "resume" and status != "paused" and not reset_consecutive:
         return 0, f"daemon is {status}, not paused — nothing to resume"
+    if action == "resume" and status == "paused" and owner_stop(st.get("paused_reason")):   # [ORCH-RESUME-GUARD-1]
+        return 3, "⛔ " + owner_stop_refusal(st.get("paused_reason"), _resume_form(reason, reset_consecutive)) + \
+            " — nothing written"
+    if action == "owner-resume":                                                           # [ORCH-RESUME-GUARD-1]
+        now = st.get("paused_reason") if status == "paused" else None
+        if now is None:
+            return 3, f"⛔ owner-resume refused — daemon is {status}, not paused; nothing written"
+        if not owner_stop(now):
+            return 3, (f"⛔ owner-resume refused — {OWNER_STOP_RULE}: the pause {now} is not a George-only stop; "
+                       f"lift it with: {resume_command(now)} — nothing written")
+        if reason != now:
+            return 3, (f"⛔ owner-resume refused — --reason {reason} does not name the pause standing now ({now}) "
+                       f"exactly; nothing written")
     if action == "pause" and status == "paused":
         return 0, f"daemon already paused ({st.get('paused_reason')}) — nothing to pause"
     last = [v for v in (_read_json(control_file()).get("id"), st.get("control_ack"))
@@ -936,7 +1011,8 @@ def request_control(action: str, reset_consecutive: bool = False, wait_s: float 
                                "reason": reason, "issued_status": status,
                                "issued_paused_reason": st.get("paused_reason"),
                                "issued_current_batch": (st.get("current_batch") or {}).get("file"),
-                               "requested_at": datetime.now().isoformat(), "requested_by_pid": os.getpid()},
+                               "requested_at": datetime.now().isoformat(), "requested_by_pid": os.getpid(),
+                               **({"by": owner.get("by"), "words": owner.get("words")} if owner else {})},
                               indent=2))
     os.replace(tmp, f)
     tick, waited = threading.Event(), 0.0
@@ -1425,6 +1501,9 @@ class QueueDaemon:
         self.red_on_main = None
         self.red_lane = None
         self._red_lane_said = {}
+        # [ORCH-RESUME-GUARD-1] each George-only pause lifted by owner-resume: {id, pause, stop, by, words, requested_at,
+        # applied_at} — persisted, the last OWNER_RESUMES_KEPT
+        self.owner_resumes = []
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -1455,6 +1534,8 @@ class QueueDaemon:
                 self.control_ack = ack if isinstance(ack, int) and not isinstance(ack, bool) else 0
                 rom = data.get("red_on_main")                    # [RED-MAIN-LANE-1]
                 self.red_on_main = rom if isinstance(rom, dict) else None
+                ors = data.get("owner_resumes")                  # [ORCH-RESUME-GUARD-1]
+                self.owner_resumes = ors if isinstance(ors, list) else []
             except Exception:
                 pass
 
@@ -1473,6 +1554,7 @@ class QueueDaemon:
                 "depends_waiting": self.depends_waiting,   # [ORCH-DEPENDS-ON-1] D4
                 "red_on_main": self.red_on_main,       # [RED-MAIN-LANE-1]
                 "red_lane": self.red_lane,
+                "owner_resumes": self.owner_resumes[-OWNER_RESUMES_KEPT:],   # [ORCH-RESUME-GUARD-1]
                 "full_gate_nightly": self.full_gate,   # [ORCH-GATE-COST-1] D4
                 "full_gate_running": self.full_gate_running,
                 "queue": [f.name for f in self._scan_queue()],
@@ -2013,6 +2095,11 @@ class QueueDaemon:
         if action == "pause":
             self.pause("operator")
             result = f"pause → {self.status} ({self.paused_reason})"
+        elif action == "resume" and self.status == "paused" and owner_stop(self.paused_reason):
+            # [ORCH-RESUME-GUARD-1] every resume form — bare, exact --reason, free text, --reset-consecutive
+            result = owner_stop_refusal(self.paused_reason, _resume_form(req.get("reason"), reset))
+        elif action == "owner-resume":
+            result = self._owner_resume(req, rid)
         elif expired:
             result = expired
         elif action == "resume" and not reset and self.status == "paused" and self.consecutive_count >= cap:
@@ -2066,6 +2153,39 @@ class QueueDaemon:
             return None
         state = f"paused for {self.paused_reason}" if self.status == "paused" else self.status
         return f"resume request {rid} expired — issued while {issued}, daemon now {state}; nothing resumed"
+
+    def _owner_resume(self, req: dict, rid: int) -> str:
+        """[ORCH-RESUME-GUARD-1] the daemon half of `owner-resume`: lift the George-only pause the request names —
+        exactly, and issued after that pause began (the L-45 scoping `resume` keeps) — with `by` George and his words;
+        record who and why in the daemon log and queue-state.json `owner_resumes`. Anything else lifts nothing."""
+        now = self.paused_reason if self.status == "paused" else None
+        named, by = req.get("reason"), req.get("by")
+        words = " ".join(str(req.get("words") or "").split())
+        if by != OWNER_BY or not words or words == OWNER_WORDS_PLACEHOLDER:
+            return (f"owner-resume request {rid} refused — {OWNER_STOP_RULE}: it needs --by {OWNER_BY} and his words "
+                    f"(by={by!r}, words={words!r}); nothing resumed")
+        if now is None:
+            return f"owner-resume request {rid}: daemon is {self.status}, not paused — nothing resumed"
+        if not owner_stop(now):
+            return (f"owner-resume request {rid} refused — {OWNER_STOP_RULE}: the pause {now} is not a George-only stop; "
+                    f"lift it with: {resume_command(now)}; nothing resumed")
+        if named != now:
+            return (f"owner-resume request {rid} expired — it names {named!r}, daemon now paused for {now}; "
+                    f"nothing resumed")
+        try:
+            after = datetime.fromisoformat(str(req.get("requested_at"))) >= datetime.fromisoformat(str(self.paused_at))
+        except ValueError:
+            after = False
+        if not after:
+            return f"owner-resume request {rid} expired — issued before the pause {now} began; nothing resumed"
+        record = {"id": rid, "pause": now, "stop": owner_stop(now), "by": by, "words": words,
+                  "requested_at": req.get("requested_at"), "applied_at": datetime.now().isoformat()}
+        self.resume()
+        with self.lock:
+            self.owner_resumes = (self.owner_resumes + [record])[-OWNER_RESUMES_KEPT:]
+            self._save_state()
+        print(f"[QUEUE] 🔓 owner-resume ({OWNER_STOP_RULE}): {now} lifted by {by} — \"{words}\" (request {rid})")
+        return f"owner-resume → {self.status} — {now} lifted by {by}: \"{words}\""
 
     def _clear_stale_markers(self):
         """[QUEUE-PAUSE-OPAQUE] P-STALE: a running marker whose PID is dead does not hold a fire. The
@@ -2946,6 +3066,25 @@ def _control_args(cmd: str, args: list) -> Optional[dict]:
     return opts
 
 
+OWNER_RESUME_USAGE = 'owner-resume --reason <paused_reason, exactly> --by George --words "<his words>"'
+
+
+def _owner_resume_args(args: list) -> Optional[tuple]:
+    """[ORCH-RESUME-GUARD-1] `--reason R --by George --words W` (any order, each once) → (R, "George", W), or None:
+    a missing or repeated option, `--by` other than George, empty words or the placeholder ⇒ usage, nothing written."""
+    rest, opts = list(args), {}
+    while rest:
+        if len(rest) < 2 or rest[0] not in ("--reason", "--by", "--words") or rest[0] in opts:
+            return None
+        opts[rest[0]], rest = rest[1], rest[2:]
+    if set(opts) != {"--reason", "--by", "--words"}:
+        return None
+    words = " ".join(opts["--words"].split())
+    if opts["--by"] != OWNER_BY or not words or words == OWNER_WORDS_PLACEHOLDER or not opts["--reason"].strip():
+        return None
+    return opts["--reason"], OWNER_BY, words
+
+
 def _override_args(args: list) -> Optional[tuple]:
     """`<repo> <branch> --verdict V --by B --reason R` → (repo, branch, V, B, R), or None when malformed."""
     if len(args) < 2 or args[0].startswith("--") or args[1].startswith("--"):
@@ -3014,6 +3153,15 @@ def main(argv: list) -> int:
         return 0
     if cmd == "pilot-refresh":                # [PILOT-REFRESH-SCHEDULE-1] on demand; reads no queue state of its own
         return pilot_refresh_cli(argv[1:])
+    if cmd == "owner-resume":                 # [ORCH-RESUME-GUARD-1] George's stops: his name and his words
+        opts = _owner_resume_args(argv[1:])
+        if opts is None:
+            print("Usage: python3 queue_daemon.py " + OWNER_RESUME_USAGE, file=sys.stderr)
+            return 2
+        reason, by, words = opts
+        rc, msg = request_control("owner-resume", reason=reason, owner={"by": by, "words": words})
+        print(msg)
+        return rc
     d = QueueDaemon()
     if cmd == "enqueue" and len(argv) > 1:
         r = d.enqueue(argv[1])
