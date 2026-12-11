@@ -47,6 +47,11 @@ Three lessons, turned into code checks (SD-6):
     6 GiB); below that floor, with MemAvailable unreadable, or with no usable value in the config, it is GATE_WORKERS
     (2). Read at every leg's start — no restart. An explicit `--gate-workers N` above 2 meets the same floor. The
     state file records `gate_workers` and the line says why.
+  * GATE WORKERS BY MEMORY (GATE-WORKERS-MEM-AWARE-1; Kanban 1458, C-1, George 2026-12-11 09:20 ET "aligned with all
+    E1-6"): with `heavy_leg.gate_workers_high` (shipped 8) and `heavy_leg.gate_workers_high_gib` (shipped 10) set, a
+    leg with no `--gate-workers` gets gate_workers_high while MemAvailable >= gate_workers_high_gib, gate_workers (4)
+    at or above the admission floor (6 GiB), and 2 below. An explicit `--gate-workers N` is read as before. Delete
+    the two keys to go back to 4 / 2; gate_workers 2 undoes both.
 
 Usage:
   heavy_leg.py run --state S [--lock PATH | --lock-held PATH] [--lock-wait SEC] [--files-from LIST] [--whole-suite]
@@ -261,6 +266,13 @@ def resolve_gate_workers(config_path=CONFIG, meminfo=MEMINFO, asked=None) -> tup
     if gib < floor:
         return GATE_WORKERS, "workers %d — MemAvailable %.1f GiB < %g GiB (admission.min_mem_available_gib); %s not " \
                              "used" % (GATE_WORKERS, gib, floor, src)
+    if asked is None:                                  # [GATE-WORKERS-MEM-AWARE-1] the third tier, config only
+        hl = _block(cfg, "heavy_leg")
+        high, high_gib = _whole(hl.get("gate_workers_high")), hl.get("gate_workers_high_gib")
+        if (high is not None and high > want and isinstance(high_gib, (int, float))
+                and not isinstance(high_gib, bool) and high_gib >= floor and gib >= high_gib):
+            return high, "workers %d (heavy_leg.gate_workers_high %d; MemAvailable %.1f GiB >= %g GiB " \
+                         "heavy_leg.gate_workers_high_gib)" % (high, high, gib, high_gib)
     return want, "workers %d (%s; MemAvailable %.1f GiB >= %g GiB)" % (want, src, gib, floor)
 
 

@@ -34,6 +34,15 @@ admission:
   max_concurrent_routes: 1
   min_mem_available_gib: 6
 
+# PARALLEL-ORCH-ROUTE-1 (Kanban 1459; C-2, George 2026-12-11 09:20 ET "aligned with all E1-6"): rule #14 "one code route
+# at a time" becomes one route per repo for the repos named here — separate repos, separate trees; a route in any other
+# repo still holds every repo (admission.max_concurrent_routes). The queue daemon fires one side_repo route beside a
+# firing route of another repo of the set; admission's memory floor gates both. admission.py reads this at every fire;
+# the daemon's side lane is live from its next start (rule #12). ORCH_PARALLEL_REPOS=off, or deleting the block, undoes it.
+parallel_routes:
+  repos: [clinical-mp, orchestrator]
+  side_repo: orchestrator
+
 # HEAVY-LEG-GATE-WORKERS-1 (W-1, D-S7CORE73-17, George 2026-12-05 18:34 ET "yes."; L-686): an author's vitest leg run
 # through scripts/heavy_leg.py beside a live route / gate is capped to gate_workers while MemAvailable stays at or above
 # admission.min_mem_available_gib above (6 GiB); below that floor, or with MemAvailable unreadable, it is 2 (the cap
@@ -42,6 +51,11 @@ admission:
 # run through heavy_leg.py: their workers are not set here.
 heavy_leg:
   gate_workers: 4
+  # GATE-WORKERS-MEM-AWARE-1 (Kanban 1458; C-1, George 2026-12-11 09:20 ET "aligned with all E1-6"): 8 workers while
+  # MemAvailable >= gate_workers_high_gib (10 GiB), gate_workers (4) at or above the admission floor (6 GiB), 2 below.
+  # Read at every leg's start — no restart. Watch the next gates for load flakes; delete these two keys to go back to 4/2.
+  gate_workers_high: 8
+  gate_workers_high_gib: 10
   # GATE-PHASE-MACHINE-CLEAR-1 (S7-CORE-76): a lane leg never starts while the daemon is in a gate phase (a route's
   # pre-merge gate or a full gate): wait (poll until it ends, at most gate_phase_wait_s) or refuse (exit 7).
   gate_phase: wait

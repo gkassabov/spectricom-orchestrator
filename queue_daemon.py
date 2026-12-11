@@ -89,7 +89,7 @@ CONTROL_ACK_WAIT_S = 15    # how long `pause` / `resume` wait for the acknowledg
 # reset) writes these back as it found them, never its own — it is not the daemon.
 DAEMON_OWNED_KEYS = ("daemon_status", "started_at", "current_batch", "paused_reason", "paused_at",
                      "pid", "control_ack", "control_result", "waiting", "full_gate_nightly", "full_gate_running",
-                     "depends_waiting", "owner_resumes")
+                     "depends_waiting", "owner_resumes", "side_batch")
 # [ORCH-LANE-1] O2 · S7-CORE-19: 104 sat unfired behind `[QUEUE] PAUSED — max-consecutive:10`, a line in the
 # daemon log and nowhere else, until Gemma read that log. Every pause the daemon takes writes its NOTICE
 # here (reason, at, next brief, the exact resume command) and sends it to Slack when a webhook is
@@ -1518,6 +1518,20 @@ def route_phase(log_path) -> str:
     return phase
 
 
+SIDE_CLAIM_TAG = "side"      # [PARALLEL-ORCH-ROUTE-1] the side lane's admission claim: state/admitted-<pid>-side.json
+
+
+def route_command(brief, repo: str, model: str, effort: str, claim, auth_checked: Optional[str]) -> str:
+    """The shell command a daemon fire runs (run_loop's, moved here unchanged; the side lane runs the same)."""
+    return (
+        f"cd {ORCH_DIR} && unset ANTHROPIC_API_KEY && "
+        + (f"{executor_auth.CHECKED_VAR}={shlex.quote(auth_checked)} " if auth_checked else "")
+        + f"{admission.CLAIM_ENV}={shlex.quote(str(claim))} "
+        f"python3 -u orchestrator.py run {brief} --approve "
+        f"--repo {repo} --model {model} --effort {effort}"
+    )
+
+
 def route_log_path(repo_name: str, batch_name: str, when: datetime) -> Path:
     """ORCH-STDOUT-1: where a daemon-fired route's full stdout+stderr goes —
     logs/<log_subdir>/orch-<stem>-<ts>.log, beside fire_toni's toni-<stem>-<ts>.log (same
@@ -1754,6 +1768,12 @@ class QueueDaemon:
         # [ORCH-RESUME-GUARD-1] each George-only pause lifted by owner-resume: {id, pause, stop, by, words, requested_at,
         # applied_at} — persisted, the last OWNER_RESUMES_KEPT
         self.owner_resumes = []
+        # [PARALLEL-ORCH-ROUTE-1] the side lane: the repo of the route run_loop is firing, and the one side route
+        self.main_repo = None
+        self.side_batch = None
+        self.side_process = None
+        self.side_thread = None
+        self._side_said = None
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -1804,6 +1824,7 @@ class QueueDaemon:
                 "depends_waiting": self.depends_waiting,   # [ORCH-DEPENDS-ON-1] D4
                 "red_on_main": self.red_on_main,       # [RED-MAIN-LANE-1]
                 "red_lane": self.red_lane,
+                "side_batch": getattr(self, "side_batch", None),   # [PARALLEL-ORCH-ROUTE-1]
                 "owner_resumes": self.owner_resumes[-OWNER_RESUMES_KEPT:],   # [ORCH-RESUME-GUARD-1]
                 "full_gate_nightly": self.full_gate,   # [ORCH-GATE-COST-1] D4
                 "full_gate_running": self.full_gate_running,
@@ -2712,7 +2733,7 @@ class QueueDaemon:
 
             # [ORCH-DEPENDS-ON-1] D4: filename order, less a brief waiting on a dependency still queued; one whose
             # dependency the queue cannot merge is parked in queue/held/depends-on/ on the way. None: nothing to fire.
-            next_batch = self._next_brief(self._scan_queue())
+            next_batch = self._next_brief(self._side_filter(self._scan_queue()))   # [PARALLEL-ORCH-ROUTE-1]
             if next_batch is None:
                 if self.waiting:
                     with self.lock:
@@ -2823,13 +2844,7 @@ class QueueDaemon:
 
             print(f"[QUEUE] Firing: {batch_name}")
 
-            cmd = (
-                f"cd {ORCH_DIR} && unset ANTHROPIC_API_KEY && "
-                + (f"{executor_auth.CHECKED_VAR}={shlex.quote(auth_checked)} " if auth_checked else "")
-                + f"{admission.CLAIM_ENV}={shlex.quote(str(claim))} "
-                f"python3 -u orchestrator.py run {next_batch} --approve "
-                f"--repo {b_repo} --model {b_model} --effort {b_effort}"
-            )
+            cmd = route_command(next_batch, b_repo, b_model, b_effort, claim, auth_checked)
             print(f"[QUEUE] repo={b_repo} model={b_model} effort={b_effort}")
             print(f"[QUEUE] ⏱ route wall {wall.describe()}")
 
@@ -2841,112 +2856,125 @@ class QueueDaemon:
                 self._save_state()
             print(f"[QUEUE] log={log_path}")
 
+            self.main_repo = b_repo                  # [PARALLEL-ORCH-ROUTE-1] the side lane reads it from _run_route's poll
             try:
                 exit_code = self._run_route(cmd, batch_name, log_path)
             finally:
+                self.main_repo = None
                 admission.release(claim)
 
-            end_time = datetime.now()
-            duration_s = (end_time - start_time).total_seconds()
-
-            with self.lock:
-                entry = {
-                    "file": batch_name,
-                    "exit_code": exit_code,
-                    "duration_s": round(duration_s, 1),
-                    "started_at": start_time.isoformat(),
-                    "finished_at": end_time.isoformat(),
-                    "log_file": str(log_path),
-                }
-
-                if exit_code == 0:
-                    # Normally already retired by the merge itself (QUEUE-RETIRE-1 / T1) —
-                    # a no-op here, and that is the healthy case. The entry is recorded
-                    # regardless: state bookkeeping is still the scheduler's.
-                    _safe_move(next_batch, QUEUE_DONE / batch_name)
-                    self.completed.append(entry)
-                    self.consecutive_count += 1
-                    self.product_reds = []            # [ORCH-QUEUE-PARK-RED-1] "in a row" ends at a pass
-                    if self.recheck == batch_name:
-                        self.recheck = None
-                    print(f"[QUEUE] PASSED: {batch_name} ({duration_s:.0f}s)")
-                elif exit_code == EXIT_STOPPED:
-                    # [ORCH-HANDBACK-STOP-STATUS-1] G-6: a fire that merged what `passed` would, whose handback
-                    # says STOP / PARTIAL. The tray as the merge left it (as for 0); no pause (OPEN (d)).
-                    entry["status"] = "stopped"
-                    _safe_move(next_batch, QUEUE_DONE / batch_name)
-                    self.stopped.append(entry)
-                    self.consecutive_count += 1
-                    self.product_reds = []            # [ORCH-QUEUE-PARK-RED-1]
-                    if self.recheck == batch_name:
-                        self.recheck = None
-                    print(f"[QUEUE] STOPPED: {batch_name} (handback STATUS STOP/PARTIAL — read it before closing "
-                          f"the Kanban row, rule #15; {duration_s:.0f}s)")
-                elif exit_code == EXIT_HELD:
-                    # [ORCH-MERGE-HOLD-1]: green, held for a human merge — the brief to queue/held/merge-hold/ with its
-                    # reason; no pause, no red in a row; a held re-gate (a release red-gated) is handled as a red below.
-                    entry["status"] = "held"
-                    tray = merge_hold_dir()
-                    tray.mkdir(parents=True, exist_ok=True)
-                    record = route_record(batch_name, entry.get("started_at")) or {}
-                    why = str(record.get("error") or "held for a human merge (config/merge-hold.json)")
-                    if not _safe_move(next_batch, tray / batch_name):
-                        _safe_move(next_batch, QUEUE_DONE / batch_name)
-                    try:
-                        (tray / f"{Path(batch_name).stem}.reason").write_text(
-                            f"{end_time.isoformat()} {batch_name}: {why}\n", encoding="utf-8")
-                    except OSError as e:
-                        print(f"[QUEUE] could not write the hold reason for {batch_name}: {e}")
-                    self.held.append(entry)
-                    self.consecutive_count += 1
-                    self.product_reds = []
-                    if self.recheck == batch_name:
-                        self.recheck = None
-                    print(f"[QUEUE] ⏸ HELD: {batch_name} — green, held for a human merge ({why[:200]}); release with "
-                          f"python3 queue_daemon.py {RELEASE_USAGE} — the queue keeps firing ({duration_s:.0f}s)")
-                else:
-                    # [ORCH-QUEUE-PARK-RED-1] SD-2: park a product red and keep firing independent work; one
-                    # automatic re-check of an environment red; stop on everything else, as before.
-                    pause = self._after_red(next_batch, entry)
-                    # a brief _after_red left in queue/ (it moves, parks or re-checks it) still goes to failed/ —
-                    # never fired twice; a no-op when it has moved (tests/test_queue_retire.py pins this site)
-                    _safe_move(next_batch, QUEUE_FAILED / batch_name)
-                    self.failed.append(entry)
-                    print(f"[QUEUE] FAILED: {batch_name} (exit {exit_code}, {duration_s:.0f}s)")
-                    if pause:
-                        if pause.startswith("stop-on-failure:"):
-                            print(f"[QUEUE] stop_on_failure=true. Pausing queue.")
-                        self._mark_paused(pause)
-
-                # ORCH-STDOUT-1 — post-route oracle. Reports; changes no state and no verdict.
-                for v in check_gate_log_invariants([entry]):
-                    print(f"[QUEUE] ⛔ ORCH-STDOUT-1 invariant: {v}")
-
-                self.current_batch = None
-                self.current_process = None
-                self._save_state()
-
-            if exit_code == 0:                       # [KANBAN-AUTO-CLOSE-1] outside self.lock: it may wait on a lock
-                said = auto_close(QUEUE_DONE / batch_name if (QUEUE_DONE / batch_name).exists() else next_batch,
-                                  batch_name, b_repo, log_path)
-                print(f"[QUEUE] 📋 Kanban: {batch_name}: {said}")
-                with self.lock:
-                    entry["kanban"] = said
-                    self._save_state()
-                pushed = auto_push(batch_name, b_repo, log_path)       # [AUTO-PUSH-AFTER-MERGE-1] H-1, after the close
-                print(f"[QUEUE] ⬆ push: {batch_name}: {pushed}")
-                with self.lock:
-                    entry["push"] = pushed
-                    self._save_state()
-            if self.red_lane == batch_name:          # [RED-MAIN-LANE-1] paused again after the lane brief
-                self._end_red_lane(batch_name, exit_code)
-
+            self._finish_route(next_batch, batch_name, b_repo, start_time, log_path, exit_code)
             if self.status == "running" and self.config["cooldown_seconds"] > 0:
                 print(f"[QUEUE] Cooldown {self.config['cooldown_seconds']}s...")
                 time.sleep(self.config["cooldown_seconds"])
 
         self._send_pause_notice()
         print("[QUEUE] Daemon stopped.")
+
+    def _finish_route(self, next_batch: Path, batch_name: str, b_repo: str, start_time: datetime, log_path: Path,
+                      exit_code: int, *, side: bool = False) -> None:
+        """A route has returned: its entry, its tray, its pause, Kanban auto-close and auto-push — run_loop's after-route
+        block, moved here as it was (PARALLEL-ORCH-ROUTE-1) so the side lane's route ends the same way. `side` clears
+        the side lane's record instead of current_batch / current_process."""
+        end_time = datetime.now()
+        duration_s = (end_time - start_time).total_seconds()
+
+        with self.lock:
+            entry = {
+                "file": batch_name,
+                "exit_code": exit_code,
+                "duration_s": round(duration_s, 1),
+                "started_at": start_time.isoformat(),
+                "finished_at": end_time.isoformat(),
+                "log_file": str(log_path),
+            }
+
+            if exit_code == 0:
+                # Normally already retired by the merge itself (QUEUE-RETIRE-1 / T1) —
+                # a no-op here, and that is the healthy case. The entry is recorded
+                # regardless: state bookkeeping is still the scheduler's.
+                _safe_move(next_batch, QUEUE_DONE / batch_name)
+                self.completed.append(entry)
+                self.consecutive_count += 1
+                self.product_reds = []            # [ORCH-QUEUE-PARK-RED-1] "in a row" ends at a pass
+                if self.recheck == batch_name:
+                    self.recheck = None
+                print(f"[QUEUE] PASSED: {batch_name} ({duration_s:.0f}s)")
+            elif exit_code == EXIT_STOPPED:
+                # [ORCH-HANDBACK-STOP-STATUS-1] G-6: a fire that merged what `passed` would, whose handback
+                # says STOP / PARTIAL. The tray as the merge left it (as for 0); no pause (OPEN (d)).
+                entry["status"] = "stopped"
+                _safe_move(next_batch, QUEUE_DONE / batch_name)
+                self.stopped.append(entry)
+                self.consecutive_count += 1
+                self.product_reds = []            # [ORCH-QUEUE-PARK-RED-1]
+                if self.recheck == batch_name:
+                    self.recheck = None
+                print(f"[QUEUE] STOPPED: {batch_name} (handback STATUS STOP/PARTIAL — read it before closing "
+                      f"the Kanban row, rule #15; {duration_s:.0f}s)")
+            elif exit_code == EXIT_HELD:
+                # [ORCH-MERGE-HOLD-1]: green, held for a human merge — the brief to queue/held/merge-hold/ with its
+                # reason; no pause, no red in a row; a held re-gate (a release red-gated) is handled as a red below.
+                entry["status"] = "held"
+                tray = merge_hold_dir()
+                tray.mkdir(parents=True, exist_ok=True)
+                record = route_record(batch_name, entry.get("started_at")) or {}
+                why = str(record.get("error") or "held for a human merge (config/merge-hold.json)")
+                if not _safe_move(next_batch, tray / batch_name):
+                    _safe_move(next_batch, QUEUE_DONE / batch_name)
+                try:
+                    (tray / f"{Path(batch_name).stem}.reason").write_text(
+                        f"{end_time.isoformat()} {batch_name}: {why}\n", encoding="utf-8")
+                except OSError as e:
+                    print(f"[QUEUE] could not write the hold reason for {batch_name}: {e}")
+                self.held.append(entry)
+                self.consecutive_count += 1
+                self.product_reds = []
+                if self.recheck == batch_name:
+                    self.recheck = None
+                print(f"[QUEUE] ⏸ HELD: {batch_name} — green, held for a human merge ({why[:200]}); release with "
+                      f"python3 queue_daemon.py {RELEASE_USAGE} — the queue keeps firing ({duration_s:.0f}s)")
+            else:
+                # [ORCH-QUEUE-PARK-RED-1] SD-2: park a product red and keep firing independent work; one
+                # automatic re-check of an environment red; stop on everything else, as before.
+                pause = self._after_red(next_batch, entry)
+                # a brief _after_red left in queue/ (it moves, parks or re-checks it) still goes to failed/ —
+                # never fired twice; a no-op when it has moved (tests/test_queue_retire.py pins this site)
+                _safe_move(next_batch, QUEUE_FAILED / batch_name)
+                self.failed.append(entry)
+                print(f"[QUEUE] FAILED: {batch_name} (exit {exit_code}, {duration_s:.0f}s)")
+                if pause:
+                    if pause.startswith("stop-on-failure:"):
+                        print(f"[QUEUE] stop_on_failure=true. Pausing queue.")
+                    self._mark_paused(pause)
+
+            # ORCH-STDOUT-1 — post-route oracle. Reports; changes no state and no verdict.
+            for v in check_gate_log_invariants([entry]):
+                print(f"[QUEUE] ⛔ ORCH-STDOUT-1 invariant: {v}")
+
+            if side:                                 # [PARALLEL-ORCH-ROUTE-1] the side lane's own record
+                self.side_batch = None
+                self.side_process = None
+            else:
+                self.current_batch = None
+                self.current_process = None
+            self._save_state()
+
+        if exit_code == 0:                       # [KANBAN-AUTO-CLOSE-1] outside self.lock: it may wait on a lock
+            said = auto_close(QUEUE_DONE / batch_name if (QUEUE_DONE / batch_name).exists() else next_batch,
+                              batch_name, b_repo, log_path)
+            print(f"[QUEUE] 📋 Kanban: {batch_name}: {said}")
+            with self.lock:
+                entry["kanban"] = said
+                self._save_state()
+            pushed = auto_push(batch_name, b_repo, log_path)       # [AUTO-PUSH-AFTER-MERGE-1] H-1, after the close
+            print(f"[QUEUE] ⬆ push: {batch_name}: {pushed}")
+            with self.lock:
+                entry["push"] = pushed
+                self._save_state()
+        if self.red_lane == batch_name:          # [RED-MAIN-LANE-1] paused again after the lane brief
+            self._end_red_lane(batch_name, exit_code)
+
 
     def _nightly_through_pause(self) -> bool:
         """[EXECUTOR-AUTH-WATCH-1] George 2026-12-10 15:55 ET G-1: the nightly full gate needs no executor, so a pause
@@ -3241,7 +3269,8 @@ class QueueDaemon:
         if self.status == "running":
             time.sleep(PAUSED_POLL_S)
 
-    def _run_route(self, cmd: str, batch_name: str, log_path: Path) -> int:
+    def _run_route(self, cmd: str, batch_name: str, log_path: Path, *, wall: Optional[dict] = None,
+                   side: bool = False) -> int:
         """Run one route with its stdout+stderr going to `log_path`; return its exit code.
 
         ORCH-STDOUT-1. The child gets an open FILE as stdout — fire_toni's shape — never a
@@ -3257,7 +3286,9 @@ class QueueDaemon:
         on ROUTE_CLOCK every ROUTE_POLL_S. A kill names the clock that fired and the phase the route was in.
         Outside run_loop there is no brief to derive from: the wall is the 180-minute cap's, plus the slack.
         """
-        wall = (self.current_batch or {}).get("wall") or admission.route_wall(
+        # [PARALLEL-ORCH-ROUTE-1] `wall` / `side`: the side lane's route (its own wall, its own process slot); a main
+        # route's poll (every ROUTE_POLL_S) gives the side lane its chance to fire beside it.
+        wall = wall or (self.current_batch or {}).get("wall") or admission.route_wall(
             None, "", env={"TONI_TIMEOUT_MIN": str(admission.TIMEOUT_HARD_CAP_MIN)}).as_dict()
         timeout = int(wall["seconds"])
         try:
@@ -3272,9 +3303,13 @@ class QueueDaemon:
                 lf.write(f"=== QUEUE ROUTE ===\nBatch: {batch_name}\n")
                 lf.write(f"Started: {datetime.now().isoformat()}\nCommand: {cmd}\n{'='*60}\n\n")
                 lf.flush()
-                proc = self.current_process = subprocess.Popen(
+                proc = subprocess.Popen(
                     cmd, shell=True, executable="/bin/bash",
                     stdout=lf, stderr=subprocess.STDOUT)
+                if side:
+                    self.side_process = proc
+                else:
+                    self.current_process = proc
                 deadline = ROUTE_CLOCK() + timeout
                 while True:
                     try:
@@ -3283,6 +3318,9 @@ class QueueDaemon:
                     except subprocess.TimeoutExpired:
                         if ROUTE_CLOCK() >= deadline:
                             raise
+                        tick = None if side else getattr(self, "_side_lane_tick", None)
+                        if tick is not None:
+                            tick()                   # [PARALLEL-ORCH-ROUTE-1] never raises
             except subprocess.TimeoutExpired:
                 why = (f"⏱ ROUTE WALL — the daemon's route wall fired on {batch_name} after {timeout}s, in phase "
                        f"{route_phase(log_path)}; the wall: {wall.get('describe')}. orchestrator.py's own clocks "
@@ -3306,8 +3344,161 @@ class QueueDaemon:
                 print(f"[QUEUE] could not write trailer to {log_path}: {e}")
         return exit_code
 
+    # ── [PARALLEL-ORCH-ROUTE-1] the side lane (Kanban 1459; C-2, George 2026-12-11 09:20 ET "aligned with all E1-6") ──
+    # Rule #14 "one code route at a time" becomes one route per repo for config/repos.yaml `parallel_routes.repos`
+    # (clinical-mp + orchestrator): separate repos, separate trees. While run_loop's route of one of them is firing, the
+    # daemon may fire ONE route of `parallel_routes.side_repo` (orchestrator) beside it, from _run_route's poll, in a
+    # thread of its own; it ends through _finish_route as any route does. Admission (the memory floor, and one route
+    # per repo) still gates it; KILL, the repo's fire lock, the self-merge check, a pause, the red lane, a re-check,
+    # max-consecutive, a full gate or a pilot refresh holds it. While it is live run_loop skips that repo's briefs.
+    # ORCH_PARALLEL_REPOS=off or no `parallel_routes:` block ⇒ no side lane and one route across every repo.
+    def _side_live(self) -> bool:
+        t = getattr(self, "side_thread", None)
+        return getattr(self, "side_batch", None) is not None or bool(t is not None and t.is_alive())
+
+    def _side_filter(self, queue: list) -> list:
+        """run_loop's queue less the side route's repo while it is live (that repo's lock would hold them; the next
+        brief of another repo fires). The red-lane and re-check briefs are never dropped."""
+        side = getattr(self, "side_batch", None)
+        if not side:
+            return queue
+        keep = {getattr(self, "red_lane", None), getattr(self, "recheck", None)} - {None}
+        return [b for b in queue if b.name in keep
+                or (b.name != side.get("file") and _parse_batch_header(b).get("repo") != side.get("repo"))]
+
+    def _side_say(self, said: str) -> None:
+        """One line per change of what the side lane has to say (its poll runs every ROUTE_POLL_S)."""
+        if said != getattr(self, "_side_said", None):
+            print(f"[QUEUE] 🛤 side lane: {said}")
+            self._side_said = said
+
+    def _side_candidate(self, side_repo: str) -> Optional[Path]:
+        """The first queued brief of `side_repo` in fire order whose `## Depends-on:` routes are all merged and that no
+        parked brief holds — _next_brief's tests without its side effects (it never parks, waits or clears a
+        re-check). None: nothing for the side lane now."""
+        for brief in self._scan_queue():
+            if _parse_batch_header(brief).get("repo") != side_repo:
+                continue
+            try:
+                deps, unreadable = prefire.dependency_status(brief, QUEUE_DIR, repo_route)
+            except Exception:
+                continue
+            if unreadable or any(not d.merged for d in deps):
+                continue
+            if self._parked_overlap(brief):
+                continue
+            return brief
+        return None
+
+    def _side_lane_tick(self) -> Optional[str]:
+        """_run_route's poll of a main route calls this; it never raises. The name of the brief fired, or None."""
+        try:
+            return self._side_lane_fire()
+        except Exception as e:
+            self._side_say(f"not fired — {type(e).__name__}: {e}")
+            return None
+
+    def _side_lane_fire(self) -> Optional[str]:
+        if not getattr(self, "is_daemon", False) or self.status != "running":
+            return None
+        if self.red_lane or self.recheck or self._side_live() or self.full_gate_running:
+            return None
+        if self.consecutive_count >= self.config["max_consecutive"]:
+            return None
+        side_repo = admission.side_lane_repo(REPOS_CONFIG)
+        main_repo = getattr(self, "main_repo", None)
+        if not side_repo or not main_repo or admission._slug(main_repo) == admission._slug(side_repo):
+            return None
+        if admission._slug(main_repo) not in admission.parallel_repos(REPOS_CONFIG):
+            return None
+        if pilot_refresh_busy():
+            return None
+        brief = self._side_candidate(side_repo)
+        if brief is None:
+            return None
+        name = brief.name
+        if self._fire_lock_held(side_repo):
+            self._side_say(f"{name} waits — the {side_repo} fire lock is held")
+            return None
+        if read_kill() is not None:
+            return None
+        ok, why = admission.admit(side_repo, brief.stem, orch_dir=ORCH_DIR, config_path=REPOS_CONFIG)
+        if not ok:
+            self._side_say(f"{name} waits — {why}")
+            return None
+        keep = self.current_batch
+        if not self._self_merge_step(name, side_repo):
+            with self.lock:                      # the hold paused the queue; the main route's record stays its own
+                self.current_batch = keep
+                self._save_state()
+            return None
+        ok, why = admission.admit(side_repo, brief.stem, claim=True, claim_tag=SIDE_CLAIM_TAG, orch_dir=ORCH_DIR,
+                                  config_path=REPOS_CONFIG)
+        if not ok:
+            self._side_say(f"{name} waits — {why}")
+            return None
+        claim = admission.claim_path(ORCH_DIR, tag=SIDE_CLAIM_TAG)
+        hdr = _parse_batch_header(brief)
+        b_model = hdr.get("model", self.config["model"])
+        b_effort = hdr.get("effort", self.config["effort"])
+        if "effort" in hdr:
+            b_effort, said = header_effort(brief, b_effort)
+            if said:
+                print(said)
+        wall = admission.route_wall(brief, side_repo, config_path=REPOS_CONFIG)
+        start_time = datetime.now()
+        log_path = route_log_path(side_repo, name, start_time)
+        # no EXECUTOR_AUTH_CHECKED: the side route's orchestrator.py checks the executor itself (checked_by_daemon)
+        cmd = route_command(brief, side_repo, b_model, b_effort, claim, None)
+        beside = (self.current_batch or {}).get("file")
+        with self.lock:
+            self.side_batch = {"file": name, "repo": side_repo, "started_at": start_time.isoformat(),
+                               "log_file": str(log_path), "wall": wall.as_dict(), "beside": beside}
+            self._save_state()
+        self._side_said = None
+        print(f"[QUEUE] 🛤 side lane: firing {name} (repo={side_repo} model={b_model} effort={b_effort}) beside {beside} "
+              f"({main_repo}) — PARALLEL-ORCH-ROUTE-1; 🛡 admission: {why}")
+        print(f"[QUEUE] 🛤 side lane: ⏱ route wall {wall.describe()}; log={log_path}")
+        t = threading.Thread(target=self._side_route_run, name="queue-side-lane", daemon=True,
+                             args=(brief, name, side_repo, cmd, log_path, start_time, claim, wall.as_dict()))
+        self.side_thread = t
+        t.start()
+        return name
+
+    def _side_route_run(self, brief: Path, name: str, repo: str, cmd: str, log_path: Path, start_time: datetime,
+                        claim: Path, wall: dict) -> None:
+        """The side lane's thread: the route, its claim released, then _finish_route(side=True). Never raises."""
+        exit_code = -2
+        try:
+            exit_code = self._run_route(cmd, name, log_path, wall=wall, side=True)
+        except Exception as e:
+            print(f"[QUEUE] 🛤 side lane: {name}: {type(e).__name__}: {e}")
+        finally:
+            admission.release(claim)
+        try:
+            self._finish_route(brief, name, repo, start_time, log_path, exit_code, side=True)
+        except Exception as e:
+            print(f"[QUEUE] 🛤 side lane: {name}: the after-route step failed — {type(e).__name__}: {e}")
+        finally:
+            with self.lock:
+                self.side_batch = None
+                self.side_process = None
+                self._save_state()
+
+    def _cancel_side(self) -> None:
+        """stop(): the side route goes with the daemon, as cancel_current takes the main one."""
+        proc = getattr(self, "side_process", None)
+        if proc is not None and proc.poll() is None:
+            print(f"[QUEUE] 🛤 side lane: stopping {(getattr(self, 'side_batch', None) or {}).get('file')} with the daemon")
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
     def stop(self):
         self.cancel_current()
+        self._cancel_side()                          # [PARALLEL-ORCH-ROUTE-1]
         self.status = "stopped"
         self._save_state()
 

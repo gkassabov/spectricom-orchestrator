@@ -52,6 +52,12 @@ KIB_PER_GIB = 1024 * 1024
 CLAIM_ENV = "ORCH_ADMISSION_CLAIM"
 CLAIM_GLOB = "admitted-*.json"
 ADMISSION_LOCK = "admission.lock"
+# [PARALLEL-ORCH-ROUTE-1] (Kanban 1459; C-2, George 2026-12-11 09:20 ET "aligned with all E1-6"): the repos of
+# config/repos.yaml `parallel_routes.repos` take one route EACH (rule #14 per repo for them); a route in any other
+# repo still counts against admission.max_concurrent_routes across every repo. The memory floor gates every fire.
+# PARALLEL_ENV=off (or no `parallel_routes:` block) ⇒ one route across every repo, as before.
+PARALLEL_KEY = "parallel_routes"
+PARALLEL_ENV = "ORCH_PARALLEL_REPOS"
 
 # ── orchestrator.py's clocks, restated: importing orchestrator writes a log (the reason queue_daemon
 # restates _pid_alive). tests/test_capacity.py pins every value here against orchestrator's own. ──
@@ -137,6 +143,32 @@ def limits(config_path) -> tuple[int, float]:
     return most, float(_count(block.get("min_mem_available_gib"), DEFAULT_MIN_MEM_AVAILABLE_GIB, floor=0))
 
 
+def _parallel_block(config_path) -> dict:
+    if os.environ.get(PARALLEL_ENV, "").strip().lower() == "off":
+        return {}
+    block = _config(config_path).get(PARALLEL_KEY)
+    return block if isinstance(block, dict) else {}
+
+
+def parallel_repos(config_path) -> frozenset:
+    """[PARALLEL-ORCH-ROUTE-1] the repo slugs of `parallel_routes.repos` — one live route each. Empty (one route across
+    every repo, the old rule) when the block is absent, names fewer than two repos, or ORCH_PARALLEL_REPOS=off."""
+    names = _parallel_block(config_path).get("repos")
+    if not isinstance(names, list):
+        return frozenset()
+    slugs = frozenset(_slug(n) for n in names if isinstance(n, str) and n.strip())
+    return slugs if len(slugs) >= 2 else frozenset()
+
+
+def side_lane_repo(config_path) -> Optional[str]:
+    """[PARALLEL-ORCH-ROUTE-1] `parallel_routes.side_repo`: the one repo whose route the queue daemon may fire beside a
+    firing route of another repo of the set. None (no side lane) unless it is itself one of parallel_repos."""
+    name = _parallel_block(config_path).get("side_repo")
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return name.strip() if _slug(name) in parallel_repos(config_path) else None
+
+
 @dataclass(frozen=True)
 class LiveRoute:
     pid: Optional[int]
@@ -193,9 +225,20 @@ def mem_available_gib(meminfo=None) -> Optional[float]:
 def _verdict(repo: str, orch: Path, config_path: Path, meminfo) -> tuple[bool, str]:
     most, floor = limits(config_path)
     routes = live_routes(orch)
-    if len(routes) >= most:
+    par = parallel_repos(config_path)
+    if _slug(repo) in par:
+        # [PARALLEL-ORCH-ROUTE-1] one route per repo inside the set; a route outside it (or unattributable) holds all
+        blocking = [r for r in routes if _slug(r.repo) == _slug(repo) or _slug(r.repo) not in par]
+        if blocking:
+            return False, (f"route limit — one route per repo in {PARALLEL_KEY}.repos ({', '.join(sorted(par))}): "
+                           + "; ".join(r.describe(orch) for r in blocking) + f" — {repo} waits")
+        rule = (f"no live route in {repo} or outside {PARALLEL_KEY}.repos ({len(routes)} live route(s) in another "
+                f"repo of the set)")
+    elif len(routes) >= most:
         return False, (f"route limit — {len(routes)} live route(s), admission.max_concurrent_routes {most}: "
                        + "; ".join(r.describe(orch) for r in routes) + f" — {repo} waits")
+    else:
+        rule = f"{len(routes)} live route(s) < admission.max_concurrent_routes {most}"
     gib = mem_available_gib(meminfo)
     where = meminfo or MEMINFO
     if gib is None:
@@ -203,7 +246,7 @@ def _verdict(repo: str, orch: Path, config_path: Path, meminfo) -> tuple[bool, s
     if gib < floor:
         return False, (f"memory floor — MemAvailable {gib:.1f} GiB < admission.min_mem_available_gib "
                        f"{floor:g} GiB ({where}) — {repo} waits")
-    return True, (f"admitted {repo} — {len(routes)} live route(s) < admission.max_concurrent_routes {most}; "
+    return True, (f"admitted {repo} — {rule}; "
                   f"MemAvailable {gib:.1f} GiB >= admission.min_mem_available_gib {floor:g} GiB")
 
 
@@ -219,20 +262,22 @@ def _locked(orch: Path):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
-def claim_path(orch_dir=None, pid: Optional[int] = None) -> Path:
+def claim_path(orch_dir=None, pid: Optional[int] = None, tag: Optional[str] = None) -> Path:
+    """state/admitted-<pid>.json; with `tag` (PARALLEL-ORCH-ROUTE-1: the daemon's side-lane claim) admitted-<pid>-<tag>.json,
+    so one process can hold two claims — CLAIM_GLOB reads both."""
     orch, _ = _paths(orch_dir, None)
-    return orch / "state" / f"admitted-{pid or os.getpid()}.json"
+    return orch / "state" / f"admitted-{pid or os.getpid()}{'-' + _slug(tag) if tag else ''}.json"
 
 
-def _claim(orch: Path, repo: str, batch: Optional[str], why: str) -> Path:
-    p = claim_path(orch)
+def _claim(orch: Path, repo: str, batch: Optional[str], why: str, tag: Optional[str] = None) -> Path:
+    p = claim_path(orch, tag=tag)
     _write_json_atomic(p, {"pid": os.getpid(), "repo": repo, "batch": batch or "?",
                            "at": datetime.now().isoformat(), "admitted": why})
     return p
 
 
 def admit(repo: str, batch: Optional[str] = None, *, claim: bool = False, orch_dir=None, config_path=None,
-          meminfo=None) -> tuple[bool, str]:
+          meminfo=None, claim_tag: Optional[str] = None) -> tuple[bool, str]:
     """(ok, reason). `claim`: on a yes, write this process's claim under the admission lock, so the slot
     is held from this moment — not from when the route's own lock appears."""
     orch, cfg = _paths(orch_dir, config_path)
@@ -241,7 +286,7 @@ def admit(repo: str, batch: Optional[str] = None, *, claim: bool = False, orch_d
     with _locked(orch):
         ok, why = _verdict(repo, orch, cfg, meminfo)
         if ok:
-            _claim(orch, repo, batch, why)
+            _claim(orch, repo, batch, why, claim_tag)
     return ok, why
 
 
