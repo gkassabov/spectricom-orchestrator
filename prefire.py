@@ -2624,6 +2624,301 @@ def med_dosage_summary(filepath: Path) -> Optional[str]:
     return "%s — prescribing paths %s; stored-dosage test %s" % (MED_RULE, _list(hits, 3), "; ".join(named))
 
 
+# ── [PREFIRE-PIN-GREP-1] rule #8's grep half as code (weekly retro 12-04 → 12-11 §6 fix 2, §13 PIN-REACH) ───────────
+# The test that breaks is one the author never ran: 8 of 9 such reds this week (1220, 1276, 1302, 1306, 1287, d3, sg2,
+# t3r3) sat in a test file that holds a symbol, a literal or a module path the route's patch changed, and the brief's
+# RULE #8 list never named it (L-668, L-707, L-719, L-734, L-743, L-745, L-775, L-778 — eight lessons, one check). At
+# enqueue (`prefire.py --enqueue`; a queued brief is never set aside by it) prefire reads the patch(es) the brief names,
+# takes every exported symbol on a removed / changed line, every removed string literal (>= 16 chars; not on an import
+# line, not shaped like a module specifier — the gate's literal rule), the module path of every changed or deleted
+# source file and every mock / fixture / seed helper the patch touches, and `git grep`s the brief repo's merge target
+# under repos.yaml `pin_grep_roots` for TEST files holding one. Each test file hit (outside the patch itself) must be
+# named on a line under `## RULE #8` — a re-pin or grant, or `<file> — not affected: <reason, >= 3 words>`. It runs no
+# test (P-1). A term in more than `pin_grep_max_hits` (default 50) test files is too common to be a pin: not read,
+# said. A repo with no `pin_grep_roots` and a brief naming no patch are not judged (said). A git grep that fails refuses
+# (fails closed). PREFIRE_PIN_GREP=off skips it, said on every enqueue.
+PIN_ENV = "PREFIRE_PIN_GREP"
+PIN_RULE = "PREFIRE-PIN-GREP"
+PIN_RULING = ('weekly retro 12-04→12-11 §6 fix 2 / §13 PIN-REACH, George 2026-12-11 "agree with recom" (RA-3); '
+              'Roadmap v2-125 §4DC')
+PIN_ROOTS_KEY = "pin_grep_roots"
+PIN_MAX_HITS_KEY = "pin_grep_max_hits"
+PIN_MAX_HITS_DEFAULT = 50
+PIN_HELPER_GLOBS_KEY = "pin_grep_helper_globs"
+PIN_HELPER_GLOBS_DEFAULT = ("**/__mocks__/**", "**/__fixtures__/**", "**/fixtures/**", "*fixture*", "*mock*",
+                            "*harness*", "*seed*", "test-utils*", "**/testing/**")
+PIN_TERMS_MAX = 400                         # terms read per brief — a cap on the grep's argument list, said when reached
+PIN_SHOWN = 10                              # refusal lines named before "(+N more)"
+_PIN_TEST_FILE = re.compile(r'(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(?:test|spec)\.[cm]?[jt]sx?)$')
+_PIN_SOURCE = re.compile(r'\.(?:[cm]?[jt]sx?|py)$')
+_PIN_EXPORT = re.compile(r'^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?'
+                         r'(?:function\s*\*?|const|let|var|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)')
+_PIN_EXPORT_LIST = re.compile(r'^\s*export\s+(?:type\s+)?\{([^}]*)\}')
+_PIN_PY_SYMBOL = re.compile(r'^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)|^([A-Z][A-Z0-9_]{2,})\s*(?::[^=\n]*)?=(?!=)')
+_PIN_LITERAL = re.compile(r"""'([^'\\\n]{16,})'|"([^"\\\n]{16,})"|`([^`\\\n$]{16,})`""")
+_PIN_IMPORT_LINE = re.compile(r"^\s*(?:import\b|from\s+\S+\s+import\b|export\b[^=;]*\bfrom\b)|\brequire\s*\(|"
+                              r"\bimport\s*\(")
+_PIN_SPECIFIER = re.compile(r"(?:@[\w.-]+/|\.{1,2}/)\S*|[\w.-]+(?:/[\w.@-]+)+")
+_PIN_IDENT = re.compile(r'[A-Za-z_$][\w$]*')
+_PIN_NOT_AFFECTED = re.compile(r'\bnot\s+affected\b', re.IGNORECASE)
+_pin_cache: dict = {}
+
+
+def pin_off() -> bool:
+    return os.environ.get(PIN_ENV, "").strip().lower() == "off"
+
+
+def _pin_glob(path: str, pattern: str) -> bool:
+    """A glob with no '/' matches the file name anywhere; '**/x' the name too; 'dir/**' everything under dir."""
+    import fnmatch
+    pat = str(pattern).strip().strip("/")
+    if not pat:
+        return False
+    name = path.rsplit("/", 1)[-1]
+    if "/" not in pat:
+        return fnmatch.fnmatchcase(name, pat)
+    if pat.startswith("**/") and fnmatch.fnmatchcase(name, pat[3:]):
+        return True
+    return fnmatch.fnmatchcase(path, pat) or (pat.endswith("/**") and path.startswith(pat[:-3] + "/"))
+
+
+def _pin_patch_texts(filepath: Path) -> list[str]:
+    """The text of every patch the brief names (each `~/_eos/….patch`, and its '## Apply patch:'), readable ones."""
+    text = _read(filepath)
+    refs = [m.group(0) for m in _PATCH_REF.finditer(text)]
+    applied = parse_apply(filepath)
+    refs += [str(applied[0])] if applied else []
+    out, seen = [], set()
+    for ref in refs:
+        p = Path(os.path.expanduser(ref))
+        if p in seen:
+            continue
+        seen.add(p)
+        try:
+            out.append(p.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return out
+
+
+def pin_patch_changes(text: str) -> dict:
+    """{path: {"kind": added | deleted | modified, "minus": [removed line bodies]}} of a git patch; a rename's old path
+    is 'deleted'."""
+    out: dict = {}
+    cur = None
+    for line in text.splitlines():
+        m = _DIFF_GIT.match(line)
+        if m:
+            cur = out.setdefault(m.group(2), {"kind": "modified", "minus": []})
+            continue
+        if cur is None:
+            continue
+        if line.startswith("new file mode"):
+            cur["kind"] = "added"
+        elif line.startswith("deleted file mode"):
+            cur["kind"] = "deleted"
+        elif line.startswith("rename from "):
+            out.setdefault(line[len("rename from "):].strip(), {"kind": "deleted", "minus": []})
+        elif line.startswith("-") and not line.startswith("---"):
+            cur["minus"].append(line[1:])
+    return out
+
+
+def pin_terms(changes: dict, helper_globs=PIN_HELPER_GLOBS_DEFAULT) -> tuple[dict, dict]:
+    """({symbol: why} — read as whole words, {text: why} — read as fixed text) for `changes` (pin_patch_changes)."""
+    words: dict = {}
+    fixed: dict = {}
+    for path, c in sorted(changes.items()):
+        if _PIN_TEST_FILE.search(path):
+            continue                                                  # a test the patch changes is the patch's own
+        helper = any(_pin_glob(path, g) for g in helper_globs)
+        if not (_PIN_SOURCE.search(path) or helper):
+            continue
+        py = path.endswith(".py")
+        for body in c["minus"]:
+            m = (_PIN_PY_SYMBOL if py else _PIN_EXPORT).match(body)
+            if m:
+                name = next(g for g in m.groups() if g)
+                words.setdefault(name, "%s: exported symbol `%s` changed" % (path, name))
+            ml = None if py else _PIN_EXPORT_LIST.match(body)
+            if ml:
+                for part in ml.group(1).split(","):
+                    name = part.split(" as ")[-1].strip()
+                    if _PIN_IDENT.fullmatch(name) and name not in ("default", "type"):
+                        words.setdefault(name, "%s: exported symbol `%s` changed" % (path, name))
+            if _PIN_IMPORT_LINE.search(body):
+                continue
+            for lm in _PIN_LITERAL.finditer(body):
+                lit = next(g for g in lm.groups() if g)
+                if lit.strip() and not _PIN_SPECIFIER.fullmatch(lit):
+                    fixed.setdefault(lit, "%s: removed literal %r" % (path, lit[:40]))
+        if c["kind"] == "added":
+            continue                                                  # a new module has no reader yet
+        stem = posixpath.splitext(posixpath.basename(path))[0]
+        parent = posixpath.basename(posixpath.dirname(path))
+        if py:
+            for t in ("import %s" % stem, "from %s import" % stem):
+                fixed.setdefault(t, "%s: module `%s` changed (imported by name)" % (path, stem))
+            continue
+        if stem == "index" and parent:
+            stem, parent = parent, posixpath.basename(posixpath.dirname(posixpath.dirname(path)))
+        tail = "%s/%s" % (parent, stem) if parent else stem
+        what = " — a mock / fixture / seed helper" if helper else ""
+        fixed.setdefault(tail, "%s: module `%s` changed%s (an import / `import(` / vi.mock of it)"
+                         % (path, tail, what))
+        for q in ("'", '"'):                                       # a relative specifier ending in it
+            fixed.setdefault("/%s%s" % (stem, q), "%s: module `%s` changed%s (a specifier ending in /%s)"
+                             % (path, tail, what, stem))
+    return words, fixed
+
+
+def _pin_grep(project: Path, ref: str, roots: list, terms: list, word: bool) -> dict:
+    """{term: {test files at `ref` under `roots` holding it}} — one `git grep -F` for all `terms`, each matching line
+    then read for every term (`-o` prints only the leftmost of overlapping terms: 'clinical/due' hid "/due'", so a
+    term's file count came short). Raises OSError when git cannot answer (exit other than 0 / 1). Git is read
+    through canon_assert, prefire's one git reader (tests/test_depends_on.py::test_no_second_git_reader): `git`
+    gives stdout on exit 0, `_git_rc` tells exit 1 (no hit) from a failure."""
+    if not terms:
+        return {}
+    if not (Path(project) / ".git").exists():
+        raise OSError("git grep: %s is not a git checkout" % project)
+    args = ["grep", "-I", "-F"] + (["-w"] if word else [])
+    for t in terms:
+        args += ["-e", t]
+    args += [ref, "--"] + list(roots)
+    stdout = canon_assert.git(Path(project), *args)
+    if stdout is None:
+        rc = canon_assert._git_rc(Path(project), *args)
+        if rc != 1:
+            raise OSError("git grep exit %d at %s" % (rc, ref))
+        stdout = ""
+    out: dict = {}
+    prefix = ref + ":"
+    found = [(t, re.compile(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(t)) if word else None) for t in terms]
+    for line in stdout.splitlines():
+        line = line[len(prefix):] if line.startswith(prefix) else line
+        path, sep, body = line.partition(":")
+        if not (sep and _PIN_TEST_FILE.search(path)):
+            continue
+        for t, rx in found:
+            if (rx.search(body) if rx is not None else t in body):
+                out.setdefault(t, set()).add(path)
+    return out
+
+
+def _pin_rule8_lines(filepath: Path) -> list[str]:
+    text = _HTML_NOTE.sub(lambda m: "\n" * m.group(0).count("\n"), _read(filepath))
+    return _section(text, _RULE8_HEADING, every=True, fence=_GRANT_FENCE) or []
+
+
+def _pin_named(f: str, lines: list[str]) -> Optional[bool]:
+    """True: a line under RULE #8 names `f` (not a bare 'not affected'); False: only 'not affected' lines with no
+    reason (< 3 words after) name it; None: no line names it."""
+    named = [l for l in lines if f in l or posixpath.basename(f) in l]
+    if not named:
+        return None
+    for l in named:
+        m = _PIN_NOT_AFFECTED.search(l)
+        if m is None or len(_WORD.findall(_MD.sub("", l[m.end():]))) >= 3:
+            return True
+    return False
+
+
+def pin_grep_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
+    """PIN. (problems, summary): problems are 'PIN ❌ PREFIRE-PIN-GREP — …' lines; summary is '✅ …' or '— not
+    judged: …', None when off. Cached per brief file and mtime."""
+    if pin_off():
+        return [], None
+    try:
+        key = (str(filepath), filepath.stat().st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _pin_cache:
+        return _pin_cache[key]
+    res = _pin_judge(filepath)
+    if key is not None:
+        _pin_cache[key] = res
+    return res
+
+
+def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
+    repo = queue_header(filepath).get("repo")
+    entry = _repo_entry(repo)
+    roots = entry.get(PIN_ROOTS_KEY)
+    if roots is None:
+        return [], "— not judged: repos.yaml has no %s for repo %s" % (PIN_ROOTS_KEY, repo or "(none)")
+    if not (isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots)):
+        return ["PIN ❌ %s — repos.yaml %s.%s is not a list of folders (%r); the check cannot judge this brief "
+                "(fails closed; %s=off skips it, said)" % (PIN_RULE, repo, PIN_ROOTS_KEY, roots, PIN_ENV)], None
+    patches = _pin_patch_texts(filepath)
+    if not patches:
+        return [], ("— not judged: the brief names no readable patch (`~/_eos/….patch` or '## Apply patch:'); the "
+                    "route gate's related set is the check")
+    q = queue_repo(repo)
+    if q is None:
+        return ["PIN ❌ %s — repo %s is not in repos.yaml `repos:`; the check cannot judge this brief (fails closed)"
+                % (PIN_RULE, repo)], None
+    changes: dict = {}
+    for t in patches:
+        for path, c in pin_patch_changes(t).items():
+            have = changes.setdefault(path, {"kind": c["kind"], "minus": []})
+            have["minus"] += c["minus"]
+    globs = entry.get(PIN_HELPER_GLOBS_KEY)
+    globs = globs if isinstance(globs, list) and globs else PIN_HELPER_GLOBS_DEFAULT
+    words, fixed = pin_terms(changes, globs)
+    maxh = entry.get(PIN_MAX_HITS_KEY)
+    maxh = maxh if isinstance(maxh, int) and not isinstance(maxh, bool) and maxh > 0 else PIN_MAX_HITS_DEFAULT
+    w_terms, f_terms = list(words), list(fixed)
+    capped = len(w_terms) + len(f_terms) > PIN_TERMS_MAX
+    w_terms = w_terms[:PIN_TERMS_MAX]
+    f_terms = f_terms[:max(0, PIN_TERMS_MAX - len(w_terms))]
+    try:
+        hits = _pin_grep(q.path, q.merge_target, roots, w_terms, True)
+        for t, fs in _pin_grep(q.path, q.merge_target, roots, f_terms, False).items():
+            hits.setdefault(t, set()).update(fs)
+    except Exception as e:   # noqa: BLE001 — git missing, a timeout, a bad ref: fail closed, said
+        return ["PIN ❌ %s — git grep at %s's %s failed (%s: %s); the check cannot judge this brief (fails closed; "
+                "%s=off skips it, said)" % (PIN_RULE, repo, q.merge_target, type(e).__name__, e, PIN_ENV)], None
+    why = {**fixed, **words}
+    in_patch = set(changes)
+    per_file: dict = {}
+    common = []
+    for term in sorted(hits):
+        files = hits[term] - in_patch
+        if not files:
+            continue
+        if len(files) > maxh:
+            common.append("%r in %d" % (term[:40], len(files)))
+            continue
+        for f in files:
+            per_file.setdefault(f, []).append(why.get(term, term))
+    lines = _pin_rule8_lines(filepath)
+    problems = []
+    for f in sorted(per_file):
+        named = _pin_named(f, lines)
+        if named is True:
+            continue
+        reasons = "; ".join(sorted(set(per_file[f]))[:3]) + (" …" if len(set(per_file[f])) > 3 else "")
+        if named is None:
+            problems.append("PIN ❌ %s — %s holds what this route's patch changes (%s) and no line under '## RULE #8' "
+                            "names it: re-pin it (a GRANT) or write '`%s` — not affected: <reason>' (%s)"
+                            % (PIN_RULE, f, reasons, f, PIN_RULING))
+        else:
+            problems.append("PIN ❌ %s — %s is marked 'not affected' under '## RULE #8' with no reason (write >= 3 "
+                            "words after it; it holds %s)" % (PIN_RULE, f, reasons))
+    if len(problems) > PIN_SHOWN:
+        problems = problems[:PIN_SHOWN] + ["PIN ❌ %s — (+%d more test file(s) the same way)"
+                                           % (PIN_RULE, len(problems) - PIN_SHOWN)]
+    said = ("✅ %s — %d term(s) read at %s %s (%d symbol(s), %d literal / module text(s)%s); %d test file(s) hold one, "
+            "each named under RULE #8" % (PIN_RULE, len(w_terms) + len(f_terms), repo, q.merge_target, len(w_terms),
+                                          len(f_terms), ", capped at %d" % PIN_TERMS_MAX if capped else "",
+                                          len(per_file)))
+    if common:
+        said += "; %d term(s) too common to be a pin (> %s %d): %s" % (
+            len(common), PIN_MAX_HITS_KEY, maxh, ", ".join(common[:3]) + (" …" if len(common) > 3 else ""))
+    return problems, (None if problems else said)
+
+
 def check(filepath: Path, enqueue: bool = False) -> list[str]:
     """Return a list of assertion failures. Empty list == all checks pass. `enqueue` (the CLI's --enqueue,
     A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure."""
@@ -2721,6 +3016,8 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
         failures += brief_verify_problems(filepath)                     # VERIFY [ORCH-PREFIRE-DRYRUN-GATE-1]
         failures += named_input_problems(filepath)                      # INPUTS [ORCH-PREFIRE-DRYRUN-GATE-1]
     failures += med_dosage_problems(filepath)                           # MED [MED-DOSAGE-TRUTH-1]
+    if enqueue:
+        failures += pin_grep_judge(filepath)[0]                         # PIN [PREFIRE-PIN-GREP-1] at enqueue only
 
     return failures
 
@@ -2804,6 +3101,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if med_off():                                                       # [MED-DOSAGE-TRUTH-1]
         print("  ⚠⚠ %s=off — MED (%s: a prescribing route names its stored-dosage test) SKIPPED for %s. Unset it to "
               "turn it back on." % (MED_ENV, MED_RULE, filepath.name))
+    if enqueue and pin_off():                                           # [PREFIRE-PIN-GREP-1]
+        print("  ⚠⚠ %s=off — PIN (%s: every test file the patch's changes reach is named under RULE #8) SKIPPED "
+              "for %s. Unset it to turn it back on." % (PIN_ENV, PIN_RULE, filepath.name))
     opex = [v.line for v in check_opex(filepath) if v.ok]               # OPX-1/-2/-3: one line each; a ❌ is a failure
     opex += ["DEPCHANGE ✅ %s@%s (%s) — George go: '%s'" % (e["pkg"], e["version"], e["kind"],
                                                          q if len(q) <= 60 else q[:59] + "…")
@@ -2851,6 +3151,10 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
         med = med_dosage_summary(filepath)                              # [MED-DOSAGE-TRUTH-1]
         if med:
             print("  MED ✅ %s" % med)
+        if enqueue:                                                     # [PREFIRE-PIN-GREP-1]
+            pin = pin_grep_judge(filepath)[1]
+            if pin:
+                print("  PIN %s" % pin)
         return True
 
     print("\n%s" % bar)

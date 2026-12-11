@@ -2787,6 +2787,8 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     (b) the SIT files the branch's diff itself adds or changes.
     (c) sit_core_files from repos.yaml — a name the suite does not enumerate is said and skipped.
     (d) [SIT-DATA-MAP-1] sit_related_extra from repos.yaml — the declared map; said only when a rule applies.
+    (e) [GATE-RELATED-LINKS-1] related_helper_links — SIT files sharing a mock / fixture helper with the change.
+    (f) [GATE-RELATED-LINKS-1] sit_member_policy_links — the member-token SITs for a member AccessPolicy change.
     A diff that changes the SIT config named by `--config` is said; the nightly full gate runs the whole suite on it."""
     if diff is None or diff.paths is None or not diff.base:
         return None, f"the branch's diff is unknown ({diff.error if diff else 'not computed'})"
@@ -2808,10 +2810,14 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     chosen = set(affected) | set(touched) | {f for f in core if f in suite}
     extra, extra_said = _sit_related_extra(repo_path, changed, suite, chosen)   # (d) [SIT-DATA-MAP-1]
     chosen |= extra
+    links, links_said = _helper_links(repo_path, plan.files, suite, changed, chosen, "SIT", "; ")   # (e)
+    chosen |= links
+    policy, policy_said = _sit_policy_links(repo_path, plan.files, changed, chosen)   # (f) [GATE-RELATED-LINKS-1]
+    chosen |= policy
     files = [f for f in plan.files if f in chosen]
     return files, (f"{len(affected)} directly import a changed {'/'.join(SIT_DIRECT_ROOTS)} file (one hop), "
                    f"{len(touched)} changed by the branch, "
-                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + cfg_said)
+                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + links_said + policy_said + cfg_said)
 
 
 # ── [ORCH-SIT-ENUM-PARALLEL-1] 1a · the SIT enumeration beside the build (D-S7CORE33-36 fix #4) ──────────────────
@@ -5485,11 +5491,123 @@ def _unit_related_files(repo_path: Path, list_cmd: str, diff: "BranchDiff") -> t
     chosen |= wider
     extra, extra_said = _unit_related_extra(repo_path, changed, member, chosen)   # [ORCH-PREFLIGHT-READMAP-1]
     chosen |= extra
+    links, links_said = _helper_links(repo_path, suite, member, changed, chosen, "Unit")   # [GATE-RELATED-LINKS-1] (a)
+    chosen |= links
     always, always_said = _unit_always(member, chosen) if _source_paths(changed) else (set(), "")
     chosen |= always
     files = tuple(f for f in suite if f in chosen)
     return files, len(suite), (f"{len(direct)} directly import a changed file (one hop), {len(changed & member)} "
-                               f"changed by the branch" + wider_said + extra_said + always_said)
+                               f"changed by the branch" + wider_said + extra_said + links_said + always_said)
+
+
+# ── [GATE-RELATED-LINKS-1] the merged route's gate reaches what it can break (weekly retro 12-04 → 12-11 §6 fix 3) ──
+# (a) E-5 as code (d3r → rd1 / zlc1, 0.7 h): a test that imports the same mock / fixture / seed helper as a test the
+#     branch changes — or a helper the branch changes — joins the leg's related set. repos.yaml `related_helper_links:
+#     {globs: [helper globs], max_files: N}`: a helper is a file a changed test imports directly (relative specifiers,
+#     the one-hop resolver) or a changed file, matching a glob, that is not itself in the leg's suite. A helper imported
+#     by more than max_files (default 40) suite files is too common to be a link (e.g. the SIT harness): not added, said.
+# (b) -17 (b) as code (the 1300 family, 3.2 h): a diff touching a member AccessPolicy path runs the member-token SITs.
+#     repos.yaml `sit_member_policy_links: {when: [globs], markers: [text]}`: a changed path matching `when` adds every
+#     SIT file whose text holds a marker (the member SIT views, the live `Spectricom Member` policy).
+# Absent ⇒ the set as before. A malformed value or a failed read is one warning and nothing added. ORCH_HELPER_LINKS=off
+# turns (a) off; ORCH_POLICY_LINKS=off turns (b) off. Only ever adds files (RA-3).
+RELATED_HELPER_LINKS_KEY = "related_helper_links"
+RELATED_HELPER_LINKS_VAR = "ORCH_HELPER_LINKS"
+_HELPER_LINKS_MAX_DEFAULT = 40
+SIT_MEMBER_POLICY_LINKS_KEY = "sit_member_policy_links"
+SIT_MEMBER_POLICY_LINKS_VAR = "ORCH_POLICY_LINKS"
+
+
+def _helper_links_cfg() -> Optional[tuple]:
+    """(globs, max_files) from repos.yaml related_helper_links; None when absent, off or malformed (warned)."""
+    raw = ACTIVE_REPO_CONFIG.get(RELATED_HELPER_LINKS_KEY)
+    if raw is None or os.environ.get(RELATED_HELPER_LINKS_VAR, "").strip().lower() == "off":
+        return None
+    mx = raw.get("max_files") if isinstance(raw, dict) else None
+    ok = (isinstance(raw, dict) and set(raw) <= {"globs", "max_files"} and isinstance(raw.get("globs"), list)
+          and raw["globs"] and all(isinstance(g, str) and g.strip() for g in raw["globs"])
+          and (mx is None or (isinstance(mx, int) and not isinstance(mx, bool) and mx > 0)))
+    if not ok:
+        log.warning(f"⚠️  Gate: repos.yaml {RELATED_HELPER_LINKS_KEY} is malformed ({{globs: [helper globs], max_files: "
+                    f"N}} expected; got {str(raw)[:120]!r}) — ignored; the related set is as before")
+        return None
+    return [g.strip() for g in raw["globs"]], (mx or _HELPER_LINKS_MAX_DEFAULT)
+
+
+def _helper_links(repo_path: Path, files, member: set, changed: set, chosen: set, leg: str, sep: str = ", ") -> tuple:
+    """(a) (the suite files not yet chosen that import a helper a changed test imports or the branch changes, how
+    said). Never raises: a failure is one warning and nothing added."""
+    cfg = _helper_links_cfg()
+    if cfg is None:
+        return set(), ""
+    globs, cap = cfg
+    try:
+        files = [f for f in files if f in member]
+        helpers = set()
+        for t in (f for f in files if f in changed):
+            helpers |= {h for h in _direct_imports(repo_path, t, frozenset(changed))
+                        if h not in member and any(_unit_trigger_hit(h, g) for g in globs)}
+        helpers |= {p for p in changed if p not in member and any(_unit_trigger_hit(p, g) for g in globs)}
+        if not helpers:
+            return set(), ""
+        hs = frozenset(helpers)
+        users = {h: set() for h in helpers}
+        for f in files:
+            for h in _direct_imports(repo_path, f, hs) & hs:
+                users[h].add(f)
+        added, common = set(), []
+        for h in sorted(helpers):
+            if len(users[h]) > cap:
+                common.append(f"{h} ({len(users[h])})")
+                log.info(f"🎯 {leg} gate: helper {h} not linked — imported by {len(users[h])} suite files > "
+                         f"{RELATED_HELPER_LINKS_KEY}.max_files {cap}; too common to be a link")
+                continue
+            added |= users[h]
+        added -= chosen
+        return added, (f"{sep}+ {len(added)} sharing a mock / fixture helper with the change ({RELATED_HELPER_LINKS_KEY}: "
+                       f"{len(helpers)} helper(s)" + (f"; {len(common)} too common (> {cap}): {', '.join(common[:2])}"
+                                                      + (" …" if len(common) > 2 else "") if common else "") + ")")
+    except Exception as e:   # a link never breaks the gate: the set as before
+        log.warning(f"⚠️  {leg} gate: {RELATED_HELPER_LINKS_KEY} not applied ({type(e).__name__}: {e}) — the related "
+                    f"set is as before")
+        return set(), ""
+
+
+def _sit_policy_links(repo_path: Path, files, changed: set, chosen: set) -> tuple:
+    """(b) (the SIT files not yet chosen that hold a member-token marker, when the diff touches a member AccessPolicy
+    path; how said). Never raises: a failure is one warning and nothing added."""
+    raw = ACTIVE_REPO_CONFIG.get(SIT_MEMBER_POLICY_LINKS_KEY)
+    if raw is None or os.environ.get(SIT_MEMBER_POLICY_LINKS_VAR, "").strip().lower() == "off":
+        return set(), ""
+    ok = (isinstance(raw, dict) and set(raw) == {"when", "markers"}
+          and all(isinstance(raw[k], list) and raw[k] and all(isinstance(x, str) and x.strip() for x in raw[k])
+                  for k in ("when", "markers")))
+    if not ok:
+        log.warning(f"⚠️  SIT gate: repos.yaml {SIT_MEMBER_POLICY_LINKS_KEY} is malformed ({{when: [globs], markers: "
+                    f"[text]}} expected; got {str(raw)[:120]!r}) — ignored; the related set is as before")
+        return set(), ""
+    try:
+        hit = sorted(p for p in changed if any(_unit_trigger_hit(p, g.strip()) for g in raw["when"]))
+        if not hit:
+            return set(), ""
+        markers = [m for m in raw["markers"] if m.strip()]
+        added = set()
+        for f in files:
+            if f in chosen:
+                continue
+            try:
+                text = (repo_path / f).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(m in text for m in markers):
+                added.add(f)
+        return added, (f"; + {len(added)} member-token SIT(s) for a member AccessPolicy change "
+                       f"({SIT_MEMBER_POLICY_LINKS_KEY}: touched {hit[0]}" + (f" +{len(hit) - 1} more" if len(hit) > 1
+                                                                              else "") + ")")
+    except Exception as e:
+        log.warning(f"⚠️  SIT gate: {SIT_MEMBER_POLICY_LINKS_KEY} not applied ({type(e).__name__}: {e}) — the related "
+                    f"set is as before")
+        return set(), ""
 
 
 # ── [ORCH-ROUTE-TIME-1] T-2 · the source scanners every related-only run carries (Kanban 698) ────────────────────────

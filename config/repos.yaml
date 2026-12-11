@@ -383,6 +383,23 @@ repos:
     # (`3` would add +299…+854 files). Selection ~1.5 s per route.
     unit_related_hops: 2
     unit_related_literals: true
+    # GATE-RELATED-LINKS-1 (a) (weekly retro 12-04→12-11 §6 fix 3, E-5 as code; George 2026-12-11 "agree with recom",
+    # RA-3): a test importing the same mock / fixture / seed helper as a test the branch changes (or a helper the branch
+    # changes) joins the unit and SIT related sets; a helper imported by more than max_files suite files is too common
+    # to be a link (the SIT harness) — said, not added. ORCH_HELPER_LINKS=off turns it off.
+    related_helper_links:
+      globs: ["**/__mocks__/**", "**/__fixtures__/**", "**/fixtures/**", "*fixture*", "*mock*", "*harness*",
+              "*seed*", "test-utils*", "**/testing/**", "*sit-views*"]
+      max_files: 40
+    # GATE-RELATED-LINKS-1 (b) (-17 (b) as code; the 1300 family, 3.2 h): a route touching a member AccessPolicy path
+    # runs the member-token SITs — every SIT file that holds a marker. ORCH_POLICY_LINKS=off turns it off.
+    sit_member_policy_links:
+      when: ["src/lib/release/member-access-policy.ts", "scripts/ensure-member-access-policy.ts",
+             "scripts/dev-setup/seed-policy-canary.ts", "*member-access-policy*", "*member*policy*.json"]
+      markers: ["member-sit-views", "Spectricom Member"]
+    # PREFIRE-PIN-GREP-1 (weekly retro 12-04→12-11 §6 fix 2; rule #8's grep half as code): at enqueue prefire greps the
+    # test files under these folders at main for what the brief's patch changes; each hit is named under RULE #8.
+    pin_grep_roots: ["src", "server", "scripts", "sit"]
 
   orchestrator:
     # AUTO-PUSH-AFTER-MERGE-1 (H-1; George 2026-12-10 23:49 ET "h1,4 ok"): the daemon pushes the merge target
@@ -406,6 +423,8 @@ repos:
     # agrees / matches line carries both numbers — or prefire refuses it (CLAIM ❌).
     metric_paths: ["scripts/opx5.py"]
     test_cmd: "pytest -q tests/"
+    # PREFIRE-PIN-GREP-1: the test files prefire greps at enqueue for what a brief's patch changes.
+    pin_grep_roots: ["tests"]
     # ORCH-LEAN-GATE-1 (D-S7CORE54-77): the build leg compiles; the suite runs ONCE per route, as the unit leg
     # (its test command) — it ran twice before (build 112 s + unit 108 s, route 000000697). AC-ORCH1-09 still gates the lane.
     build_gate_cmd: "python3 -m py_compile orchestrator.py queue_daemon.py prefire.py admission.py canon_assert.py executor_auth.py"
