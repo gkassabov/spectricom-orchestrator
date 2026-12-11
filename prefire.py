@@ -1984,6 +1984,108 @@ def live_run_summary(filepath: Path) -> Optional[str]:
         ", ".join(hits[:3]) + (" …" if len(hits) > 3 else ""))
 
 
+# ── CLAIM: a metric route pastes the prior hand count; an "agrees" / "matches" claim pastes both numbers ──────────
+# [LANE-CLAIM-VERIFY-1] (Kanban 1428; retro S7-CORE-78 fix 6, LESSONS L-764; George 2026-12-10 15:55 ET "G1-5 Aligned",
+# G-1): 1379's opx5.py handback said "hand count agrees" — the script gave CFR 0/34 against the hand 2/31; merged
+# 0ae961f before anyone compared, fix 1381. (a) A brief whose ALLOWED FILES name a path its repo's `metric_paths`
+# (config/repos.yaml) names carries a '## HAND COUNT (pasted)' block outside a code fence: a `Source:` line (the prior
+# EOS hand count it is held to) and at least one line naming the hand count with two numbers on it (the script's and
+# the hand's). (b) In that block and in every '## DRY RUN (pasted)' block of such a brief, a line that says agrees /
+# matches / reconciles / same as carries at least two numbers. Judged beside DRY — PREFIRE_DRYRUN=off skips it too;
+# PREFIRE_CLAIM=off alone skips only it. A repo with no `metric_paths` is not judged; test files never count.
+CLAIM_ENV = "PREFIRE_CLAIM"
+CLAIM_PATHS_KEY = "metric_paths"
+CLAIM_RULING = "LANE-CLAIM-VERIFY-1, L-764, George 2026-12-10 15:55 ET G-1"
+_HAND_HEADING = re.compile(r'^##[ \t]+HAND COUNT \(pasted\)[ \t]*$')
+_HAND_SOURCE = re.compile(r'^\s*(?:[-*]\s*)?\**Source\**[ \t]*:\**[ \t]*\S', re.IGNORECASE)
+_HAND_WORD = re.compile(r'\bhand\b', re.IGNORECASE)
+_AGREE_CLAIM = re.compile(r'\b(?:agrees?|agreed|matches|matched|matching|reconciles|reconciled|same as|identical to)\b',
+                          re.IGNORECASE)
+_NUMBER = re.compile(r'(?<![\w.-])\d+(?:[.,:/]\d+)*%?(?![\w-])')     # not inside a sha, an id or S7-CORE-77
+
+
+def claim_off() -> bool:
+    """PREFIRE_CLAIM=off (any case) — CLAIM's own kill switch."""
+    return os.environ.get(CLAIM_ENV, "").strip().lower() == "off"
+
+
+def metric_path_hits(filepath: Path) -> list[str]:
+    """The ALLOWED paths of the brief that a `metric_paths` glob of its repo names (test files never); [] when the repo
+    declares none, the brief names no repo or has no ALLOWED FILES list."""
+    globs = _repo_entry(queue_header(filepath).get("repo")).get(CLAIM_PATHS_KEY) or []
+    globs = [globs] if isinstance(globs, str) else globs
+    if not isinstance(globs, list):
+        return []
+    globs = [str(g).strip() for g in globs if isinstance(g, str) and g.strip()]
+    return [p for p in (allowed_paths(filepath) or []) if not is_test_path(p) and any(path_matches(p, g) for g in globs)]
+
+
+def _blocks(text: str, heading: re.Pattern) -> list[list[tuple[int, str]]]:
+    """Every block under `heading` outside a code fence: its lines, (number, text), heading excluded."""
+    blocks: list[list[tuple[int, str]]] = []
+    cur: Optional[list[tuple[int, str]]] = None
+    for n, raw in _unfenced(text):
+        if heading.match(raw):
+            cur = []
+            blocks.append(cur)
+            continue
+        if cur is not None and _SECTION_END.match(raw):
+            cur = None
+        if cur is not None:
+            cur.append((n, raw))
+    return blocks
+
+
+def numbers_on(line: str) -> list[str]:
+    """The numbers a line states (counts, ratios such as 2/31, times such as 4:19:00, percentages); a hex sha or a
+    word with digits in it is not a number."""
+    return _NUMBER.findall(line)
+
+
+def claim_problems(filepath: Path) -> list[str]:
+    """CLAIM. [] when the brief changes no metric path, or its '## HAND COUNT (pasted)' block names a Source and the
+    hand count with both numbers, and every agrees / matches line in it and in its DRY RUN carries two numbers; else
+    one 'CLAIM ❌ …' refusal per fault."""
+    if claim_off():
+        return []
+    hits = metric_path_hits(filepath)
+    if not hits:
+        return []
+    said = ", ".join(hits[:4]) + (" …" if len(hits) > 4 else "")
+    text = _read(filepath)
+    hand = [l for b in _blocks(text, _HAND_HEADING) for l in b]
+    if not hand:
+        return ["CLAIM ❌ HAND COUNT — the brief changes %s (a `%s` path of its repo): a metric route pastes the prior "
+                "EOS hand count it is held to under '## HAND COUNT (pasted)', outside a code fence: a `Source:` line "
+                "and the script's and the hand's numbers side by side (%s)" % (said, CLAIM_PATHS_KEY, CLAIM_RULING)]
+    out: list[str] = []
+    if not any(_HAND_SOURCE.match(l) for _, l in hand):
+        out.append("CLAIM ❌ HAND COUNT — no `Source:` line: name the prior EOS hand count (the retrospective or EOS "
+                   "facts file) the script is held to for %s (%s)" % (said, CLAIM_RULING))
+    if not any(_HAND_WORD.search(l) and len(numbers_on(l)) >= 2 for _, l in hand if not _HAND_SOURCE.match(l)):
+        out.append("CLAIM ❌ HAND COUNT — no line names the hand count with two numbers on it (the script's and the "
+                   "hand's, e.g. 'CFR script 2/31 · hand 2/31') (%s)" % CLAIM_RULING)
+    dry = [l for b in dry_run_blocks(text) for l in b]
+    for n, l in hand + dry:
+        if _AGREE_CLAIM.search(l) and len(numbers_on(l)) < 2:
+            out.append("CLAIM ❌ line %d says %r without both numbers: paste the two values it compares on the same "
+                       "line (%s)" % (n, _AGREE_CLAIM.search(l).group(0), CLAIM_RULING))
+    return out
+
+
+def claim_summary(filepath: Path) -> Optional[str]:
+    """The pass line's detail, or None when CLAIM does not apply to the brief."""
+    if claim_off():
+        return None
+    hits = metric_path_hits(filepath)
+    if not hits:
+        return None
+    hand = [l for b in _blocks(_read(filepath), _HAND_HEADING) for l in b]
+    src = next((l.split(":", 1)[1].strip(" *`") for _, l in hand if _HAND_SOURCE.match(l)), "?")
+    return "'## HAND COUNT (pasted)' at line %d — source %s; metric path(s) %s" % (
+        hand[0][0] - 1 if hand else 0, src[:60], ", ".join(hits[:3]) + (" …" if len(hits) > 3 else ""))
+
+
 def verify_report_problems(report: Path) -> list[str]:
     """VERIFY. [] when the verifier's report makes no test-outcome claim it did not run; else 'VERIFY ❌ …' lines.
     A claim — holds / unchanged / keep-green / green on a line that names a test file — needs a run result (exit code
@@ -2138,15 +2240,67 @@ _ANY_HEADING = re.compile(r'^## ')
 _HANDBACK_REF = re.compile(r'briefs/([A-Za-z0-9._-]+?)\.handback\.md')
 
 
+# ── TIER: the queue's fire order by a declared tier, not by leading zeros alone (STEM-TIER-ORDER-1) ───────────────
+# [STEM-TIER-ORDER-1] (Kanban 1429; retro S7-CORE-78 fix 7, LESSONS L-765; George 2026-12-10 15:55 ET "G1-5 Aligned",
+# G-1): the queue fired in file-name order, so a tier lived only in a stem's leading zeros — 12-09 the L stems
+# "0000l…" / "0000h…" sorted after ORCH "00000…" and L priority was lost until 6-zero stems (up to 0.5 h). A brief may
+# now declare `tier=<T>` on its `#!queue` header; the daemon fires by (tier rank, file name). A brief without one keeps
+# its stem's tier (7 zeros SAFETY … 2 zeros O; fewer: after every tier), so today's order is unchanged. The SAFETY
+# stop-on-failure stays keyed to the 7-zero stem (D-S7CORE54-74): `tier=SAFETY` needs that stem (QHDR refuses it
+# otherwise). One reader: queue_daemon._scan_queue sorts with queue_order_key.
+QUEUE_TIER_RANK = {"SAFETY": 0, "L": 1, "HRT": 1, "ORCH": 2, "PP": 3, "S": 4, "O": 5}
+QUEUE_TIER_UNRANKED = 6
+STEM_ZERO_RANK = {6: 1, 5: 2, 4: 3, 3: 4, 2: 5}          # 7 or more zeros: SAFETY (0)
+TIER_RULING = "STEM-TIER-ORDER-1, L-765, George 2026-12-10 15:55 ET G-1"
+
+
+def stem_zeros(filepath) -> int:
+    name = Path(filepath).name
+    return len(name) - len(name.lstrip("0"))
+
+
+def queue_tier(filepath) -> tuple[int, str]:
+    """(rank, why): the declared `tier=` when it names a queue tier, else the stem's leading zeros. Lower fires first."""
+    declared = (queue_header(Path(filepath)).get("tier") or "").strip().upper()
+    if declared in QUEUE_TIER_RANK:
+        return QUEUE_TIER_RANK[declared], "tier=" + declared
+    zeros = stem_zeros(filepath)
+    return (0 if zeros >= 7 else STEM_ZERO_RANK.get(zeros, QUEUE_TIER_UNRANKED)), "stem %d zero(s)" % zeros
+
+
+def queue_order_key(filepath) -> tuple[int, str]:
+    """The daemon's fire-order key: (tier rank, file name)."""
+    return queue_tier(filepath)[0], Path(filepath).name
+
+
+def queue_tier_problems(filepath: Path) -> list[str]:
+    """QHDR tier. [] when the header names no `tier=`, or a queue tier the stem agrees with on SAFETY."""
+    raw = queue_header(filepath).get("tier")
+    if raw is None:
+        return []
+    tier = raw.strip().upper()
+    if tier not in QUEUE_TIER_RANK:
+        return ["QHDR ❌ `tier=%s` on the `#!queue` header is not a queue tier (%s) — the daemon would order the brief "
+                "by its stem's zeros instead (%s)" % (raw, " | ".join(QUEUE_TIER_RANK), TIER_RULING)]
+    if tier == "SAFETY" and stem_zeros(filepath) != 7:
+        return ["QHDR ❌ `tier=SAFETY` needs the 7-zero stem: the daemon's SAFETY stop-on-failure reads the stem "
+                "(D-S7CORE54-74), so the declared tier and the failure path would disagree (%s)" % TIER_RULING]
+    if tier != "SAFETY" and stem_zeros(filepath) == 7:
+        return ["QHDR ❌ `tier=%s` on a 7-zero (SAFETY) stem: the daemon would stop the queue on its failure as SAFETY "
+                "while ordering it as %s — rename the stem or declare tier=SAFETY (%s)" % (raw, tier, TIER_RULING)]
+    return []
+
+
 def queue_header_problems(filepath: Path) -> list[str]:
-    """QHDR. One refusal when line 1 is not `#!queue …` naming `repo=` (the daemon's own NO_REPO_REFUSAL at fire)."""
+    """QHDR. One refusal when line 1 is not `#!queue …` naming `repo=` (the daemon's own NO_REPO_REFUSAL at fire), or
+    names a `tier=` the queue does not know (STEM-TIER-ORDER-1)."""
     first = _read(filepath).split("\n", 1)[0]
     if not first.startswith("#!queue"):
         return ["QHDR ❌ line 1 is not the `#!queue … repo=` header (a comment or blank line above it hides it from the "
                 "daemon, which refuses the brief at fire: 950r2, L-535)"]
     if not queue_header(filepath).get("repo"):
         return ["QHDR ❌ the `#!queue` header on line 1 names no `repo=`"]
-    return []
+    return queue_tier_problems(filepath)
 
 
 def handback_names_ok(stem: str) -> tuple[str, ...]:
@@ -2185,7 +2339,8 @@ def enqueue_problems(filepath: Path, config: Optional[Path] = None) -> list[str]
     "or that is being enqueued"), switched by `config` (the daemon's config/repos.yaml) — [] from DRY when it is not on
     (dryrun_on). LIVE (SCRIPT-LIVE-PROBE-1) is judged beside DRY."""
     shape = queue_header_problems(filepath) + handback_name_problems(filepath)
-    return shape + (dry_run_problems(filepath) + live_run_problems(filepath) if dryrun_on(config) else [])
+    return shape + (dry_run_problems(filepath) + live_run_problems(filepath) + claim_problems(filepath)
+                    if dryrun_on(config) else [])                       # CLAIM [LANE-CLAIM-VERIFY-1] beside LIVE
 
 
 # ── HDR: a header line its reader cannot see (ORCH-PREFIRE-PARSE-HAZARDS-1 (iv)) ──────────────────────────────────
@@ -2392,6 +2547,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     elif dryrun_on():
         failures += dry_run_problems(filepath)                          # DRY [ORCH-PREFIRE-DRYRUN-GATE-1]
         failures += live_run_problems(filepath)                         # LIVE [SCRIPT-LIVE-PROBE-1]
+        failures += claim_problems(filepath)                            # CLAIM [LANE-CLAIM-VERIFY-1]
 
     line = _runtime_line(filepath)
     estimate = parse_declared_estimate(filepath)
@@ -2598,6 +2754,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
             live = live_run_summary(filepath)                           # [SCRIPT-LIVE-PROBE-1]
             if live:
                 print("  LIVE ✅ %s" % live)
+            claim = claim_summary(filepath)                             # [LANE-CLAIM-VERIFY-1]
+            if claim:
+                print("  CLAIM ✅ %s" % claim)
             print("  %s" % verify_line(filepath))                    # [LANE-HEAVY-LEG-GUARD-1] L-561
             print("  INPUTS ✅ %s" % named_inputs_summary(filepath))
         med = med_dosage_summary(filepath)                              # [MED-DOSAGE-TRUTH-1]

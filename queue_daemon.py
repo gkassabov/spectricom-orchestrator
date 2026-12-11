@@ -1748,9 +1748,12 @@ class QueueDaemon:
             pass
 
     def _scan_queue(self):
+        """The queued briefs in fire order. [STEM-TIER-ORDER-1] (Kanban 1429): by tier first — a `tier=` on the brief's
+        `#!queue` header when it names a queue tier, else the tier its stem's leading zeros give (the old order) —
+        then by file name (prefire.queue_order_key, one reader for the daemon and prefire)."""
         if not QUEUE_DIR.exists():
             return []
-        return sorted(f for f in QUEUE_DIR.glob("*.md") if f.is_file())
+        return sorted((f for f in QUEUE_DIR.glob("*.md") if f.is_file()), key=prefire.queue_order_key)
 
     def get_status(self):
         with self.lock:

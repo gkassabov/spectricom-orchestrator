@@ -381,6 +381,10 @@ repos:
     # flow) carries a '## LIVE RUN (pasted)' block — one live run on its target — or prefire refuses it (LIVE ❌).
     live_probe_paths: ["scripts/pilot_t1.py", "scripts/pilot_t1_driver.mjs", "scripts/pilot_t1_notes.txt",
                        "scripts/pilot_refresh.py", "scripts/owner_flow.sh"]
+    # LANE-CLAIM-VERIFY-1 (Kanban 1428; L-764; George 2026-12-10 15:55 ET G-1): a brief whose ALLOWED FILES name one
+    # of these (the OPX-5 pipeline metrics) pastes the prior EOS hand count under '## HAND COUNT (pasted)', and every
+    # agrees / matches line carries both numbers — or prefire refuses it (CLAIM ❌).
+    metric_paths: ["scripts/opx5.py"]
     test_cmd: "pytest -q tests/"
     # ORCH-LEAN-GATE-1 (D-S7CORE54-77): the build leg compiles; the suite runs ONCE per route, as the unit leg
     # (its test command) — it ran twice before (build 112 s + unit 108 s, route 000000697). AC-ORCH1-09 still gates the lane.
