@@ -23,7 +23,10 @@ Can also run standalone for testing:
                                        # George lifts is refused to every resume form (ORCH-RESUME-GUARD-1)
   python3 queue_daemon.py owner-resume --reason <paused_reason> --by George --words "<his words>"   # lifts the
                                        # George-only pause it names, exactly; who and his words go to the daemon log
-                                       # and queue-state.json `owner_resumes` (ORCH-RESUME-GUARD-1)
+                                       # and queue-state.json `owner_resumes` (ORCH-RESUME-GUARD-1); recheck-red: is
+                                       # lifted by `resume` again (RECHECK-RED-RESUME-1, E-5)
+  python3 queue_daemon.py depth [--json]   # QUEUE-DEPTH-2: queued briefs not firing; exit 1 when below the floor
+                                           # (2, ORCH_QUEUE_DEPTH_MIN) — the authoring spawner's signal; read-only
   python3 queue_daemon.py config <key> <value>   # max_consecutive | cooldown_seconds | stop_on_failure,
                                                  # no daemon running; anything else is refused, exit 1
   python3 queue_daemon.py check        # boot assert B6: queued briefs whose route already merged
@@ -239,9 +242,13 @@ def accept_main(repo_name: str, reason: str) -> tuple[int, str]:
 # executor-auth: ("only George can fix it", ORCH-EXECUTOR-AUTH-PROBE-1 — so the resume after each re-login moves to
 # owner-resume). Every other pause — operator, start:, max-consecutive:, stop-on-failure: of a non-SAFETY brief,
 # red-on-main:, refused-unmovable:, executor-check:, a dead route's start: hold — is lifted by `resume` as before.
+# [RECHECK-RED-RESUME-1] E-5, George 2026-12-10 21:54 ET "e1-6 : ALIGN" (D-S7CORE79-09; supersedes, for recheck-red:
+# only, the "and a red re-check" clause above, which stays as written): a red automatic re-check is Gemma's to lift
+# again with a plain `resume` after she confirms the red mechanical / flaky (D-S7CORE53-08) — the pre-1415 behaviour.
+# recheck-red: leaves OWNER_STOP_PREFIXES; two-product-reds:, safety-red:, a SAFETY-tier stop-on-failure: and
+# executor-auth: stay George-only via owner-resume. Its pause notice names `resume --reason recheck-red:…` again.
 OWNER_STOP_RULE = "ORCH-RESUME-GUARD-1 (RA-3)"
 OWNER_STOP_PREFIXES = (("two-product-reds:", "two product reds in a row (SD-2)"),
-                       ("recheck-red:", "a red re-check (SD-2)"),
                        ("safety-red:", "a SAFETY-tier red (D-S7CORE55-50)"),
                        ("executor-auth:", "the executor's login (only George can fix it)"))
 OWNER_SAFETY_STOP_PREFIX = "stop-on-failure:"   # … a George stop when the brief it names is SAFETY tier
@@ -629,6 +636,42 @@ def status_line(st: dict) -> str:
     waiting = f" | waiting: {st['waiting']}" if st.get("waiting") and st.get("daemon_status") == "running" else ""
     return (f"daemon_status={st.get('daemon_status') or '-'} paused_reason={st.get('paused_reason') or '-'} "
             f"paused_at={st.get('paused_at') or '-'} | {who} | updated_at={st.get('updated_at') or '-'}{waiting}")
+
+
+# [QUEUE-DEPTH-2] retro S7-CORE-78 fix 4 / What did not work 4 (George 2026-12-10 15:55 ET "G1-5 Aligned", G-1;
+# first slice): authoring lanes were spawned when the queue was EMPTY, so the next bundle landed after the queue had
+# drained (12-09: 252 min over 10 gaps of > 10 min, 08:57 → 23:10). The signal the spawner reads instead: the queue's
+# depth — briefs queued in queue/*.md that are not the one firing (queue/held/**, failed/, done/ not counted) — and
+# whether it is below the floor (2; ORCH_QUEUE_DEPTH_MIN=<n> moves it). `queue_daemon.py depth` prints one line and
+# exits 1 when low (0 otherwise); `status --json` carries `queue_depth`. Read-only: nothing is moved, fired or paused;
+# status line 1 is unchanged. Spawning the lane on exit 1 is Gemma's tick (the follow-on half of the row).
+QUEUE_DEPTH_ENV = "ORCH_QUEUE_DEPTH_MIN"
+QUEUE_DEPTH_MIN = 2
+
+
+def queue_depth_min() -> int:
+    """[QUEUE-DEPTH-2] the floor: ORCH_QUEUE_DEPTH_MIN when it is a whole number ≥ 0, else 2."""
+    raw = os.environ.get(QUEUE_DEPTH_ENV, "").strip()
+    return int(raw) if raw.isdigit() else QUEUE_DEPTH_MIN
+
+
+def queue_depth(st: dict) -> dict:
+    """[QUEUE-DEPTH-2] {queued, briefs, firing, min, low} from queue/*.md and the persisted current_batch."""
+    cb = st.get("current_batch") if isinstance(st, dict) else None
+    cur = cb.get("file") if isinstance(cb, dict) else None
+    files = sorted(f.name for f in QUEUE_DIR.glob("*.md") if f.is_file()) if QUEUE_DIR.is_dir() else []
+    waiting = [f for f in files if f != cur]
+    floor = queue_depth_min()
+    return {"queued": len(waiting), "briefs": waiting, "firing": cur if cur in files else None,
+            "min": floor, "low": len(waiting) < floor}
+
+
+def queue_depth_line(dp: dict) -> str:
+    """[QUEUE-DEPTH-2] the one line `depth` prints."""
+    head = f"queue depth {dp['queued']} (queued, not firing" + (f"; firing {dp['firing']}" if dp["firing"] else "") + ")"
+    if dp["low"]:
+        return f"📉 {head} < {dp['min']} — author the next bundle now (QUEUE-DEPTH-2)"
+    return f"✅ {head} ≥ {dp['min']}"
 
 
 # [ORCH-DEPENDS-ON-1] D4 · F-289: a brief whose unmet dependency the queue can no longer merge — in failed/, held/,
@@ -3304,6 +3347,13 @@ def main(argv: list) -> int:
         rc, msg = request_control("owner-resume", reason=reason, owner={"by": by, "words": words})
         print(msg)
         return rc
+    if cmd == "depth":                        # [QUEUE-DEPTH-2] read-only; exit 1 when below the floor
+        if argv[1:] not in ([], ["--json"]):
+            print("Usage: python3 queue_daemon.py depth [--json]", file=sys.stderr)
+            return 2
+        dp = queue_depth(read_persisted_state())
+        print(json.dumps(dp, indent=2) if argv[1:] else queue_depth_line(dp))
+        return 1 if dp["low"] else 0
     d = QueueDaemon()
     if cmd == "enqueue" and len(argv) > 1:
         r = d.enqueue(argv[1])
@@ -3342,6 +3392,7 @@ def main(argv: list) -> int:
         r["full_gate"] = summary
         r["stop_marker"] = stops   # [TICK-STOP-MARKER-1] [] when none
         r["executor_auth_alert"] = alert   # [EXECUTOR-AUTH-WATCH-1] None when none
+        r["queue_depth"] = queue_depth(st)   # [QUEUE-DEPTH-2] queued briefs not firing, and whether below the floor
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])

@@ -28,11 +28,14 @@ from tests.test_control_scope import Daemon
 RULE = "ORCH-RESUME-GUARD-1 (RA-3)"
 AUTH = ("executor-auth:0000pr-x.md — Toni's login has expired or been refused; only George can fix it: run claude, "
         "then /login, then resume")
-GEORGE_STOPS = ["two-product-reds:701-a.md,702-b.md", "recheck-red:701-a-recheck.md", "safety-red:0000000729-s.md",
+# [RECHECK-RED-RESUME-1] E-5 (George 2026-12-10 21:54 ET "e1-6 : ALIGN", D-S7CORE79-09): recheck-red: moved from
+# GEORGE_STOPS to LIFTABLE — Gemma lifts it again with a plain `resume` (D-S7CORE53-08).
+GEORGE_STOPS = ["two-product-reds:701-a.md,702-b.md", "safety-red:0000000729-s.md",
                 "safety-red:demotion-self-merge:clinical-mp:c1a435c7ab12", AUTH,
                 "stop-on-failure:0000000sf2-item9-safety-fallback-owner-1.md"]
 LIFTABLE = ["operator", "start:queue-non-empty", "stop-on-failure:791-a.md", "red-on-main:1288r-l-omega3-partner-1.md",
-            "refused-unmovable:x.md", "executor-check:x.md", "stop-on-failure:00000000x-eight-zeros.md"]
+            "refused-unmovable:x.md", "executor-check:x.md", "stop-on-failure:00000000x-eight-zeros.md",
+            "recheck-red:701-a-recheck.md"]
 WORDS = "resume yes FUCKING YES"
 
 
@@ -133,7 +136,7 @@ def test_O1_main_owner_resume_carries_reason_by_and_words(daemon, monkeypatch):
 
 
 def test_O1_the_record_survives_a_restart_and_is_daemon_owned(daemon):
-    d = _paused(daemon, "recheck-red:701-a-recheck.md")
+    d = _paused(daemon, "two-product-reds:701-a.md,702-b.md")   # [RECHECK-RED-RESUME-1] was recheck-red: (E-5)
     _write(action="owner-resume", reason=d.paused_reason, by="George", words=WORDS)
     d._poll_control()
     assert "owner_resumes" in queue_daemon.DAEMON_OWNED_KEYS
@@ -233,8 +236,8 @@ def test_N2_other_notices_are_unchanged(pause):
 
 def test_S1_the_rule_names_its_classes():
     assert queue_daemon.OWNER_STOP_RULE == RULE
-    assert [p for p, _ in queue_daemon.OWNER_STOP_PREFIXES] == ["two-product-reds:", "recheck-red:", "safety-red:",
-                                                                "executor-auth:"]
+    assert [p for p, _ in queue_daemon.OWNER_STOP_PREFIXES] == ["two-product-reds:", "safety-red:",
+                                                                "executor-auth:"]   # [RECHECK-RED-RESUME-1] E-5
     assert queue_daemon.owner_stop("stop-on-failure:0000000sf2-x.md") == "a SAFETY-tier red (D-S7CORE55-50)"
     assert queue_daemon.owner_stop("stop-on-failure:000000nd1-x.md") is None       # L/HRT tier, 6 zeros
     assert [p for p in LIFTABLE if queue_daemon.owner_stop(p)] == []

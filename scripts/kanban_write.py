@@ -15,6 +15,9 @@ two first lines stay as they are). Every other row is untouched.
   python3 scripts/kanban_write.py mint --row-file F [--row-file F …] --by "<who>" [--expect N]
       each file holds one row whose first cell is NEW (`| NEW | `NAME` (…) | … | READY (…) | … |`); the rows get the
       numbers after the board's highest, in order (--expect: the first must be N). State must start READY (rule #10).
+  python3 scripts/kanban_write.py mint --state backlog --row-file F [--row-file F …] --by "<who>" [--expect N]
+      [KANBAN-BACKLOG-MINT-1] the same, for backlog rows: each State must start with lower-case `backlog` (never
+      READY); prefire A1 and the auto-close never read such a row as fire-able or closable.
   python3 scripts/kanban_write.py close --row N [--row N …] --sha SHA --route STEM --by "<who>"
       State of each READY row → "merged `<sha8>` (auto-close <time> by <who>; route <stem>; …) · was READY" — lower
       case (kanban_row refuses upper-case MERGED in State; prefire A1 reads any State not starting READY as not READY).
@@ -152,8 +155,24 @@ def _cells_of(lines: list) -> int:
     return n
 
 
-def mint_edit(rows: list, expect: Optional[int] = None) -> Callable[[list], tuple]:
-    """The edit that appends `rows` (each `| NEW | … |`) after the board's highest row, numbered in order."""
+# [KANBAN-BACKLOG-MINT-1] the state a mint writes. READY (the default, rule #10) or backlog: a candidate row George
+# approved to the backlog (e.g. G-1's QUEUE-DEPTH-2 / RESTART-RESUME / LANE-CLAIM-VERIFY / STEM-TIER-ORDER, which
+# `mint` refused as "State does not start READY" and so stayed in a lane's notes). A backlog row's State starts with
+# the lower-case word `backlog` (rule #10: other states lower case; kanban_row refuses upper-case MERGED etc.), never
+# READY — prefire A1 and the daemon's auto-close (close_edit) read only a State that starts READY, so a backlog row is
+# never fired or closed. Same bump, same locks, same lint; one state per call.
+MINT_STATES = {"READY": re.compile(r"^\W*READY\b"), "backlog": re.compile(r"^\W*backlog\b")}
+MINT_WHY = {"READY": "rule #10: a row is minted READY",
+            "backlog": "--state backlog: a backlog row is minted lower-case 'backlog', never READY"}
+
+
+def mint_edit(rows: list, expect: Optional[int] = None, state: str = "READY") -> Callable[[list], tuple]:
+    """The edit that appends `rows` (each `| NEW | … |`) after the board's highest row, numbered in order. `state`:
+    READY (default) or backlog — every row's State must start with that word (KANBAN-BACKLOG-MINT-1)."""
+    if state not in MINT_STATES:
+        raise Refused(f"--state {state!r}: one of {', '.join(MINT_STATES)}", EXIT_USAGE)
+    starts = MINT_STATES[state]
+
     def edit(lines: list) -> tuple:
         cells = _cells_of(lines)
         ids = [int(m.group(1)) for l in lines for m in [_ROW.match(l)] if m]
@@ -170,15 +189,15 @@ def mint_edit(rows: list, expect: Optional[int] = None) -> Callable[[list], tupl
                 continue
             row = f"| {top + k} | " + raw[len("| NEW | "):]
             problems += [f"row {top + k}: {p}" for p in kanban_row.lint_row(row, cells)]
-            state = kanban_row.split_cells(row)[kanban_row.STATE_COL - 1] if row.endswith(" |") else ""
-            if not re.match(r"^\W*READY\b", state):
-                problems.append(f"row {top + k}: State does not start READY (rule #10: a row is minted READY)")
+            cell = kanban_row.split_cells(row)[kanban_row.STATE_COL - 1] if row.endswith(" |") else ""
+            if not starts.match(cell):
+                problems.append(f"row {top + k}: State does not start {state} ({MINT_WHY[state]})")
             made.append(row)
         if problems:
             raise Refused("; ".join(problems))
         last = max(i for i, l in enumerate(lines) if l.startswith(f"| {top} |"))
         nums = ", ".join(str(top + k) for k in range(1, len(made) + 1))
-        return lines[:last + 1] + made + lines[last + 1:], f"row(s) {nums} minted READY after the highest row ({top}, read under the lock), each linted by scripts/kanban_row.py ({cells} cells)."
+        return lines[:last + 1] + made + lines[last + 1:], f"row(s) {nums} minted {state} after the highest row ({top}, read under the lock), each linted by scripts/kanban_row.py ({cells} cells)."
     return edit
 
 
@@ -247,6 +266,8 @@ def main(argv: list) -> int:
         p.add_argument("--lock-wait", type=float, default=LOCK_WAIT_S)
     sub.choices["mint"].add_argument("--row-file", action="append", required=True)
     sub.choices["mint"].add_argument("--expect", type=int)
+    sub.choices["mint"].add_argument("--state", choices=sorted(MINT_STATES), default="READY",
+                                     help="READY (default) or backlog (KANBAN-BACKLOG-MINT-1)")
     c = sub.choices["close"]
     c.add_argument("--row", action="append", required=True)
     c.add_argument("--sha", required=True)
@@ -275,7 +296,7 @@ def main(argv: list) -> int:
         print("✗ a row file holds more than one line — one row per file", file=sys.stderr)
         return EXIT_REFUSED
     try:
-        name, words = bump(mint_edit(rows, a.expect), a.by, kdir, kanban_locks(cfg), a.lock_wait)
+        name, words = bump(mint_edit(rows, a.expect, a.state), a.by, kdir, kanban_locks(cfg), a.lock_wait)
     except Refused as e:
         print(f"✗ {e}", file=sys.stderr)
         return e.code
