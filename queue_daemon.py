@@ -859,6 +859,85 @@ def auto_close(brief: Path, batch_name: str, repo_name: str, log_file) -> str:
         return f"not closed — {type(e).__name__}: {e}"
 
 
+# ── [AUTO-PUSH-AFTER-MERGE-1] (H-1; George 2026-12-10 23:49 ET "h1,4 ok") ───────────────────────────────────────────
+# A route that passed and merged is pushed by the daemon itself, right after its Kanban auto-close: for a repo whose
+# config/repos.yaml entry says `auto_push: true` (clinical-mp, orchestrator), `git push <remote>
+# refs/heads/<target>:refs/heads/<target>` (never a force push; the repo's own credential path; GIT_TERMINAL_PROMPT=0;
+# AUTO_PUSH_TIMEOUT_S), then `git ls-remote <remote> refs/heads/<target>` must equal the local target. One JSON line per
+# push to logs/push-events.ndjson (repo, sha, ok, reason) for Gemma's tick. Only exit 0 with the route's log saying
+# merged and canon_assert.route_merged naming the commit. A failed push is one line: it never stops or pauses the queue.
+# ORCH_AUTO_PUSH=off ⇒ nothing is pushed. (Rule #6 rule A: push is Gemma's; 12-03 main sat unpushed 12:29 → 19:08.)
+AUTO_PUSH_ENV = "ORCH_AUTO_PUSH"
+AUTO_PUSH_KEY = "auto_push"
+AUTO_PUSH_TIMEOUT_S = 120
+PUSH_EVENTS_NAME = "push-events.ndjson"
+
+
+def push_events_file() -> Path:
+    """logs/push-events.ndjson, resolved per call (LOG_DIR is patched in tests)."""
+    return LOG_DIR / PUSH_EVENTS_NAME
+
+
+def _push_event(record: dict) -> None:
+    try:
+        f = push_events_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with open(f, "a", encoding="utf-8") as out:
+            out.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print(f"[QUEUE] could not write {PUSH_EVENTS_NAME}: {e}")
+
+
+def _git_out(path: Path, args: list, timeout: float) -> tuple:
+    """(returncode, stdout, stderr's last line) of `git -C path …`, never a prompt; a timeout is rc 124."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        p = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True, timeout=timeout, env=env)
+        err = (p.stderr or "").strip().splitlines()
+        return p.returncode, (p.stdout or "").strip(), (err[-1] if err else "")
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout:.0f}s"
+
+
+def auto_push(batch_name: str, repo_name: str, log_file) -> str:
+    """One line: what the daemon did about pushing the merged route's target branch. Never raises."""
+    record = {"at": datetime.now().isoformat(timespec="seconds"), "route": batch_name, "repo": repo_name}
+    try:
+        if os.environ.get(AUTO_PUSH_ENV, "").strip().lower() == "off":
+            return f"auto-push off ({AUTO_PUSH_ENV}=off)"
+        if _repo_config(repo_name).get(AUTO_PUSH_KEY) is not True:
+            return f"not pushed — repo {repo_name} has no `{AUTO_PUSH_KEY}: true` in config/repos.yaml"
+        outcome = route_outcome(log_file)
+        if outcome != "merged":
+            return f"not pushed — the route's log says {outcome}"
+        r = repo_route(repo_name)
+        if not r or not canon_assert.route_merged(r, batch_name):
+            return "not pushed — canon_assert.route_merged finds no merge of the route"
+        remote = str(_repo_config(repo_name).get("remote") or "origin")
+        ref = f"refs/heads/{r.merge_target}"
+        rc, local, err = _git_out(r.path, ["rev-parse", ref], 30)
+        record.update(sha=local, remote=remote, ref=ref)
+        if rc != 0 or not local:
+            record.update(ok=False, reason=f"local {ref} unreadable: {err}")
+        else:
+            rc, _, err = _git_out(r.path, ["push", remote, f"{ref}:{ref}"], AUTO_PUSH_TIMEOUT_S)
+            if rc != 0:
+                record.update(ok=False, reason=f"push exit {rc}: {err}")
+            else:
+                rc, out, err = _git_out(r.path, ["ls-remote", remote, ref], 60)
+                theirs = out.split()[0] if out else ""
+                ok = rc == 0 and theirs == local
+                record.update(ok=ok, remote_sha=theirs,
+                              reason="ls-remote equals local" if ok else f"ls-remote {theirs or 'none'} (exit {rc}) ≠ local")
+    except Exception as e:   # never the loop's end
+        record.update(ok=False, reason=f"{type(e).__name__}: {e}")
+    _push_event(record)
+    short = (record.get("sha") or "?")[:8]
+    if record.get("ok"):
+        return f"pushed {record['repo']} {record.get('ref')} {short} to {record.get('remote')} (ls-remote equals local)"
+    return f"push FAILED {record['repo']} {short}: {record.get('reason')} — the queue goes on; Gemma pushes by hand"
+
+
 def parked_dir() -> Path:
     """queue/held/parked/, resolved per call (QUEUE_DIR is patched in tests)."""
     return QUEUE_DIR / "held" / "parked"
@@ -1807,6 +1886,7 @@ class QueueDaemon:
         # [ORCH-PREFIRE-DRYRUN-GATE-1] Kanban 727, SD-6(a): a brief without the author's pasted dry run is not copied
         # in — prefire's DRY, the same reading the fire applies. PREFIRE_DRYRUN=off skips it (said by the fire).
         problems = prefire.enqueue_problems(src, REPOS_CONFIG)
+        problems += prefire.refire_problems(src)          # [REFIRE-CAP-2] H-2: a third attempt goes to George first
         if problems:
             return {"ok": False, "error": f"{src.name} not enqueued — " + " · ".join(problems)}
         self._ensure_dirs()
@@ -2852,6 +2932,11 @@ class QueueDaemon:
                 print(f"[QUEUE] 📋 Kanban: {batch_name}: {said}")
                 with self.lock:
                     entry["kanban"] = said
+                    self._save_state()
+                pushed = auto_push(batch_name, b_repo, log_path)       # [AUTO-PUSH-AFTER-MERGE-1] H-1, after the close
+                print(f"[QUEUE] ⬆ push: {batch_name}: {pushed}")
+                with self.lock:
+                    entry["push"] = pushed
                     self._save_state()
             if self.red_lane == batch_name:          # [RED-MAIN-LANE-1] paused again after the lane brief
                 self._end_red_lane(batch_name, exit_code)

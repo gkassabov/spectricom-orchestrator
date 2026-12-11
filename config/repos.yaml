@@ -78,6 +78,9 @@ repos:
     build_gate_cmd: ". venv/bin/activate && PYTHONPATH=. pytest -q"
 
   clinical-mp:
+    # AUTO-PUSH-AFTER-MERGE-1 (H-1; George 2026-12-10 23:49 ET "h1,4 ok"): the daemon pushes the merge target
+    # after a verified merge (ORCH_AUTO_PUSH=off stops it).
+    auto_push: true
     project_dir: /home/gkassa/spectricom-clinical-mp
     branch_prefix: orch-mp
     merge_target: main
@@ -368,6 +371,9 @@ repos:
     unit_related_literals: true
 
   orchestrator:
+    # AUTO-PUSH-AFTER-MERGE-1 (H-1; George 2026-12-10 23:49 ET "h1,4 ok"): the daemon pushes the merge target
+    # after a verified merge (ORCH_AUTO_PUSH=off stops it).
+    auto_push: true
     project_dir: /home/gkassa/spectricom-orchestrator
     branch_prefix: orch-orch
     merge_target: main

@@ -2334,6 +2334,94 @@ def handback_name_problems(filepath: Path) -> list[str]:
     return out
 
 
+# ── REFIRE: a third fire at a row that failed twice goes to George first (REFIRE-CAP-2) ────────────────────────────
+# [REFIRE-CAP-2] (H-2; George 2026-12-10 23:49 ET "h2 2 failed attempts"): a brief whose Kanban row(s) already carry 2
+# failed attempts is refused, at enqueue and at the fire; Gemma takes it to George alone with the evidence (E-3). An
+# attempt = another brief naming the same row on its `## Kanban:` line that sits in queue/held/parked/ (a parked product
+# red) or in queue/failed/ with its newest route log's last FINAL STATUS saying FAIL(product). Not counted: a
+# BLOCKED(environment) red (and its automatic re-check), a prefire refusal (queue/held/prefire/), a re-gate (a
+# `## Re-gate of:` brief: gates only), anything merged. Per row, across stems (t3r1 → t3r1r → …). PREFIRE_REFIRE_CAP=off
+# skips it.
+REFIRE_ENV = "PREFIRE_REFIRE_CAP"
+REFIRE_CAP = 2
+REFIRE_RULING = 'REFIRE-CAP-2 (H-2), George 2026-12-10 23:49 ET "h2 2 failed attempts"'
+LOGS_DIR = Path(__file__).resolve().parent / "logs"      # the routes' logs; tests patch it
+_KANBAN_ROWS_LINE = re.compile(r'^##\s*Kanban:(?P<text>.*)$', re.MULTILINE)
+_KANBAN_ROW_NUM = re.compile(r'\brows?\s+(\d{3,5})\b')
+_FINAL_LINE = re.compile(r'FINAL STATUS:[^\n]*')
+_LOG_TAIL = re.compile(r'^\d{8}-\d{6}\.log$')
+_PRODUCT_RED = "FAIL(product)"
+
+
+def refire_off() -> bool:
+    return os.environ.get(REFIRE_ENV, "").strip().lower() == "off"
+
+
+def kanban_rows(filepath: Path) -> list[str]:
+    """Every row number the brief's `## Kanban:` line names, in order, once each (the daemon's auto-close reading)."""
+    m = _KANBAN_ROWS_LINE.search(_read(filepath)[:_HEADER_CHARS])
+    out: list[str] = []
+    for n in _KANBAN_ROW_NUM.findall(m.group("text")) if m else []:
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def last_final_status(stem: str, repo: Optional[str]) -> tuple[Optional[str], Optional[Path]]:
+    """The last FINAL STATUS line of the newest route log `logs/<repo log dir>/orch-<stem>-<YYYYmmdd-HHMMSS>.log`."""
+    sub_dir = _repo_entry(repo).get("log_subdir") or repo or ""
+    d = LOGS_DIR / sub_dir
+    prefix = f"orch-{stem}-"
+    logs = sorted(p for p in d.glob(f"{prefix}*.log") if _LOG_TAIL.match(p.name[len(prefix):])) if d.is_dir() else []
+    for log in reversed(logs):
+        try:
+            finals = _FINAL_LINE.findall(log.read_text(encoding="utf-8", errors="replace")[-20000:])
+        except OSError:
+            continue
+        if finals:
+            return finals[-1], log
+    return None, None
+
+
+def failed_attempts(filepath: Path) -> dict[str, list[str]]:
+    """{row: [evidence, …]} — the failed attempts at each Kanban row the brief names (see REFIRE above)."""
+    rows = kanban_rows(filepath)
+    out: dict[str, list[str]] = {r: [] for r in rows}
+    if not rows:
+        return out
+    seen: set[str] = set()
+    for tray, kind in ((QUEUE_DIR / "held" / "parked", "parked"), (QUEUE_DIR / "failed", "failed")):
+        for p in sorted(tray.glob("*.md")) if tray.is_dir() else []:
+            if p.name in seen or regate_line(p) is not None:
+                continue
+            shared = [r for r in kanban_rows(p) if r in out]
+            if not shared:
+                continue
+            if kind == "parked":
+                why = f"{p.stem} (parked red, queue/held/parked/)"
+            else:
+                final, log = last_final_status(p.stem, queue_header(p).get("repo"))
+                if not final or _PRODUCT_RED not in final:
+                    continue
+                why = f"{p.stem} ({_PRODUCT_RED}, {log.name})"
+            seen.add(p.name)
+            for r in shared:
+                out[r].append(why)
+    return out
+
+
+def refire_problems(filepath: Path) -> list[str]:
+    """REFIRE. [] when no Kanban row of the brief already has REFIRE_CAP failed attempts; else one refusal line."""
+    if refire_off():
+        return []
+    over = {r: ev for r, ev in failed_attempts(filepath).items() if len(ev) >= REFIRE_CAP}
+    if not over:
+        return []
+    said = " · ".join(f"row {r}: {'; '.join(ev)}" for r, ev in over.items())
+    return ["REFIRE ❌ Kanban row(s) %s already have %d failed attempts — %s. A third fire goes to George first, alone, "
+            "with this evidence (%s; PREFIRE_REFIRE_CAP=off skips it)" % (", ".join(over), REFIRE_CAP, said, REFIRE_RULING)]
+
+
 def enqueue_problems(filepath: Path, config: Optional[Path] = None) -> list[str]:
     """What `queue_daemon.py enqueue` refuses a brief for: QHDR and HBN always (QUEUE-GUARDS-1), then DRY (SD-6(a):
     "or that is being enqueued"), switched by `config` (the daemon's config/repos.yaml) — [] from DRY when it is not on
@@ -2541,6 +2629,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure."""
     failures: list[str] = []
 
+    failures += refire_problems(filepath)                               # REFIRE [REFIRE-CAP-2] H-2, at the fire
     a1, _ = check_kanban(filepath)
     if a1:
         failures.append(a1)
