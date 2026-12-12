@@ -3006,6 +3006,68 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
     return problems, (None if problems else said)
 
 
+# ── SELECT: an ORCH patch that changes the gate's test selection is replayed, selection only ─────────────────────────
+# [ORCH-SELECTION-REPLAY-LITE-1] (authors backlog 1498 ORCH-SELECTION-REPLAY-1; retro 12-04→12-11 §6 fix 5 / §13
+# GUARDS-CLOSE; L-727; Roadmap v2-126 §4DD Inc 4 AC-GC-4; George 2026-12-11 "agree with recom"; RA-3: only adds a
+# check). 1053 (two-hop) and the literal read grew clinical-mp's unit related set by +1811 files and three clinical gates
+# timed out (2.0 h) before 1283 capped it. At enqueue (`prefire.py --enqueue`, never the fire) the patch of a meta-fire
+# (ORCH) brief is handed to scripts/selection_replay.py: when it changes the selection code (what orchestrator.py's
+# `_unit_scope` / `_sit_related_files` reach, or the repos.yaml keys they read), the related sets the merge target's
+# code and the patched code pick are counted for the last three merged clinical-mp routes (their logs and merge
+# commits) — no test runs — and a set that more than doubles or grows by more than 150 files refuses the brief. The
+# replay's git work lives in that script (prefire stays free of it). Fails closed; PREFIRE_SELECTION_REPLAY=off skips
+# it, said.
+SELECT_ENV = "PREFIRE_SELECTION_REPLAY"
+SELECT_RULE = "SELECTION-REPLAY"
+SELECT_SCRIPT = Path(__file__).resolve().parent / "scripts" / "selection_replay.py"   # tests patch it
+SELECT_TARGET = "clinical-mp"
+_select_cache: dict = {}
+
+
+def _select_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("selection_replay", SELECT_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def selection_replay_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
+    """SELECT. (problems, summary): problems are 'SELECT ❌ SELECTION-REPLAY — …' lines; summary is '✅ …', '— not
+    applicable / judged …' or the off line; ([], None) for a brief whose repo is not meta-fire. Cached per brief file
+    and mtime."""
+    if os.environ.get(SELECT_ENV, "").strip().lower() == "off":
+        return [], "— skipped: %s=off" % SELECT_ENV
+    repo = queue_header(filepath).get("repo")
+    if not _repo_entry(repo).get("meta_fire"):
+        return [], None
+    try:
+        key = (str(filepath), filepath.stat().st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _select_cache:
+        return _select_cache[key]
+    patches = _pin_patch_texts(filepath)
+    if not patches:
+        res = ([], "— not judged: the brief names no readable patch (`~/_eos/….patch` or '## Apply patch:')")
+    else:
+        q, tq = queue_repo(repo), queue_repo(SELECT_TARGET)
+        log_dir = (Path(__file__).resolve().parent / "logs"
+                   / str(_repo_entry(SELECT_TARGET).get("log_subdir") or SELECT_TARGET))
+        if q is None or tq is None:
+            res = (["SELECT ❌ %s — repos.yaml names no %s project_dir; the replay cannot run (fails closed; %s=off "
+                    "skips it, said)" % (SELECT_RULE, repo if q is None else SELECT_TARGET, SELECT_ENV)], None)
+        else:
+            try:
+                res = _select_module().judge(patches, q.path, q.merge_target, tq.path, log_dir)
+            except Exception as e:   # noqa: BLE001 — the script missing or raising: fail closed, said
+                res = (["SELECT ❌ %s — the replay could not run (%s: %s) (fails closed; %s=off skips it, said)"
+                        % (SELECT_RULE, type(e).__name__, e, SELECT_ENV)], None)
+    if key is not None:
+        _select_cache[key] = res
+    return res
+
+
 def check(filepath: Path, enqueue: bool = False) -> list[str]:
     """Return a list of assertion failures. Empty list == all checks pass. `enqueue` (the CLI's --enqueue,
     A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure."""
@@ -3107,6 +3169,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     failures += med_dosage_problems(filepath)                           # MED [MED-DOSAGE-TRUTH-1]
     if enqueue:
         failures += pin_grep_judge(filepath)[0]                         # PIN [PREFIRE-PIN-GREP-1] at enqueue only
+        failures += selection_replay_judge(filepath)[0]                 # SELECT [ORCH-SELECTION-REPLAY-LITE-1] at enqueue only
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
 
     return failures
@@ -3245,6 +3308,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
             pin = pin_grep_judge(filepath)[1]
             if pin:
                 print("  PIN %s" % pin)
+            sel = selection_replay_judge(filepath)[1]                   # [ORCH-SELECTION-REPLAY-LITE-1]
+            if sel:
+                print("  SELECT %s" % sel)
         return True
 
     print("\n%s" % bar)
