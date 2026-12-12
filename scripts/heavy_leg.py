@@ -67,7 +67,9 @@ Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not a
       6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call, or a vitest `run` leg
         naming more than U1_FILE_CAP files not granted);
       7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait);
-      8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos or $HOME).
+      8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos or $HOME);
+      9 refused (NO-PATTERN-KILL-HOOK-1, rule #27: a pattern kill — pkill / killall, or pgrep|pidof + kill — judged by
+        executor/hooks/long_wait.py's PATTERN-KILL-DENY-1; long_wait unloadable ⇒ refused; LANE_PATTERN_KILL=off lifts).
 Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
 standard library only, plus PyYAML for the config (absent ⇒ the 2-worker fallback).
 """
@@ -406,6 +408,64 @@ def wide_grep_refusal(cmd: list[str], cwd: Path, home: Path) -> str:
     return ""
 
 
+# ── NO PATTERN KILL (NO-PATTERN-KILL-HOOK-1, Kanban 1503 LEG-PATTERN-KILL-DENY-1; rule #27; L-679, L-722) ──────────────
+# `pkill -f` / `kill $(pgrep -f …)` in a lane's own shell killed its own command twice in 30 days. A leg that is a
+# pattern kill is refused (exit 9, nothing run, before any lock wait) by the executor hook's own judge —
+# executor/hooks/long_wait.py PATTERN-KILL-DENY-1, loaded by path as long_wait loads this file; no second parser.
+# long_wait cannot be loaded or judging crashes ⇒ refused (fails closed). LANE_PATTERN_KILL=off (any case) ⇒ not
+# judged. lane_proc.py spawn uses the same function.
+EXIT_PATTERN_KILL = 9
+PATTERN_KILL_RULE = "rule #27, NO-PATTERN-KILL-HOOK-1"
+PATTERN_KILL_OFF_VAR = "LANE_PATTERN_KILL"
+LONG_WAIT = ORCH_DIR / "executor" / "hooks" / "long_wait.py"
+_KILL_LINE = "🛡 pattern kill:"
+
+
+def load_long_wait(path=None):
+    """A private instance of executor/hooks/long_wait.py, loaded by path (never the hook's own sys.modules entry), so
+    a caller may set its switches without touching anyone else's."""
+    import importlib.util
+    p = Path(path or LONG_WAIT)
+    spec = importlib.util.spec_from_file_location("_heavy_leg_long_wait", str(p))
+    if spec is None or spec.loader is None:
+        raise ImportError("no loader for %s" % p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def pattern_kill_refusal(cmd: list[str], cwd=None) -> str:
+    """The refusal line when CMD is a pattern kill (long_wait's walk: _parser → split_commands → _command_words →
+    pattern_kill, _fallback_words when Unreadable; `bash -c '…'` bodies, eval and scripts fed to a shell through its
+    judge_text, as the hook judges them), else ''."""
+    if "".join(os.environ.get(PATTERN_KILL_OFF_VAR, "").split()).lower() == "off":
+        return ""
+    src = LONG_WAIT
+    closed = ("REFUSED — PATTERN KILL: %%s — the leg cannot be judged, so it is refused (fails closed; %s=off is the way "
+              "out) (%s); nothing run" % (PATTERN_KILL_OFF_VAR, PATTERN_KILL_RULE))
+    try:
+        lw = load_long_wait(src)
+        nf = lw._parser()
+    except Exception as e:
+        return closed % ("executor/hooks/long_wait.py could not be loaded from %s (%s)" % (src, type(e).__name__))
+    try:
+        lw._KILL_ON[0] = True
+        lw._GREP["on"] = False                          # this private instance judges pattern kills only: its wide-grep
+        lw.sleep_seconds = lambda args: 0.0             # and long-wait halves are off (a sleep line would hide a kill)
+        text = shlex.join(cmd)
+        try:
+            words = lw._command_words(nf, nf.split_commands(text), 0)
+        except nf.Unreadable:
+            words = lw._fallback_words(nf, text)
+        line = lw.pattern_kill(words) or lw.judge_text(nf, text, str(cwd or Path.cwd()), 0)
+    except Exception as e:
+        return closed % ("long_wait's pattern-kill judge failed (%s)" % type(e).__name__)
+    if not line or not str(line).startswith(_KILL_LINE):
+        return ""
+    return ("REFUSED — PATTERN KILL: %s (%s); stop a process by the pid / pgid you recorded (lane_proc.py reap); "
+            "nothing run" % (line, PATTERN_KILL_RULE))
+
+
 # ── heavy.lock ──────────────────────────────────────────────────────────────────────────────────────────────────────
 def _ancestors(pid: int) -> list[int]:
     seen = []
@@ -702,6 +762,10 @@ def cmd_run(a) -> int:
         say(st_path, st, "REFUSED — %s: %s; name the narrower path the search needs (a folder or files under the repo, "
                          "never its root, ~/_eos or $HOME); nothing run" % (WIDE_GREP_RULE, why))
         return EXIT_WIDE_GREP
+    why = pattern_kill_refusal(cmd, Path.cwd())
+    if why:                                             # [NO-PATTERN-KILL-HOOK-1] (1503) rule #27
+        say(st_path, st, why)
+        return EXIT_PATTERN_KILL
     if a.gate_call:
         st["gate_call"] = a.gate_call
     if a.priority == "parked":

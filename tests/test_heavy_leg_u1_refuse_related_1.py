@@ -134,14 +134,27 @@ def test_l1_own_new_tests_tsc_and_eslint_legs_run(tmp_path):
 # ── O · the orchestrator's own gate, full-gate and nightly paths are untouched ────────────────────────────────────
 def test_o1_no_orchestrator_path_runs_through_heavy_leg(tmp_path):
     """The route gate, `full-gate` and the 02:30 nightly are orchestrator.py / queue_daemon.py code; none of them (nor
-    any other orchestrator script) calls heavy_leg.py, so the U-1 refusal cannot reach them."""
+    any other orchestrator script) calls heavy_leg.py, so the U-1 refusal cannot reach them.
+    [RULE #8 re-pin, route 00000mc2r — Kanban 1501 / 1502 / 1503] Two lane / local-model CLIs import heavy_leg as a
+    LIBRARY by design (one gate reader, one wide-grep / pattern-kill judge, one stop): scripts/gate_hold.py and
+    scripts/lane_proc.py. They are named exactly (any other script naming heavy_leg still fails); they never reach the
+    U-1 path (no cmd_run / u1_ / main / `heavy_leg.py` run); and no other orchestrator script names them, so the gate
+    paths reach heavy_leg neither directly nor through them."""
     mine = HL.resolve()
     files = [p for p in [*ROOT.glob("*.py"), *(ROOT / "scripts").rglob("*.py"), *(ROOT / "scripts").rglob("*.sh"),
                          *(ROOT / "agents").rglob("*.py")] if p.resolve() != mine]
     names = {p.name for p in files}
     assert {"orchestrator.py", "queue_daemon.py", "prefire.py"} <= names, sorted(names)
-    hits = [str(p.relative_to(ROOT)) for p in files if "heavy_leg" in p.read_text(encoding="utf-8", errors="replace")]
-    assert hits == [], hits
+    text = {str(p.relative_to(ROOT)): p.read_text(encoding="utf-8", errors="replace") for p in files}
+    library_users = {"scripts/gate_hold.py", "scripts/lane_proc.py"}
+    hits = sorted(k for k, t in text.items() if "heavy_leg" in t)
+    assert hits == sorted(library_users), hits
+    for k in sorted(library_users):
+        for word in ("cmd_run", "u1_refusal", "u1_file_count", "heavy_leg.main", "heavy_leg.py"):
+            assert word not in text[k], (k, word)
+    users = [k for k, t in text.items() if k not in library_users
+             and any(Path(u).stem in t for u in library_users)]
+    assert users == [], users
 
 
 def test_o2_the_switch_and_the_kinds(tmp_path):
