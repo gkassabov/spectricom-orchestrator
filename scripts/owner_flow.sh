@@ -27,12 +27,19 @@
 # STOP — and logs "credential <name> shredded after <step> (pass|fail)" (the file name only, never its content).
 # A credential still on disk when the script exits (no step ran, an early exit) is shredded by an EXIT trap;
 # of_ready refuses (exit 3) while one is still waiting for its step. Exit 4 = a credential file could not be removed.
+#
+# [REAL-CLINICIAN-GUARD-1] (backlog 1496; rule #22, LESSONS L-755; weekly retro 12-04→12-11 §13 GUARDS-CLOSE, George
+# 2026-12-11 "agree with recom", RA-3: only adds a check.) An owner-flow step never acts as a real clinician account:
+# a step whose command line or environment names one of OF_REAL_CLINICIANS stops the flow BEFORE it runs, with
+# exit 5 and the id named; later steps never run and READY is never printed. The list is
+# scripts/real_clinician_guard.py REAL_CLINICIAN_IDS (a test holds the two equal); no off switch.
 
 OF_NAME=""
 OF_LOG=""
 OF_SESSION_LOG=""
 OF_STATE=""
 OF_CREDS=()
+OF_REAL_CLINICIANS=(824403cc ab0def82)   # [REAL-CLINICIAN-GUARD-1] = real_clinician_guard.py REAL_CLINICIAN_IDS
 
 _of_now() { date "+%H:%M:%S"; }
 
@@ -84,6 +91,19 @@ _of_cred_exit() {
     exit "$rc"
 }
 
+_of_real_clinician() {
+    # _of_real_clinician <command> [args...] — prints "<id> (in …)" for the first real clinician id named; else nothing
+    local id a envtext
+    envtext="$(env)"
+    for id in "${OF_REAL_CLINICIANS[@]}"; do
+        for a in "$@"; do
+            case "${a,,}" in *"$id"*) echo "$id (in the step's command)"; return 0 ;; esac
+        done
+        case "${envtext,,}" in *"$id"*) echo "$id (in the environment)"; return 0 ;; esac
+    done
+    return 0
+}
+
 of_cred() {
     # of_cred <path> [<path>...] — the next of_step uses these credential files; they are shredded right after it
     if [ -z "$OF_STATE" ]; then
@@ -132,7 +152,13 @@ of_step() {
         exit 2
     fi
     local name="$1"; shift
-    local rc=0
+    local rc=0 real
+    real="$(_of_real_clinician "$@")"   # [REAL-CLINICIAN-GUARD-1] before the step runs; its credential is shredded at exit
+    if [ -n "$real" ]; then
+        echo "fail $name 5" >> "$OF_STATE"
+        _of_say "${OF_NAME} STOPPED at ${name} (exit 5: names real clinician account ${real} - REAL-CLINICIAN-GUARD, rule #22; never run) - not ready"
+        exit 5
+    fi
     "$@" >> "$OF_LOG" 2>&1 || rc=$?
     if [ "${#OF_CREDS[@]}" -gt 0 ]; then   # [OWNER-FLOW-CRED-SHRED-1] pass or fail, before the verdict
         local how="pass"; [ "$rc" -ne 0 ] && how="fail"

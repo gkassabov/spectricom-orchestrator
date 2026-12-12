@@ -2447,11 +2447,73 @@ def ask_problems(filepath: Path) -> list[str]:
     return ask_lint.brief_problems(filepath)
 
 
+# ── REGATE: a wrong re-gate is refused at enqueue, naming the recovery (REGATE-AT-ENQUEUE-1) ────────────────────────
+# [REGATE-AT-ENQUEUE-1] (backlog 1495; retro 12-04→12-11 §6 fix 4 / §13 GUARDS-CLOSE; L-692, L-705, L-729; George
+# 2026-12-11 "agree with recom"; RA-3: only adds a check). orchestrator.py's _regate_check refuses these three re-gates
+# only at the fire — 1202 regate2 (the file named as the route), 1214r (a re-gate of a FAIL(product)), 1289r (a re-gate
+# of a meta-fire route): three pauses, 0.9 h. They are refused here at enqueue (`prefire.py --enqueue` and the daemon's
+# enqueue), each line naming the recovery. Read-only: config/repos.yaml and the tip's git note, through canon_assert
+# (prefire's one git reader). A note git cannot read is left to the fire's own check (never refused here for it).
+# The fire's check is unchanged; a malformed line stays A2 RE-GATE's. PREFIRE_REGATE_ENQUEUE=off skips it.
+REGATE_ENQ_ENV = "PREFIRE_REGATE_ENQUEUE"
+REGATE_ENQ_RULE = "REGATE-AT-ENQUEUE"
+_REGATE_NOTE_GATE = re.compile(r'^PRE-MERGE GATE: (\S+) — ')
+_REGATE_NOTE_OVERRIDE = re.compile(r'^PRE-MERGE GATE OVERRIDE: (\S+) — ')
+
+
+def regate_enqueue_off() -> bool:
+    return os.environ.get(REGATE_ENQ_ENV, "").strip().lower() == "off"
+
+
+def regate_note_verdict(project: Path, sha: str) -> Optional[str]:
+    """The gate outcome recorded on `sha` — its git note's `PRE-MERGE GATE:` line, the newest `PRE-MERGE GATE
+    OVERRIDE:` winning (orchestrator._regate_check's reading) — or None (no note, no gate line, git cannot read)."""
+    note = canon_assert.git(Path(project), "notes", "show", sha)
+    lines = (note or "").splitlines()
+    over = [m.group(1) for m in map(_REGATE_NOTE_OVERRIDE.match, lines) if m]
+    if over:
+        return over[-1]
+    return next((m.group(1) for m in map(_REGATE_NOTE_GATE.match, lines) if m), None)
+
+
+def regate_enqueue_problems(filepath: Path) -> list[str]:
+    """REGATE. [] for a brief that is no re-gate (or a malformed one: A2 RE-GATE); else one 'REGATE ❌' line per wrong
+    re-gate — named as the route, of a FAIL(product), of a meta-fire route — each naming its recovery."""
+    if regate_enqueue_off():
+        return []
+    named = parse_regate(filepath)
+    if named is None:
+        return []
+    branch, sha = named
+    stem = Path(filepath).stem
+    repo = queue_header(filepath).get("repo")
+    entry = _repo_entry(repo)
+    q = queue_repo(repo) if repo else None
+    prefix = q.branch_prefix if q is not None else str(entry.get("branch_prefix") or "orch")
+    route = branch[len(prefix) + 1:] if branch.startswith(prefix + "-") else branch
+    head = "REGATE ❌ %s — %s re-gates %s@%s: " % (REGATE_ENQ_RULE, Path(filepath).name, branch, sha[:7])
+    out: list[str] = []
+    if branch == "%s-%s" % (prefix, stem):
+        out.append(head + "the file's own route branch would be %s, the route itself (L-692). Recovery: rename the "
+                   "file, e.g. %s-regate1.md, and enqueue that" % (branch, route))
+    if entry.get("meta_fire"):
+        out.append(head + "repo %s is a meta-fire route — its gate verdicts are not recorded on the branch tip, so the "
+                   "fire refuses a gates-only re-gate (L-729). Recovery: re-cut the route — the brief itself again as "
+                   "%sr.md (the re-fire cap counts it)" % (repo, route))
+    elif q is not None and regate_note_verdict(q.path, sha) == _PRODUCT_RED:
+        out.append(head + "the gate verdict recorded on that tip is %s — a re-gate clears only BLOCKED(environment) "
+                   "(L-705). Recovery: re-cut the route as %sr.md with a fix that changes the product (the re-fire "
+                   "cap counts it); only when the red is not the route's, `queue_daemon.py override %s %s --verdict "
+                   "\"BLOCKED(environment)\" --by George|Gemma --reason …` first" % (_PRODUCT_RED, route, repo, branch))
+    return out
+
+
 def enqueue_problems(filepath: Path, config: Optional[Path] = None) -> list[str]:
     """What `queue_daemon.py enqueue` refuses a brief for: QHDR and HBN always (QUEUE-GUARDS-1), then DRY (SD-6(a):
     "or that is being enqueued"), switched by `config` (the daemon's config/repos.yaml) — [] from DRY when it is not on
     (dryrun_on). LIVE (SCRIPT-LIVE-PROBE-1) is judged beside DRY."""
     shape = queue_header_problems(filepath) + handback_name_problems(filepath) + ask_problems(filepath)   # [ASK-LINT-1]
+    shape += regate_enqueue_problems(filepath)                          # REGATE [REGATE-AT-ENQUEUE-1]
     return shape + (dry_run_problems(filepath) + live_run_problems(filepath) + claim_problems(filepath)
                     if dryrun_on(config) else [])                       # CLAIM [LANE-CLAIM-VERIFY-1] beside LIVE
 
@@ -3045,6 +3107,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     failures += med_dosage_problems(filepath)                           # MED [MED-DOSAGE-TRUTH-1]
     if enqueue:
         failures += pin_grep_judge(filepath)[0]                         # PIN [PREFIRE-PIN-GREP-1] at enqueue only
+        failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
 
     return failures
 

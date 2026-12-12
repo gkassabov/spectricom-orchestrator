@@ -888,6 +888,46 @@ def auto_close(brief: Path, batch_name: str, repo_name: str, log_file) -> str:
         return f"not closed — {type(e).__name__}: {e}"
 
 
+# ── [BUG-AUTO-CLOSE-1] (backlog 1497; retro 12-04→12-11 §13 GUARDS-CLOSE, rule #15, L-787; George 2026-12-11 "agree with
+# recom"; RA-3: only adds a check) ────────────────────────────────────────────────────────────────────────────────────
+# Right after the Kanban auto-close, a route that passed and merged has the Bug Registry rows its brief names on a
+# `## Bug rows:` line closed → FIXED at the merge commit, by scripts/bug_registry_write.py (one additive close-out block in
+# a copy-forward bump, under the Kanban locks). The same proofs as the Kanban close: exit 0, the route's log says
+# merged, canon_assert.route_merged names the commit. A brief that names no Bug row is left exactly as before (no line,
+# no state key). A refusal is one line; the queue goes on. ORCH_BUG_AUTO_CLOSE=off ⇒ nothing is written.
+BUG_CLOSE_ENV = "ORCH_BUG_AUTO_CLOSE"
+
+
+def bug_writer():
+    """scripts/bug_registry_write.py, from the same scripts folder kanban_writer imports from."""
+    kanban_writer()
+    import bug_registry_write
+    return bug_registry_write
+
+
+def bug_auto_close(brief: Path, batch_name: str, repo_name: str, log_file) -> Optional[str]:
+    """None when the brief names no Bug Registry row; else one line: what the daemon did about them. Never raises."""
+    try:
+        bugs = bug_writer().bug_ids(brief)
+        if not bugs:
+            return None
+        if os.environ.get(BUG_CLOSE_ENV, "").strip().lower() == "off":
+            return f"bug auto-close off ({BUG_CLOSE_ENV}=off)"
+        outcome = route_outcome(log_file)
+        if outcome != "merged":
+            return f"not closed — the route's log says {outcome}"
+        r = repo_route(repo_name)
+        landed = canon_assert.route_merged(r, batch_name) if r else None
+        if not landed:
+            return "not closed — canon_assert.route_merged finds no merge of the route"
+        _, words = bug_writer().close_bugs(bugs, landed[0], Path(batch_name).stem, KANBAN_CLOSE_BY,
+                                           rows=kanban_rows_of(brief), config=REPOS_CONFIG,
+                                           lock_wait_s=KANBAN_CLOSE_LOCK_WAIT_S)
+        return words
+    except Exception as e:   # never the loop's end
+        return f"not closed — {type(e).__name__}: {e}"
+
+
 # ── [AUTO-PUSH-AFTER-MERGE-1] (H-1; George 2026-12-10 23:49 ET "h1,4 ok") ───────────────────────────────────────────
 # A route that passed and merged is pushed by the daemon itself, right after its Kanban auto-close: for a repo whose
 # config/repos.yaml entry says `auto_push: true` (clinical-mp, orchestrator), `git push <remote>
@@ -3008,6 +3048,13 @@ class QueueDaemon:
             with self.lock:
                 entry["kanban"] = said
                 self._save_state()
+            bugs = bug_auto_close(QUEUE_DONE / batch_name if (QUEUE_DONE / batch_name).exists() else next_batch,
+                                  batch_name, b_repo, log_path)    # [BUG-AUTO-CLOSE-1] only when the brief names one
+            if bugs is not None:
+                print(f"[QUEUE] 🐞 Bug Registry: {batch_name}: {bugs}")
+                with self.lock:
+                    entry["bugs"] = bugs
+                    self._save_state()
             pushed = auto_push(batch_name, b_repo, log_path)       # [AUTO-PUSH-AFTER-MERGE-1] H-1, after the close
             print(f"[QUEUE] ⬆ push: {batch_name}: {pushed}")
             with self.lock:
