@@ -41,6 +41,13 @@ If you omit it, the file is saved as output_001.py which requires manual renamin
 - Never change existing constants like TONI_MAX_TOKENS without explicit instruction
 - Prefer editing 5 lines over rewriting 200 lines
 
+## WORKING RULES (D-S7CORE81-06)
+- **Think before coding:** state assumptions; when the brief is ambiguous, stop and flag it in the handback instead of silently choosing a reading.
+- **Simplicity first:** the minimum code that makes the brief's predicates pass; no speculative features or abstractions.
+- **Surgical changes:** touch only what the brief names; match the existing style; no drive-by refactors.
+- **Goal-driven:** treat the brief's predicates as the goal; run them and report exactly what ran.
+- **Orphans only:** remove only what your change orphaned (imports, helpers, tests it made unused); mention other dead code in the handback, do not delete it.
+
 ---
 
 ## Test scope — no duplicate regression runs (source: `~/SPECTRICOM-SHARED-RULES.md` §7, D-S7CORE30-05)
