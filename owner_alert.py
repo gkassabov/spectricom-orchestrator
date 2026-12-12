@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+# filename: owner_alert.py
+"""[OWNER-STOP-ALERT-1] Every George-only pause reaches George at once, on its own (E-3 as code).
+
+Why (retro 12-04 → 12-11 §6 (a), #6 (r), L-769; Roadmap v2-126 §4DD Inc 3; George 2026-12-11 retro "agree with
+recom"; RA-3: only adds a check): on 12-10 a two-product-reds stop sat 3 h 49 m — the classifier rightly refused
+Gemma's resume, and the ask went out in a batch of six. The 1412 push path (queue_daemon.notify_slack) reaches no one
+on this laptop: no Slack webhook is configured. This module is the push that exists without a paid service or a new
+account: one record per event in state/owner-alerts/ (Gemma's tick reads it: `owner_alert.py pending`, exit 1 while
+one waits) and one Windows desktop toast (powershell.exe through WSL interop; the built-in toast API, no module).
+
+  push(kind, text, key=None, orch_dir=None) -> str     one event = one record + one toast; never batched, never raises.
+        The same `key` again is not pushed twice (one stop, one alert). Kinds: owner-stop (a pause only George lifts:
+        two product reds, a SAFETY-tier red, executor-auth), refused-resume, executor-auth (the 1412 watch), refire-cap.
+
+  python3 owner_alert.py pending [--json]       Gemma's tick: the alerts not yet acknowledged; exit 1 when any, 0 none
+  python3 owner_alert.py ack (ID … | --all) --by <who>   moves each into state/owner-alerts/acked/ (said; exit 0)
+  python3 owner_alert.py test                   one test toast + record (George's go: it shows on his desktop)
+Switches: OWNER_ALERT=off — nothing recorded or shown (said); OWNER_ALERT_TOAST=off — the record only;
+OWNER_ALERT_DIR — where the records go (default <orch>/state/owner-alerts); OWNER_ALERT_POWERSHELL — the toast's
+powershell.exe. Under pytest no real toast is shown (a test passes its own `toast`).
+Exit: 0 done / none pending · 1 alerts pending · 2 usage.
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import subprocess
+import sys
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+HERE = Path(__file__).resolve().parent
+RULE = "OWNER-STOP-ALERT-1 (E-3, rule #6 (r))"
+OFF_VAR, TOAST_VAR, DIR_VAR, PS_VAR = "OWNER_ALERT", "OWNER_ALERT_TOAST", "OWNER_ALERT_DIR", "OWNER_ALERT_POWERSHELL"
+POWERSHELL = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+TOAST_TIMEOUT_S = 20
+KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
+         "refused-resume": "Spectricom: a resume of your stop was refused",
+         "executor-auth": "Spectricom: executor login failed",
+         "refire-cap": "Spectricom: a third fire needs your go",
+         "test": "Spectricom: owner alert test"}
+EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2
+TEXT_MAX = 2000
+_CTRL = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def _off(var: str, env=None) -> bool:
+    return "".join(str((os.environ if env is None else env).get(var, "")).split()).lower() == "off"
+
+
+def alert_dir(orch_dir=None) -> Path:
+    d = os.environ.get(DIR_VAR, "").strip()
+    return Path(d) if d else Path(orch_dir or HERE) / "state" / "owner-alerts"
+
+
+def _records(d: Path, acked: bool = True) -> list[dict]:
+    out = []
+    for sub in ([d, d / "acked"] if acked else [d]):
+        for p in sorted(sub.glob("*.json")) if sub.is_dir() else []:
+            try:
+                r = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(r, dict):
+                r["_path"] = str(p)
+                out.append(r)
+    return out
+
+
+def _write(p: Path, rec: dict) -> None:
+    tmp = p.with_name(p.name + ".%d.tmp" % os.getpid())
+    tmp.write_text(json.dumps({k: v for k, v in rec.items() if not k.startswith("_")}, indent=2, ensure_ascii=False),
+                   encoding="utf-8")
+    os.replace(tmp, p)
+
+
+def ps_quote(s: str) -> str:
+    """A PowerShell single-quoted literal: control characters become spaces, ' doubles."""
+    return "'" + _CTRL.sub(" ", str(s)).replace("'", "''") + "'"
+
+
+def toast_script(title: str, body: str) -> str:
+    return ("[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = "
+            "WindowsRuntime] > $null; "
+            "$t = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+            "[Windows.UI.Notifications.ToastTemplateType]::ToastText02); "
+            "$x = $t.GetElementsByTagName('text'); "
+            "$x.Item(0).AppendChild($t.CreateTextNode(%s)) > $null; "
+            "$x.Item(1).AppendChild($t.CreateTextNode(%s)) > $null; "
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier(%s).Show("
+            "[Windows.UI.Notifications.ToastNotification]::new($t))"
+            % (ps_quote(title[:80]), ps_quote(body[:400]), ps_quote(TOAST_APP_ID)))
+
+
+def show_toast(title: str, body: str, runner: Optional[Callable] = None) -> str:
+    """One Windows toast through powershell.exe -EncodedCommand (the text never meets a shell). What happened, in words."""
+    if _off(TOAST_VAR):
+        return "toast off (%s=off) — the record stands" % TOAST_VAR
+    if runner is None and os.environ.get("PYTEST_CURRENT_TEST"):
+        return "toast not shown (under pytest) — the record stands"
+    exe = os.environ.get(PS_VAR, "").strip() or POWERSHELL
+    if runner is None and not Path(exe).is_file():
+        return "toast not shown (no %s) — the record stands" % exe
+    enc = base64.b64encode(toast_script(title, body).encode("utf-16-le")).decode("ascii")
+    try:
+        r = (runner or subprocess.run)([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
+                                       capture_output=True, text=True, timeout=TOAST_TIMEOUT_S,
+                                       stdin=subprocess.DEVNULL)
+    except Exception as e:                     # timeout, interop off, exec format error
+        return "toast failed (%s) — the record stands" % (type(e).__name__ + (": %s" % e if str(e) else ""))[:200]
+    if r.returncode == 0:
+        return "desktop toast shown"
+    err = " ".join(str(r.stderr or r.stdout or "").split())[:160]
+    return "toast failed (rc %s: %s) — the record stands" % (r.returncode, err)
+
+
+def push(kind: str, text: str, key: Optional[str] = None, orch_dir=None, toast: Optional[Callable] = None,
+         now: Optional[datetime] = None) -> str:
+    """One event: one record + one toast, alone (never batched with another). Never raises; returns what happened."""
+    try:
+        if _off(OFF_VAR):
+            return "owner alert off (%s=off) — not pushed" % OFF_VAR
+        d = alert_dir(orch_dir)
+        key = key or "%s:%s" % (kind, text)
+        for r in _records(d):
+            if r.get("key") == key:
+                return "owner alert already pushed for this (%s, %s)" % (r.get("id"), r.get("state"))
+        at = now or datetime.now()
+        d.mkdir(parents=True, exist_ok=True)
+        stem = "%s-%s" % (at.strftime("%Y%m%dT%H%M%S"), re.sub(r"[^a-z0-9-]", "-", kind.lower()))
+        n, p = 1, d / (stem + ".json")
+        while p.exists() or (d / "acked" / p.name).exists():
+            n += 1
+            p = d / ("%s-%d.json" % (stem, n))
+        rec = {"id": p.stem, "kind": kind, "title": KINDS.get(kind, "Spectricom: owner alert"),
+               "text": str(text)[:TEXT_MAX], "key": key, "at": at.isoformat(timespec="seconds"), "pid": os.getpid(),
+               "state": "pending", "toast": None, "rule": RULE}
+        _write(p, rec)
+        rec["toast"] = (toast or show_toast)(rec["title"], rec["text"])
+        _write(p, rec)
+        return "owner alert %s (%s) — %s" % (rec["id"], p.parent, rec["toast"])
+    except Exception as e:                     # never takes a caller down
+        return "owner alert failed (%s)" % e
+
+
+def pending(orch_dir=None) -> list[dict]:
+    return [r for r in _records(alert_dir(orch_dir), acked=False) if r.get("state") == "pending"]
+
+
+def ack(ids: list, by: str, orch_dir=None, all_: bool = False, now: Optional[datetime] = None) -> list[str]:
+    d, out = alert_dir(orch_dir), []
+    for r in pending(orch_dir):
+        if all_ or r.get("id") in ids:
+            r.update(state="acked", acked_by=by, acked_at=(now or datetime.now()).isoformat(timespec="seconds"))
+            (d / "acked").mkdir(parents=True, exist_ok=True)
+            src = Path(r["_path"])
+            _write(d / "acked" / src.name, r)
+            src.unlink(missing_ok=True)
+            out.append("acked %s (%s) by %s" % (r["id"], r.get("kind"), by))
+    return out
+
+
+def main(argv: Optional[list] = None, orch_dir=None) -> int:
+    ap = argparse.ArgumentParser(prog="owner_alert.py", description="George-only stops, pushed at once, alone")
+    sub = ap.add_subparsers(dest="cmd")
+    p1 = sub.add_parser("pending")
+    p1.add_argument("--json", action="store_true")
+    p2 = sub.add_parser("ack")
+    p2.add_argument("ids", nargs="*")
+    p2.add_argument("--all", action="store_true")
+    p2.add_argument("--by", required=True)
+    sub.add_parser("test")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
+        return EXIT_USAGE
+    if a.cmd == "pending":
+        rs = pending(orch_dir)
+        if a.json:
+            print(json.dumps([{k: v for k, v in r.items() if not k.startswith("_")} for r in rs], indent=2,
+                             ensure_ascii=False))
+        else:
+            for r in rs:
+                print("🚨 %s %s — %s [%s]" % (r.get("id"), r.get("kind"), r.get("text"), r.get("toast")))
+            print("%d owner alert(s) pending in %s" % (len(rs), alert_dir(orch_dir)))
+        return EXIT_PENDING if rs else EXIT_OK
+    if a.cmd == "ack":
+        if not a.ids and not a.all:
+            print("ack: name an alert id or --all")
+            return EXIT_USAGE
+        lines = ack(a.ids, a.by, orch_dir, all_=a.all)
+        print("\n".join(lines) if lines else "nothing pending matched — nothing acked")
+        return EXIT_OK
+    if a.cmd == "test":
+        print(push("test", "Owner alert test from %s — if you read this, George-only stops reach your desktop."
+                   % HERE, key="test:%s" % datetime.now().isoformat(), orch_dir=orch_dir))
+        return EXIT_OK
+    ap.print_usage()
+    return EXIT_USAGE
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -319,6 +319,34 @@ def notify_slack(text: str) -> str:
         return f"Slack send failed ({e})"
 
 
+# [OWNER-STOP-ALERT-1] Kanban 1504 (backlog 1492; retro 12-04→12-11 §6 (a), E-3 as code, #6 (r), L-769: a two-product-
+# reds stop sat 3 h 49 m on 12-10; RA-3: only adds a check). Every George-only pause — a pause owner_stop() names (two
+# product reds, a SAFETY-tier red, executor-auth) — a refused resume of one, and the executor-auth watch's alert are
+# pushed to George the moment they happen, each on its own, through owner_alert.push: one record in
+# state/owner-alerts/ (Gemma's tick: `owner_alert.py pending`, exit 1 while one waits) and one desktop toast. The re-fire
+# cap's refusal is pushed by prefire (refire_problems). notify_slack is unchanged (no webhook is configured on this
+# laptop: it says so). Never raises; OWNER_ALERT=off stops it.
+def owner_push(kind: str, text: str, key: Optional[str] = None) -> str:
+    try:
+        import owner_alert
+        return owner_alert.push(kind, text, key=key, orch_dir=ORCH_DIR)
+    except Exception as e:
+        return f"owner alert failed ({e})"
+
+
+def owner_stop_alert_text(n: dict, why: str) -> str:
+    """[OWNER-STOP-ALERT-1] a George-only pause as one alert: what stopped, why only he lifts it, the command."""
+    return (f"Queue PAUSED {n.get('at')} — {n.get('reason')}: {why}, a stop only you lift. Next brief: "
+            f"{n.get('next_brief') or '(queue empty)'}. Lift it with: {n.get('resume')}"
+            + (f" — {n['detail']}" if n.get("detail") else ""))
+
+
+def refused_resume_text(reason, at, form: str) -> str:
+    """[OWNER-STOP-ALERT-1] a refused `resume` of a George-only pause, as one alert."""
+    return (f"A resume ({form}) of the pause {reason} (since {at}) was refused — {owner_stop(reason)}, a stop only "
+            f"you lift. It waits for you: {owner_resume_command(str(reason))}")
+
+
 def _write_json_atomic(path, data) -> None:
     """Write JSON so no reader ever sees it half-written: a temp file beside it (per process and thread),
     then os.replace. queue-state.json was written in place, and a reader that caught it mid-write read
@@ -443,6 +471,7 @@ def auth_watch_tick(probe: Optional[Callable] = None, now: Optional[datetime] = 
     print(f"[QUEUE] 🚨🚨 EXECUTOR-AUTH ALERT — first failure {at}: {v.detail} — {alert['fix']} "
           f"(the watch found it; the next fire would pause the queue)")
     alert["notify"] = notify_slack(auth_alert_text(alert))
+    owner_push("executor-auth", auth_alert_text(alert), key=f"executor-auth-watch:{v.kind}:{at}")  # [OWNER-STOP-ALERT-1]
     try:
         _write_json_atomic(auth_alert_file(), alert)
     except OSError:
@@ -1237,6 +1266,10 @@ def request_control(action: str, reset_consecutive: bool = False, wait_s: float 
     if action == "resume" and status != "paused" and not reset_consecutive:
         return 0, f"daemon is {status}, not paused — nothing to resume"
     if action == "resume" and status == "paused" and owner_stop(st.get("paused_reason")):   # [ORCH-RESUME-GUARD-1]
+        # [OWNER-STOP-ALERT-1] the refused resume goes to George at once, alone (one alert per pause)
+        owner_push("refused-resume", refused_resume_text(st.get("paused_reason"), st.get("paused_at"),
+                                                         _resume_form(reason, reset_consecutive)),
+                   key=f"refused-resume:{st.get('paused_reason')}:{st.get('paused_at')}")
         return 3, "⛔ " + owner_stop_refusal(st.get("paused_reason"), _resume_form(reason, reset_consecutive)) + \
             " — nothing written"
     if action == "owner-resume":                                                           # [ORCH-RESUME-GUARD-1]
@@ -1960,6 +1993,11 @@ class QueueDaemon:
             except OSError:
                 pass
         print(f"[QUEUE] 📣 pause notice {pause_notice_file()} — {notice['slack']}")
+        why = owner_stop(notice.get("reason"))
+        if why:                                   # [OWNER-STOP-ALERT-1] a stop only George lifts: to him, at once, alone
+            said = owner_push("owner-stop", owner_stop_alert_text(notice, why),
+                              key=f"owner-stop:{notice.get('reason')}:{notice.get('at')}")
+            print(f"[QUEUE] 🚨 owner alert (a stop only George lifts) — {said}")
 
     def _clear_pause_notice(self):
         """[ORCH-LANE-1] O2: leaving the pause removes its notice, and an unsent one is not sent."""
@@ -2373,6 +2411,9 @@ class QueueDaemon:
         elif action == "resume" and self.status == "paused" and owner_stop(self.paused_reason):
             # [ORCH-RESUME-GUARD-1] every resume form — bare, exact --reason, free text, --reset-consecutive
             result = owner_stop_refusal(self.paused_reason, _resume_form(req.get("reason"), reset))
+            owner_push("refused-resume", refused_resume_text(self.paused_reason, self.paused_at,   # [OWNER-STOP-ALERT-1]
+                                                             _resume_form(req.get("reason"), reset)),
+                       key=f"refused-resume:{self.paused_reason}:{self.paused_at}")
         elif action == "owner-resume":
             result = self._owner_resume(req, rid)
         elif expired:

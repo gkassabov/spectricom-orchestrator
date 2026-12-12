@@ -22,6 +22,7 @@ The prompt carries a `## BUILD CHECK` section (outside the block George copies) 
   - count: MedicationRequest?subject=Patient/1308c5e1-…&status=active == 0     a search's total (==, >=, <=, >, <)
   - login: sit-chen-park@spectricom.local        a Practitioner with that email exists (dev store)
   - typed: "Starting menopausal hormone …"       words the agent types: nothing to find, listed so it is covered
+  - driver-waiver: "Begin visit" — <why, 3+ words>   [T2-PROMPT-CHOICES-1] a choice the T1 driver does not make, declared
 Coverage — the script also reads the prompt itself (outside BUILD CHECK) and refuses anything named there that no
 entry covers: every "double-quoted" or “curly-quoted” text, every `<Type>/<id>` reference, every email, every
 medicine-looking phrase (`<words> <number> mg|mcg|g|mL|IU|units`), and the words "visit type" with no visit-type entry.
@@ -34,12 +35,23 @@ Defaults: --source = clinical-mp's project_dir (config/repos.yaml); --ref = the 
 4ca5c6cd-a81f-43c0-b6c9-6d2e19ae20c3 — the store's login must be in it, else nothing is read (never the pilot's, never
 Dr K's). Read-only: git grep / git show, and HTTP GET (the token exchange aside). The live checkout's working tree is
 never read — the ref is (rule B).
+[T2-PROMPT-CHOICES-1] Kanban (backlog 1493; retro 12-04 → 12-11 §13, E-4 as code, #24, L-770: 12-10 J5 BLOCKED — the
+prompt said Confirm, the AI lines also needed Remove / Dismiss; RA-3): the choices the prompt tells the agent to make
+(a quoted text after press / click / tap / choose / select / pick / tick / untick / answer, and the quoted texts chained
+after it by , / | or and then) are checked against the T1 driver's own choices — scripts/pilot_t1.py's click / clicktext /
+check / select / decide texts and scripts/pilot_t1_driver.mjs's AI-line loop (Confirm, Remove, Dismiss). Refused (exit
+1): a choice the driver never makes (of alternatives joined by "or", one is enough); a prompt naming one of the AI-line
+choices but not all three; a prompt that signs (the driver's Sign press) without the Longevity question's answer the
+driver gives before it ("Enrol"). A deliberate choice beyond T1 is declared `- driver-waiver: "<choice>" — <why>` (listed,
+not failed). The driver unreadable ⇒ exit 2 (fails closed); T2_PROMPT_CHOICES=off ⇒ not judged (said). T3r prompts are
+checked the same way.
 Exit: 0 every entry found and everything named covered — say "ready" · 1 something missing or uncovered — NOT ready ·
 2 not judged (usage, no BUILD CHECK section, the source / ref / build-info / store / login / project unusable).
 """
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -61,7 +73,12 @@ EXIT_READY, EXIT_NOT_READY, EXIT_NOT_JUDGED = 0, 1, 2
 RULING = "D-S7CORE78-03 (George 2026-12-09 13:45 ET), T2-PROMPT-BUILD-CHECK (George 2026-12-10 15:55 ET G-1)"
 SOURCE_KINDS = ("label", "visit-type", "medicine", "regimen")
 STORE_KINDS = ("plan", "fact", "count", "login")
-KINDS = SOURCE_KINDS + STORE_KINDS + ("typed",)
+WAIVER = "driver-waiver"                          # [T2-PROMPT-CHOICES-1] a declared choice beyond the T1 driver
+KINDS = SOURCE_KINDS + STORE_KINDS + ("typed", WAIVER)
+CHOICES_VAR = "T2_PROMPT_CHOICES"
+CHOICES_RULE = "E-4 (George 2026-12-10, retro 12-04→12-11 #24 / L-770), T2-PROMPT-CHOICES-1"
+DRIVER_PY, DRIVER_MJS = HERE / "pilot_t1.py", HERE / "pilot_t1_driver.mjs"
+WAIVER_MIN_WORDS = 3
 EXCLUDE = (":(exclude)**/__tests__/**", ":(exclude)**/*.test.*", ":(exclude)**/*.spec.*", ":(exclude)sit/**",
            ":(exclude)**/__fixtures__/**", ":(exclude)**/__mocks__/**")
 
@@ -114,9 +131,13 @@ def parse_entries(section: str) -> tuple[list[dict], list[str]]:
         if kind not in KINDS:
             problems.append("BUILD CHECK line has an unknown kind %r: %s" % (kind, raw.strip()))
             continue
-        values = quoted_all(rest) if kind in SOURCE_KINDS + ("plan", "typed") else [rest.strip("` ")]
+        values = quoted_all(rest) if kind in SOURCE_KINDS + ("plan", "typed", WAIVER) else [rest.strip("` ")]
         if not values:
             problems.append("BUILD CHECK %s line names nothing in quotes: %s" % (kind, raw.strip()))
+            continue
+        if kind == WAIVER and len(re.findall(r"[A-Za-z0-9][\w'-]*", _QUOTED.sub(" ", rest))) < WAIVER_MIN_WORDS:
+            problems.append("BUILD CHECK driver-waiver line gives no reason (%d+ words after the quotes): %s"
+                            % (WAIVER_MIN_WORDS, raw.strip()))
             continue
         entries.append({"kind": kind, "rest": rest, "values": values, "line": raw.strip()})
     return entries, problems
@@ -300,8 +321,116 @@ def uncovered(rest: str, entries: list[dict]) -> list[str]:
     return uniq
 
 
-def check(text: str, source: Optional[Source], store) -> tuple[int, list[str]]:
-    """(exit code, report lines). `store` None ⇒ store entries are not judged (exit 2 if any)."""
+# ── [T2-PROMPT-CHOICES-1] the T1 driver's choices, read from its own source ────────────────────────────────────────
+_DRV_OP = re.compile(r'\{"op": "(?:click|clicktext|check|select)"[^{}]*?\{?\s*"(?:text|label)": "([^"]+)"')
+_DRV_DECIDE = re.compile(r'"op": "decide".*?\}\)', re.DOTALL)
+_DRV_LOOP = re.compile(r"for \(const name of \[([^\]]*)\]\)")
+_CHOICE = re.compile(r'\b(?:press|click|tap|choose|select|pick|tick|untick|answer)\b[^"“”\n.;]{0,40}?["“]([^"”\n]+)["”]',
+                     re.IGNORECASE)
+_CHAIN = re.compile(r'(?P<sep>(?:\s|,|/|\||\bor\b|\band\b|\bthen\b)*)["“](?P<q>[^"”\n]+)["”]', re.IGNORECASE)
+_ARROWS = re.compile(r"[→▸›»]+")
+
+
+def choice_norm(s: str) -> str:
+    return norm(_ARROWS.sub(" ", s))
+
+
+class Driver:
+    """What the T1 driver chooses: `choices` {normalised: as written}; `review` the AI-line loop's buttons, in order;
+    `sign` the Sign press; `longevity` the boxes its sign step ticks before it (the Longevity question)."""
+
+    def __init__(self, choices: dict, review: list, sign: Optional[str], longevity: list):
+        self.choices, self.review, self.sign, self.longevity = choices, review, sign, longevity
+
+
+def driver_choices(py: Path = DRIVER_PY, mjs: Path = DRIVER_MJS) -> tuple[Optional[Driver], str]:
+    """(the driver, "") or (None, why it cannot be read) — read from the source, never run."""
+    try:
+        py_text, mjs_text = Path(py).read_text(encoding="utf-8"), Path(mjs).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        return None, "the T1 driver cannot be read (%s)" % e
+    found = _DRV_OP.findall(py_text)
+    for body in _DRV_DECIDE.findall(py_text):
+        found += re.findall(r'"otherwise": "([^"]+)"', body) + re.findall(r'\["[^"]+", "([^"]+)"\]', body)
+    loop = _DRV_LOOP.search(mjs_text)
+    review = re.findall(r"'([^']+)'", loop.group(1)) if loop else []
+    sign_body = py_text.split("    def sign(self)", 1)[1].split("\n    def ", 1)[0] if "    def sign(self)" in py_text else ""
+    sign_ops = _DRV_OP.findall(sign_body)
+    longevity = list(dict.fromkeys(re.findall(r'\{"op": "check", "label": "([^"]+)"', sign_body)))
+    sign = next((t for t in reversed(sign_ops) if choice_norm(t).startswith("sign")), None)
+    if not found or not review or not sign or not longevity:
+        return None, ("the T1 driver's choices cannot be read from %s / %s (choices %d, AI-line loop %s, sign %s, "
+                      "Longevity box %s)" % (Path(py).name, Path(mjs).name, len(found), review or "none", sign,
+                                             longevity or "none"))
+    choices = {}
+    for t in found + review:
+        choices.setdefault(choice_norm(t), t)
+    return Driver(choices, review, sign, longevity), ""
+
+
+def prompt_choices(rest: str) -> list[list[str]]:
+    """The choices the prompt tells the agent to make: each a list of alternatives ("or" / | / slash between them)."""
+    out: list[list[str]] = []
+    for m in _CHOICE.finditer(rest):
+        group, pos = [m.group(1)], m.end()
+        out.append(group)
+        while True:
+            c = _CHAIN.match(rest, pos)
+            if not c or "\n" in c.group("sep"):
+                break
+            sep = c.group("sep").lower()
+            if re.search(r"\bor\b|\||/", sep):
+                group.append(c.group("q"))
+            else:
+                group = [c.group("q")]
+                out.append(group)
+            pos = c.end()
+    return out
+
+
+def judge_choices(rest: str, entries: list[dict], driver: Driver) -> tuple[list[str], int]:
+    """(report lines, how many refused) — every choice one the driver makes, the driver's linked choices whole."""
+    waived = {choice_norm(v) for e in entries if e["kind"] == WAIVER for v in e["values"]}
+    named = {choice_norm(q) for q in quoted_all(rest)} | waived
+    lines, bad, seen, n = [], 0, set(), 0
+    for alts in prompt_choices(rest):
+        keys = [choice_norm(a) for a in alts]
+        if tuple(keys) in seen:
+            continue
+        seen.add(tuple(keys))
+        n += 1
+        if any(k in driver.choices or k in waived for k in keys):
+            continue
+        bad += 1
+        lines.append("❌ choice %s — the T1 driver never makes it (scripts/pilot_t1.py, pilot_t1_driver.mjs): mirror "
+                     "the driver's choices, or declare `- driver-waiver: \"%s\" — <why>` (%s)"
+                     % (" | ".join('"%s"' % a for a in alts), alts[0], CHOICES_RULE))
+    review = [choice_norm(r) for r in driver.review]
+    if any(r in named for r in review):
+        missing = [driver.review[i] for i, r in enumerate(review) if r not in named]
+        if missing:
+            bad += 1
+            lines.append("❌ the prompt names the AI-line review but not %s — the T1 driver presses %s on the AI lines "
+                         "(%s)" % (", ".join('"%s"' % x for x in missing),
+                                   ", then ".join('"%s"' % x for x in driver.review), CHOICES_RULE))
+    if driver.sign and choice_norm(driver.sign) in {k for alts in prompt_choices(rest) for k in map(choice_norm, alts)}:
+        missing = [x for x in driver.longevity if choice_norm(x) not in named]
+        if missing:
+            bad += 1
+            lines.append("❌ the prompt signs (\"%s\") but never answers the Longevity question (%s) — the T1 driver "
+                         "does, before Sign (%s)" % (driver.sign, ", ".join('"%s"' % x for x in missing), CHOICES_RULE))
+    for e in entries:
+        if e["kind"] == WAIVER:
+            lines.append("· driver-waiver %s — declared beyond the T1 driver: %s" % (e["values"][0][:60], e["line"][:160]))
+    if not bad:
+        lines.append("✅ choices — %d named, each one the T1 driver makes or a declared driver-waiver (%s)"
+                     % (n, CHOICES_RULE))
+    return lines, bad
+
+
+def check(text: str, source: Optional[Source], store, driver: Optional[Driver] = None) -> tuple[int, list[str]]:
+    """(exit code, report lines). `store` None ⇒ store entries are not judged (exit 2 if any). `driver` None ⇒ the
+    choices are not judged ([T2-PROMPT-CHOICES-1]: main always passes the T1 driver, unless T2_PROMPT_CHOICES=off)."""
     section, rest = split_prompt(text)
     if section is None:
         return EXIT_NOT_JUDGED, ["✗ no `## BUILD CHECK` section — nothing can be checked; NOT ready (%s)" % RULING]
@@ -316,6 +445,8 @@ def check(text: str, source: Optional[Source], store) -> tuple[int, list[str]]:
         if kind == "typed":
             lines.append("· typed %s — words the agent types; nothing to find" % e["values"][0][:60])
             continue
+        if kind == WAIVER:
+            continue                                   # [T2-PROMPT-CHOICES-1] judged with the choices
         if kind in SOURCE_KINDS:
             if source is None:
                 unjudged += 1
@@ -344,6 +475,10 @@ def check(text: str, source: Optional[Source], store) -> tuple[int, list[str]]:
     for u in uncovered(rest, entries):
         bad += 1
         lines.append("❌ named in the prompt, no BUILD CHECK entry covers it: %s" % u)
+    if driver is not None:                             # [T2-PROMPT-CHOICES-1]
+        more, refused = judge_choices(rest, entries, driver)
+        lines += more
+        bad += refused
     if bad:
         code = EXIT_NOT_READY
         lines.append("NOT READY — %d missing or uncovered; do not say ready (%s)" % (bad, RULING))
@@ -410,6 +545,15 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
         print("✗ %s — NOT JUDGED" % why)
         return EXIT_NOT_JUDGED
     head.append("build source %s at %s%s" % (src_dir, ref[:12], "" if a.ref else " (the sha %s serves)" % a.app))
+    driver = None                                       # [T2-PROMPT-CHOICES-1]
+    if "".join(os.environ.get(CHOICES_VAR, "").split()).lower() == "off":
+        head.append("· choices not judged (%s=off)" % CHOICES_VAR)
+    else:
+        driver, why = driver_choices(DRIVER_PY, DRIVER_MJS)
+        if driver is None:
+            print("✗ %s — the choices cannot be judged; NOT JUDGED (%s=off skips them)" % (why, CHOICES_VAR))
+            return EXIT_NOT_JUDGED
+        head.append("T1 driver choices: %d (%s / %s)" % (len(driver.choices), DRIVER_PY.name, DRIVER_MJS.name))
     store = None
     if not a.no_store:
         env = env_values(Path(a.env_file) if a.env_file else src_dir / ".env",
@@ -426,7 +570,7 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
                   "pilot's or Dr K's) — NOT JUDGED" % (proj, a.project))
             return EXIT_NOT_JUDGED
         head.append("dev store %s, project %s (GET only)" % (a.store, proj))
-    code, lines = check(text, source, store)
+    code, lines = check(text, source, store, driver)
     if a.json:
         print(json.dumps({"exit": code, "context": head, "lines": lines}, indent=2, ensure_ascii=False))
     else:

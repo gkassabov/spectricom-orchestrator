@@ -2418,15 +2418,40 @@ def refire_problems(filepath: Path) -> list[str]:
     if not over:
         return []
     said = " · ".join(f"row {r}: {'; '.join(ev)}" for r, ev in over.items())
-    return ["REFIRE ❌ Kanban row(s) %s already have %d failed attempts — %s. A third fire goes to George first, alone, "
-            "with this evidence (%s; PREFIRE_REFIRE_CAP=off skips it)" % (", ".join(over), REFIRE_CAP, said, REFIRE_RULING)]
+    line = ("REFIRE ❌ Kanban row(s) %s already have %d failed attempts — %s. A third fire goes to George first, alone, "
+            "with this evidence (%s; PREFIRE_REFIRE_CAP=off skips it)" % (", ".join(over), REFIRE_CAP, said, REFIRE_RULING))
+    _owner_push_refire(filepath, line)
+    return [line]
+
+
+def _owner_push_refire(filepath: Path, line: str) -> None:
+    """[OWNER-STOP-ALERT-1] Kanban 1504 (backlog 1492, E-3): the cap's refusal reaches George at once, on its own — one
+    alert per brief (owner_alert.push; its record beside the queue dir's state/). Never raises."""
+    try:
+        import owner_alert
+        owner_alert.push("refire-cap", "%s: %s" % (Path(filepath).name, line),
+                         key="refire-cap:%s" % Path(filepath).name, orch_dir=QUEUE_DIR.parent)
+    except Exception:
+        pass
+
+
+# [ASK-LINT-1] Kanban 1506 (backlog 1494; retro 12-04→12-11 §13, rule #5, L-767 / L-772; RA-3: only adds a check): every
+# ask to George a brief carries — each item of an OPEN ITEMS / ASKS section, every "Ask George" item — names the call
+# and its reason (`Rec: <call> — <why>`); one without is refused at enqueue (`prefire.py --enqueue` and the daemon's
+# enqueue), before it reaches George. The fire does not judge it. ask_lint.py is the one reader; ASK_LINT=off skips it.
+def ask_problems(filepath: Path) -> list[str]:
+    try:
+        import ask_lint
+    except Exception as e:                                               # fails closed
+        return ["ASK ❌ ASK-LINT — ask_lint cannot be loaded (%s); ASK_LINT=off skips it" % e]
+    return ask_lint.brief_problems(filepath)
 
 
 def enqueue_problems(filepath: Path, config: Optional[Path] = None) -> list[str]:
     """What `queue_daemon.py enqueue` refuses a brief for: QHDR and HBN always (QUEUE-GUARDS-1), then DRY (SD-6(a):
     "or that is being enqueued"), switched by `config` (the daemon's config/repos.yaml) — [] from DRY when it is not on
     (dryrun_on). LIVE (SCRIPT-LIVE-PROBE-1) is judged beside DRY."""
-    shape = queue_header_problems(filepath) + handback_name_problems(filepath)
+    shape = queue_header_problems(filepath) + handback_name_problems(filepath) + ask_problems(filepath)   # [ASK-LINT-1]
     return shape + (dry_run_problems(filepath) + live_run_problems(filepath) + claim_problems(filepath)
                     if dryrun_on(config) else [])                       # CLAIM [LANE-CLAIM-VERIFY-1] beside LIVE
 
@@ -2925,6 +2950,8 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     failures: list[str] = []
 
     failures += refire_problems(filepath)                               # REFIRE [REFIRE-CAP-2] H-2, at the fire
+    if enqueue:
+        failures += ask_problems(filepath)                              # ASK [ASK-LINT-1] at enqueue, not the fire
     a1, _ = check_kanban(filepath)
     if a1:
         failures.append(a1)
