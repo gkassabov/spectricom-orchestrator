@@ -212,6 +212,12 @@ class Daemon:
                           ("REPOS_CONFIG", cfg), ("LOG_DIR", tmp_path / "logs")):
             monkeypatch.setattr(queue_daemon, name, val)
         monkeypatch.setattr(slack_notify, "send_slack", lambda text, blocks=None: True)
+        # [EXEC-AUTH-FIXTURE-CLOCK-1] boot card rule #25: the daemon calls executor_auth.probe() with no `now`, so the
+        # fixture's loginExpiresAt (NOW + 29 days) was judged against the wall clock and went red on 2026-12-10. The
+        # probe is the real one; only its clock is the frozen NOW, as in P-C1.
+        real_probe = executor_auth.probe
+        monkeypatch.setattr(executor_auth, "probe", lambda env=None, now=None, within_s=None:
+                            real_probe(env=env, now=now or NOW, within_s=within_s))
         self.d = queue_daemon.QueueDaemon()
         self.d.start_running = True
         self.d.config.update(cooldown_seconds=0, model="m", effort="e")
