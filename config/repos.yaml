@@ -409,6 +409,22 @@ repos:
     dry_required_runs:
       - name: "tsc -p server"
         pattern: 'tsc\b[^\n]*?-p\s+server\b|npm run typecheck\b'
+    # PREFIRE-AGENT-GATE-RUN-1 (S7-CORE-82 OPX-5 gate missing; L-802; RA-3): a patch touching a non-test file under
+    # these paths (writers the agent daemon also calls) shows the agent-gate tests passing in its DRY RUN block.
+    dry_required_runs_when:
+      - name: "agent-gate tests (agent-write-gate-1)"
+        pattern: 'agent-write-gate-1\b'
+        paths: ["src/lib/**", "src/daemon/**", "server/**"]
+    # PREFIRE-SIT-STRING-GREP-1 (L-803; RA-3): rendered words a patch adds or removes are grepped here at enqueue.
+    sit_string_roots: ["sit"]
+    # PREFIRE-MOUNT-READ-PIN-1 (L-801; RA-3): a test that counts these calls and imports a file reaching a new one
+    # is named in the DRY RUN block.
+    mount_read_pins:
+      calls: ["searchResources", "searchOne", "searchResourcePages", "readResource", "readReference",
+              "useSearchResources", "useSearchOne", "useResource"]
+      client_args: ["medplum"]
+      readers: ["*.tsx", "*.jsx", "use[A-Z]*.ts", "use-*.ts"]
+      roots: ["src"]
 
   orchestrator:
     # AUTO-PUSH-AFTER-MERGE-1 (H-1; George 2026-12-10 23:49 ET "h1,4 ok"): the daemon pushes the merge target
@@ -434,6 +450,9 @@ repos:
     test_cmd: "pytest -q tests/"
     # PREFIRE-PIN-GREP-1: the test files prefire greps at enqueue for what a brief's patch changes.
     pin_grep_roots: ["tests"]
+    # PREFIRE-SCAN-LITERAL-GREP-1 (L-799; RA-3): a test here that reads source text and holds a name a patch adds is
+    # named in the DRY RUN block or under RULE #8.
+    scan_literal_roots: ["tests"]
     # ORCH-LEAN-GATE-1 (D-S7CORE54-77): the build leg compiles; the suite runs ONCE per route, as the unit leg
     # (its test command) — it ran twice before (build 112 s + unit 108 s, route 000000697). AC-ORCH1-09 still gates the lane.
     build_gate_cmd: "python3 -m py_compile orchestrator.py queue_daemon.py prefire.py admission.py canon_assert.py executor_auth.py"

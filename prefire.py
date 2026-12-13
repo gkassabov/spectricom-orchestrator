@@ -3142,6 +3142,488 @@ def dry_required_problems(filepath: Path) -> list[str]:
     return out
 
 
+# ── [PREFIRE-AGENT-GATE-RUN-1] a shared-writer change shows the agent-gate tests passing in its dry run ───────────────
+# S7-CORE-82 OPX-5 escaped gate "agent-gate tests for shared writers"; L-802: the e9r–e12 practice-stamp ask sat in
+# writers under src/lib that the agent daemon also calls, passed four route gates and turned main red ~1 h 49 m
+# (agent-write-gate-1 P-B5) — no dry run had run the agent-gate tests. A repo's repos.yaml block may list
+# `dry_required_runs_when`: runs like `dry_required_runs`, each with `paths` (globs, read as the PIN helper globs are).
+# A run is required only when the brief's patch touches a non-test file under one of its paths; it then must show
+# passing in the '## DRY RUN (pasted)' block exactly as DRYREQ reads a run. No readable patch ⇒ not judged (the route
+# gate's related set is the check). A malformed key fails closed. PREFIRE_DRY_REQUIRED=off or
+# PREFIRE_AGENT_GATE_RUN=off skips it.
+DRYWHEN_ENV = "PREFIRE_AGENT_GATE_RUN"
+DRYWHEN_KEY = "dry_required_runs_when"
+DRYWHEN_RULE = "PREFIRE-AGENT-GATE-RUN"
+DRYWHEN_RULING = ('S7-CORE-82 OPX-5 gate missing (agent-gate tests for shared writers), L-802; RA-3 (George '
+                  '2026-11-28 10:13 ET "yes on ra 1-8": a change that only adds a check)')
+
+
+def _floor_patch_lines(text: str) -> dict:
+    """{path: {"kind": added | deleted | modified, "plus": [added line bodies], "minus": [removed line bodies]}}."""
+    out: dict = {}
+    cur = None
+    for line in text.splitlines():
+        m = _DIFF_GIT.match(line)
+        if m:
+            cur = out.setdefault(m.group(2), {"kind": "modified", "plus": [], "minus": []})
+            continue
+        if cur is None:
+            continue
+        if line.startswith("new file mode"):
+            cur["kind"] = "added"
+        elif line.startswith("deleted file mode"):
+            cur["kind"] = "deleted"
+        elif line.startswith("---") or line.startswith("+++"):
+            continue
+        elif line.startswith("+"):
+            cur["plus"].append(line[1:])
+        elif line.startswith("-"):
+            cur["minus"].append(line[1:])
+    return out
+
+
+def _floor_changes(filepath: Path) -> Optional[dict]:
+    """The merged _floor_patch_lines of every readable patch the brief names; None when it names none."""
+    texts = _pin_patch_texts(filepath)
+    if not texts:
+        return None
+    out: dict = {}
+    for t in texts:
+        for path, c in _floor_patch_lines(t).items():
+            have = out.setdefault(path, {"kind": c["kind"], "plus": [], "minus": []})
+            have["plus"] += c["plus"]
+            have["minus"] += c["minus"]
+    return out
+
+
+def dry_required_when_problems(filepath: Path) -> list[str]:
+    """DRYWHEN. [] when off, when the repo has no `dry_required_runs_when`, when no patch is readable, or when every
+    run the patch's paths call for shows passing in the DRY RUN block; else one 'DRYWHEN ❌ …' line per missing run."""
+    if dry_required_off() or os.environ.get(DRYWHEN_ENV, "").strip().lower() == "off":
+        return []
+    repo = queue_header(filepath).get("repo")
+    runs = _repo_entry(repo).get(DRYWHEN_KEY)
+    if runs is None:
+        return []
+    if not (isinstance(runs, list) and runs and all(
+            isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()
+            and isinstance(r.get("pattern"), str) and r["pattern"].strip()
+            and isinstance(r.get("paths"), list) and r["paths"]
+            and all(isinstance(p, str) and p.strip() for p in r["paths"]) for r in runs)):
+        return ["DRYWHEN ❌ %s — repos.yaml %s.%s is not a list of {name, pattern, paths} (%r); the check cannot judge "
+                "this brief (fails closed; %s=off skips it, said)" % (DRYWHEN_RULE, repo, DRYWHEN_KEY, runs, DRYWHEN_ENV)]
+    changes = _floor_changes(filepath)
+    if changes is None:
+        return []
+    touched = sorted(p for p in changes if not is_test_path(p) and not _PIN_TEST_FILE.search(p))
+    lines = [l for block in dry_run_blocks(_read(filepath)) for _, l in block]
+    out = []
+    for r in runs:
+        why = [p for p in touched if any(_pin_glob(p, g) for g in r["paths"])]
+        if not why:
+            continue
+        try:
+            pat = re.compile(r["pattern"], re.IGNORECASE)
+        except re.error as e:
+            out.append("DRYWHEN ❌ %s — repos.yaml %s.%s pattern for %r does not compile (%s); fails closed"
+                       % (DRYWHEN_RULE, repo, DRYWHEN_KEY, r["name"], e))
+            continue
+        ok = any(_DRYREQ_PASS.search(_DRYREQ_STOP.split(l[m.end():], maxsplit=1)[0])
+                 for l in lines for m in pat.finditer(l))
+        if not ok:
+            out.append("DRYWHEN ❌ %s — the patch changes %s (under %s), so the '## DRY RUN (pasted)' block must show "
+                       "a passing `%s` run (a line matching /%s/ and then exit 0 / rc 0 / 0 errors) (%s; %s=off skips "
+                       "it, said)" % (DRYWHEN_RULE, _list(why, 3), ", ".join(r["paths"]), r["name"], r["pattern"],
+                                      DRYWHEN_RULING, DRYWHEN_ENV))
+    return out
+
+
+# ── FLOOR: three dry-run floor greps at enqueue (S7-CORE-82 retro "dry-run floor belongs in code, one miss at a time") ─
+# [PREFIRE-SIT-STRING-GREP-1] L-803: K6 printed "No allergies recorded" for an empty list; the route gate runs unit
+#   `related`, never SIT, and the nightly found finalize-summary-sync-1 counting "Allergies" twice. A non-test JS/TS
+#   source line the patch adds or removes that holds rendered words — a quoted phrase with a space starting with a
+#   capital, or (JSX files) text between tags starting with a capital — is read as the phrase (fixed text) and each
+#   word of five or more letters as a quoted heading word ('Word' / "Word", capital first — a lower-case quoted word
+#   in a SIT is mostly a FHIR code) in the files under `sit_string_roots`;
+#   a file holding one is named under '## RULE #8' (as PIN reads it). A term in more than `sit_string_max_hits`
+#   files is too common, said.
+# [PREFIRE-SCAN-LITERAL-GREP-1] L-799: dr1's prefire message named a script that a scan-guard test forbids in script
+#   text (test_o1) and failed its gate. A scan test — a test under `scan_literal_roots` that reads text
+#   (`read_text(`) and walks the tree (`glob(`) or quotes the name of a file the patch adds lines to — that holds a
+#   quoted code name (four or more letters, digits, _ . - with a _ . or - inside: a plain word is not read) which a
+#   non-test line the patch adds also holds is named in the DRY RUN block (it ran) or under '## RULE #8'. A name in
+#   more than `scan_literal_max_tests` scan tests is too common, said.
+# [PREFIRE-MOUNT-READ-PIN-1] L-801: apgc's new card read on page mount and broke a page test's one-Basic-search pin.
+#   A patch whose non-test line in a component or hook file (`mount_read_pins.readers`, default *.tsx, *.jsx,
+#   use*.ts) adds a call named in `mount_read_pins.calls`, or a call that hands a client
+#   named in `mount_read_pins.client_args` to a helper named with a read verb (apgc: `readPracticeAgents(medplum,
+#   …)`; a writer such as `askProvenanceStamp(medplum, …)` is not a read), reaches that
+#   file, the patched files whose added import lines name it and the source files importing it at the merge target;
+#   a test under `mount_read_pins.roots` that imports one of them, names a read call and counts calls
+#   (`mount_read_pins.counts`) is named in the DRY RUN block — it ran on the patched tree. A reader reaching more
+#   than `max_files` files is set aside, said; the others are still judged.
+# Each reads the brief's patch(es) at enqueue only; no patch ⇒ not judged, said; git failing ⇒ fails closed.
+# PREFIRE_DRY_FLOOR=off skips all three; PREFIRE_SIT_STRINGS / PREFIRE_SCAN_LITERALS / PREFIRE_MOUNT_READS=off one.
+FLOOR_ENV = "PREFIRE_DRY_FLOOR"
+FLOOR_RULING = 'S7-CORE-82 retro (L-799, L-801, L-803); RA-3 (George 2026-11-28 10:13 ET "yes on ra 1-8")'
+SITSTR_ENV, SITSTR_RULE, SITSTR_KEY, SITSTR_MAX_KEY = ("PREFIRE_SIT_STRINGS", "PREFIRE-SIT-STRING-GREP",
+                                                       "sit_string_roots", "sit_string_max_hits")
+SITSTR_MAX_DEFAULT = 8
+SCANLIT_ENV, SCANLIT_RULE, SCANLIT_KEY, SCANLIT_MAX_KEY = ("PREFIRE_SCAN_LITERALS", "PREFIRE-SCAN-LITERAL-GREP",
+                                                           "scan_literal_roots", "scan_literal_max_tests")
+SCANLIT_MAX_DEFAULT = 3
+MOUNT_ENV, MOUNT_RULE, MOUNT_KEY = "PREFIRE_MOUNT_READS", "PREFIRE-MOUNT-READ-PIN", "mount_read_pins"
+MOUNT_COUNTS_DEFAULT = ("toHaveBeenCalledTimes", "mock.calls", "toHaveBeenNthCalledWith")
+MOUNT_MAX_DEFAULT = 30
+MOUNT_READ_VERBS = ("read", "find", "search", "fetch", "load", "get", "list")   # a helper named so is a read
+MOUNT_READERS_DEFAULT = ("*.tsx", "*.jsx", "use[A-Z]*.ts", "use-*.ts")              # a component or a hook mounts
+_FLOOR_JS = re.compile(r'\.[cm]?[jt]sx?$')
+_FLOOR_JSX_FILE = re.compile(r'\.[jt]sx$')
+_FLOOR_QUOTED = re.compile(r"""'([^'\\\n]+)'|"([^"\\\n]+)"|`([^`\\\n$]+)`""")
+_FLOOR_JSX_TEXT = re.compile(r'>([^<>{}=\n]+)<')
+_FLOOR_PHRASE = re.compile(r"^[A-Z][A-Za-z'’]*(?:[ ,.:;!?()–—&-]+[A-Za-z0-9'’]+)*[ .,:;!?…)]*$")
+_FLOOR_WORD = re.compile(r"[A-Za-z]{5,}")
+_FLOOR_STOP = frozenset(("about", "after", "again", "before", "being", "could", "every", "other", "their", "there",
+                         "these", "those", "under", "where", "which", "while", "would", "should", "still"))
+_FLOOR_NAME = re.compile(r"""['"]([A-Za-z_][A-Za-z0-9_.-]{3,})['"]""")
+_FLOOR_CODE_NAME = re.compile(r"[_.-]")          # a code name (read_text, brief.md, build-info.json), not a plain word
+_floor_cache: dict = {}
+
+
+def _floor_off(env: str) -> bool:
+    return any(os.environ.get(e, "").strip().lower() == "off" for e in (FLOOR_ENV, env))
+
+
+def _floor_git(project: Path, *args: str) -> str:
+    """stdout of `git <args>` at `project` (exit 1 = no hit = ""); raises OSError on any other failure. Read through
+    canon_assert, prefire's one git reader."""
+    if not (Path(project) / ".git").exists():
+        raise OSError("git: %s is not a git checkout" % project)
+    out = canon_assert.git(Path(project), *args)
+    if out is None:
+        rc = canon_assert._git_rc(Path(project), *args)
+        if rc != 1:
+            raise OSError("git %s exit %d" % (args[0], rc))
+        return ""
+    return out
+
+
+def _floor_grep(project: Path, ref: str, paths: list, terms: list) -> dict:
+    """{term: {files at `ref` under `paths` holding it as fixed text}} — one git grep for all terms."""
+    if not terms or not paths:
+        return {}
+    args = ["grep", "-I", "-F"]
+    for t in terms:
+        args += ["-e", t]
+    stdout = _floor_git(project, *(args + [ref, "--"] + list(paths)))
+    out: dict = {}
+    prefix = ref + ":"
+    for line in stdout.splitlines():
+        line = line[len(prefix):] if line.startswith(prefix) else line
+        path, sep, body = line.partition(":")
+        if not sep:
+            continue
+        for t in terms:
+            if t in body:
+                out.setdefault(t, set()).add(path)
+    return out
+
+
+def _floor_source(path: str) -> bool:
+    return bool(_FLOOR_JS.search(path)) and not path.endswith(".d.ts") and not is_test_path(path) \
+        and not _PIN_TEST_FILE.search(path)
+
+
+def _floor_rendered(path: str, line: str) -> list[str]:
+    """The rendered phrases a source line holds: quoted phrases with a space starting with a capital, and (JSX files)
+    text between tags starting with a capital. Import lines and comment-only lines hold none."""
+    if _PIN_IMPORT_LINE.search(line) or _PIN_NO_BODY.match(line):
+        return []
+    out = []
+    for m in _FLOOR_QUOTED.finditer(line):
+        s = next(g for g in m.groups() if g is not None).strip()
+        if " " in s and _FLOOR_PHRASE.match(s):
+            out.append(s)
+    if _FLOOR_JSX_FILE.search(path):
+        for m in _FLOOR_JSX_TEXT.finditer(line):
+            s = " ".join(m.group(1).split())
+            if len(s) >= 4 and _FLOOR_PHRASE.match(s) and s not in out:
+                out.append(s)
+    return out
+
+
+def _floor_named_dry(f: str, dry: str) -> bool:
+    return f in dry or posixpath.basename(f) in dry
+
+
+def _floor_spec_terms(path: str) -> list[str]:
+    """The specifier endings an import of `path` carries (`/stem'`, `/stem"`; an index file by its folder)."""
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    if stem == "index":
+        stem = posixpath.basename(posixpath.dirname(path)) or stem
+    return ["/%s'" % stem, '/%s"' % stem]
+
+
+def sit_string_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list) -> tuple[list[str], Optional[str]]:
+    roots = entry.get(SITSTR_KEY)
+    if roots is None:
+        return [], None
+    if _floor_off(SITSTR_ENV):
+        return [], "— skipped: %s=off" % SITSTR_ENV
+    if not (isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots)):
+        return ["SITSTR ❌ %s — repos.yaml %s is not a list of folders (%r) (fails closed)"
+                % (SITSTR_RULE, SITSTR_KEY, roots)], None
+    maxh = entry.get(SITSTR_MAX_KEY)
+    maxh = maxh if isinstance(maxh, int) and not isinstance(maxh, bool) and maxh > 0 else SITSTR_MAX_DEFAULT
+    phrases: dict = {}
+    words: dict = {}
+    for path, c in sorted(changes.items()):
+        if not _floor_source(path):
+            continue
+        for sign, body in [("+", b) for b in c["plus"]] + [("-", b) for b in c["minus"]]:
+            for p in _floor_rendered(path, body):
+                what = "%s: rendered words %r %s" % (path, p[:40], "added" if sign == "+" else "removed")
+                phrases.setdefault(p, what)
+                for w in _FLOOR_WORD.findall(p):
+                    if w.lower() not in _FLOOR_STOP:
+                        for qc in ("'", '"'):
+                            words.setdefault("%s%s%s" % (qc, w[0].upper() + w[1:].lower(), qc), what)
+    p_terms, w_terms = list(phrases)[:PIN_TERMS_MAX], list(words)[:PIN_TERMS_MAX]
+    if not p_terms:
+        return [], "✅ %s — the patch changes no rendered words in source" % SITSTR_RULE
+    hits = _floor_grep(q.path, q.merge_target, roots, p_terms + w_terms)
+    why = {**words, **phrases}
+    per_file: dict = {}
+    common = []
+    for term in sorted(hits):
+        files = hits[term] - set(changes)
+        if not files:
+            continue
+        if len(files) > maxh:
+            common.append("%s in %d" % (term[:30], len(files)))
+            continue
+        for f in files:
+            per_file.setdefault(f, set()).add("%s (term %s)" % (why[term], term[:30]))
+    problems = []
+    for f in sorted(per_file):
+        if _pin_named(f, rule8) is True:
+            continue
+        problems.append("SITSTR ❌ %s — %s holds rendered words this patch changes (%s) and no line under '## RULE #8' "
+                        "names it: re-pin it (a GRANT) or write '`%s` — not affected: <reason>' (%s)"
+                        % (SITSTR_RULE, f, "; ".join(sorted(per_file[f])[:2]), f, FLOOR_RULING))
+    if len(problems) > PIN_SHOWN:
+        problems = problems[:PIN_SHOWN] + ["SITSTR ❌ %s — (+%d more file(s) the same way)"
+                                           % (SITSTR_RULE, len(problems) - PIN_SHOWN)]
+    said = ("✅ %s — %d phrase(s), %d quoted word term(s) read under %s at %s; %d file(s) hold one, each named under "
+            "RULE #8" % (SITSTR_RULE, len(p_terms), len(w_terms), ", ".join(roots), q.merge_target, len(per_file)))
+    if common:
+        said += "; too common (> %s %d): %s" % (SITSTR_MAX_KEY, maxh, ", ".join(common[:3]))
+    return problems, (None if problems else said)
+
+
+def scan_literal_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list,
+                       dry: str) -> tuple[list[str], Optional[str]]:
+    roots = entry.get(SCANLIT_KEY)
+    if roots is None:
+        return [], None
+    if _floor_off(SCANLIT_ENV):
+        return [], "— skipped: %s=off" % SCANLIT_ENV
+    if not (isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots)):
+        return ["SCANLIT ❌ %s — repos.yaml %s is not a list of folders (%r) (fails closed)"
+                % (SCANLIT_RULE, SCANLIT_KEY, roots)], None
+    maxt = entry.get(SCANLIT_MAX_KEY)
+    maxt = maxt if isinstance(maxt, int) and not isinstance(maxt, bool) and maxt > 0 else SCANLIT_MAX_DEFAULT
+    added = [(p, b) for p, c in sorted(changes.items()) if not is_test_path(p) and not _PIN_TEST_FILE.search(p)
+             for b in c["plus"]]
+    if not added:
+        return [], "✅ %s — the patch adds no non-test line" % SCANLIT_RULE
+    named = sorted({"%s%s%s" % (lead, posixpath.basename(p), qc) for p, _ in added for qc in ("'", '"')
+                    for lead in (qc, "/")})
+    found = _floor_grep(q.path, q.merge_target, roots, ["read_text(", "glob("] + named)
+    walks = set(found.get("glob(", set())).union(*[found.get(t, set()) for t in named])
+    scans = sorted(f for f in found.get("read_text(", set()) & walks if _PIN_TEST_FILE.search(f) and f not in changes)
+    if not scans:
+        return [], "✅ %s — no scan test under %s" % (SCANLIT_RULE, ", ".join(roots))
+    held: dict = {}
+    stdout = _floor_git(q.path, "grep", "-I", "-o", "-E", r"""['"][A-Za-z_][A-Za-z0-9_.-]{3,}['"]""",
+                        q.merge_target, "--", *scans)
+    prefix = q.merge_target + ":"
+    for line in stdout.splitlines():
+        line = line[len(prefix):] if line.startswith(prefix) else line
+        path, sep, tok = line.rpartition(":")
+        m = _FLOOR_NAME.fullmatch(tok) if sep else None
+        if m and _FLOOR_CODE_NAME.search(m.group(1).strip("_.-")):
+            held.setdefault(m.group(1), set()).add(path)
+    per_file: dict = {}
+    common = []
+    for name in sorted(held):
+        rx = re.compile(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(name))
+        where = sorted({p for p, b in added if rx.search(b)})
+        if not where:
+            continue
+        if len(held[name]) > maxt:
+            common.append("%r in %d" % (name[:30], len(held[name])))
+            continue
+        for f in held[name]:
+            per_file.setdefault(f, set()).add("%r added to %s" % (name[:30], _list(where, 2)))
+    problems = []
+    for f in sorted(per_file):
+        if _floor_named_dry(f, dry) or _pin_named(f, rule8) is True:
+            continue
+        problems.append("SCANLIT ❌ %s — %s reads source text and holds a name this patch adds (%s): run it on the "
+                        "patched tree and name it in '## DRY RUN (pasted)' (or under '## RULE #8') (%s)"
+                        % (SCANLIT_RULE, f, "; ".join(sorted(per_file[f])[:2]), FLOOR_RULING))
+    said = ("✅ %s — %d scan test(s) under %s read; %d hold a name the patch adds, each in the DRY RUN or RULE #8"
+            % (SCANLIT_RULE, len(scans), ", ".join(roots), len(per_file)))
+    if common:
+        said += "; too common (> %s %d): %s" % (SCANLIT_MAX_KEY, maxt, ", ".join(common[:3]))
+    return problems, (None if problems else said)
+
+
+def mount_read_judge(filepath: Path, changes: dict, q, entry: dict, dry: str) -> tuple[list[str], Optional[str]]:
+    cfg = entry.get(MOUNT_KEY)
+    if cfg is None:
+        return [], None
+    if _floor_off(MOUNT_ENV):
+        return [], "— skipped: %s=off" % MOUNT_ENV
+    calls = cfg.get("calls") if isinstance(cfg, dict) else None
+    roots = cfg.get("roots") if isinstance(cfg, dict) else None
+    counts = (cfg.get("counts") if isinstance(cfg, dict) else None) or list(MOUNT_COUNTS_DEFAULT)
+    clients = (cfg.get("client_args") if isinstance(cfg, dict) else None) or []
+    globs = (cfg.get("readers") if isinstance(cfg, dict) else None) or list(MOUNT_READERS_DEFAULT)
+    if not (isinstance(calls, list) and calls and all(isinstance(c, str) and _PIN_IDENT.fullmatch(c) for c in calls)
+            and isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots)
+            and isinstance(counts, list) and all(isinstance(c, str) and c for c in counts)
+            and isinstance(clients, list) and all(isinstance(c, str) and _PIN_IDENT.fullmatch(c) for c in clients)
+            and isinstance(globs, list) and all(isinstance(g, str) and g.strip() for g in globs)):
+        return ["MOUNT ❌ %s — repos.yaml %s is not {calls: [names], roots: [folders], counts?: [texts], "
+                "client_args?: [names], readers?: [globs]} (%r) (fails closed)" % (MOUNT_RULE, MOUNT_KEY, cfg)], None
+    maxf = cfg.get("max_files")
+    maxf = maxf if isinstance(maxf, int) and not isinstance(maxf, bool) and maxf > 0 else MOUNT_MAX_DEFAULT
+    rx = {c: re.compile(r"(?<![\w$])%s\s*[(<]" % re.escape(c)) for c in calls}
+    helper = (re.compile(r"(?<![\w$])((?:%s)[A-Z][\w$]*)\s*\(\s*(?:%s)\b"
+                         % ("|".join(MOUNT_READ_VERBS), "|".join(map(re.escape, clients)))) if clients else None)
+
+    def helpers(lines: list) -> dict:
+        found: dict = {}
+        for b in lines:
+            for m in (helper.finditer(b) if helper else ()):
+                if m.group(1) not in calls:
+                    found[m.group(1)] = found.get(m.group(1), 0) + 1
+        return found
+    readers: dict = {}
+    for path, c in sorted(changes.items()):
+        if not _floor_source(path) or c["kind"] == "deleted" or not any(_pin_glob(path, g) for g in globs):
+            continue
+        body = [b for b in c["plus"] if not _PIN_IMPORT_LINE.search(b) and not _PIN_NO_BODY.match(b)]
+        for name, r in rx.items():
+            if sum(len(r.findall(b)) for b in body) > sum(len(r.findall(b)) for b in c["minus"]):
+                readers.setdefault(path, []).append(name)
+        was = helpers(c["minus"])
+        for name, n in sorted(helpers(body).items()):
+            if n > was.get(name, 0):
+                readers.setdefault(path, []).append("%s(%s…)" % (name, "/".join(clients)))
+    if not readers:
+        return [], "✅ %s — the patch adds no %s call" % (MOUNT_RULE, " / ".join(calls[:3])
+                                                            + (" …" if len(calls) > 3 else ""))
+    reach: dict = {}
+    wide = []
+    for f, names in sorted(readers.items()):
+        mine = {f}
+        terms = _floor_spec_terms(f)
+        for p, c in sorted(changes.items()):
+            if p != f and _floor_source(p) and any(t in b for b in c["plus"] if _PIN_IMPORT_LINE.search(b)
+                                                   for t in terms):
+                mine.add(p)
+        for fs in _floor_grep(q.path, q.merge_target, roots, terms).values():
+            mine.update(p for p in fs if _floor_source(p))
+        if len(mine) > maxf:
+            wide.append("%s (%d files)" % (f, len(mine)))
+            continue
+        for p in sorted(mine):
+            reach.setdefault(p, (f, names))
+    too_wide = ("; too wide to judge (> %s.max_files %d), the route gate's related set is the check: %s"
+                % (MOUNT_KEY, maxf, _list(wide, 2))) if wide else ""
+    if not reach:
+        return [], "✅ %s — %d file(s) add a read%s" % (MOUNT_RULE, len(readers), too_wide)
+    spec = sorted({t for p in reach for t in _floor_spec_terms(p)})
+    importers = _floor_grep(q.path, q.merge_target, roots, spec)
+    tests: dict = {}
+    for p in reach:
+        for t in _floor_spec_terms(p):
+            for tf in importers.get(t, ()):
+                if _PIN_TEST_FILE.search(tf) and tf not in changes:
+                    tests.setdefault(tf, set()).add(p)
+    if not tests:
+        return [], "✅ %s — %d file(s) reach the new read(s); no test imports one%s" % (MOUNT_RULE, len(reach), too_wide)
+    cand = sorted(tests)
+    named = _floor_grep(q.path, q.merge_target, cand, list(calls))
+    counted = _floor_grep(q.path, q.merge_target, cand, counts)
+    has_count = set().union(*counted.values()) if counted else set()
+    problems, pins = [], 0
+    for tf in cand:
+        via = sorted(tests[tf])
+        names = sorted(n for n in calls if tf in named.get(n, ()))
+        if not names or tf not in has_count:
+            continue
+        pins += 1
+        if _floor_named_dry(tf, dry):
+            continue
+        src = sorted({reach[p][0] for p in via})
+        added = sorted({n for p in via for n in reach[p][1]})
+        problems.append("MOUNT ❌ %s — %s names %s, counts calls and imports %s, which reaches %s (this patch adds a "
+                        "%s call there): run it on the patched tree and name it in '## DRY RUN (pasted)' (%s)"
+                        % (MOUNT_RULE, tf, " / ".join(names), _list(via, 2), _list(src, 2), " / ".join(added),
+                           FLOOR_RULING))
+    said = ("✅ %s — %d file(s) add a read; %d reach it; %d importing test(s), %d count calls, each run in the DRY "
+            "RUN%s" % (MOUNT_RULE, len(readers), len(reach), len(cand), pins, too_wide))
+    return problems, (None if problems else said)
+
+
+def dry_floor_judge(filepath: Path) -> tuple[list[str], list[str]]:
+    """FLOOR. (problems, summaries) of SITSTR, SCANLIT and MOUNT for a brief; ([], []) when its repo has none of the
+    three keys. Cached per brief file and mtime."""
+    if os.environ.get(FLOOR_ENV, "").strip().lower() == "off":
+        return [], ["FLOOR — skipped: %s=off" % FLOOR_ENV]
+    repo = queue_header(filepath).get("repo")
+    entry = _repo_entry(repo)
+    if not any(k in entry for k in (SITSTR_KEY, SCANLIT_KEY, MOUNT_KEY)):
+        return [], []
+    try:
+        key = (str(filepath), filepath.stat().st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _floor_cache:
+        return _floor_cache[key]
+    changes = _floor_changes(filepath)
+    q = queue_repo(repo)
+    if changes is None:
+        res = ([], ["FLOOR — not judged: the brief names no readable patch (`~/_eos/….patch` or '## Apply patch:')"])
+    elif q is None:
+        res = (["FLOOR ❌ repo %s is not in repos.yaml `repos:`; the floor greps cannot judge this brief (fails closed)"
+                % repo], [])
+    else:
+        text = _HTML_NOTE.sub(lambda m: "\n" * m.group(0).count("\n"), _read(filepath))
+        dry = "\n".join(l for block in dry_run_blocks(text) for _, l in block)
+        rule8 = _pin_rule8_lines(filepath)
+        problems, said = [], []
+        for tag, fn in (("SITSTR", lambda: sit_string_judge(filepath, changes, q, entry, rule8)),
+                        ("SCANLIT", lambda: scan_literal_judge(filepath, changes, q, entry, rule8, dry)),
+                        ("MOUNT", lambda: mount_read_judge(filepath, changes, q, entry, dry))):
+            try:
+                p, s = fn()
+            except Exception as e:   # noqa: BLE001 — git missing, a bad ref: fail closed, said
+                p, s = ["%s ❌ git at %s's %s failed (%s: %s); the check cannot judge this brief (fails closed; %s=off "
+                        "skips the floor, said)" % (tag, repo, q.merge_target, type(e).__name__, e, FLOOR_ENV)], None
+            problems += p
+            if s:
+                said.append("%s %s" % (tag, s))
+        res = (problems, said)
+    if key is not None:
+        _floor_cache[key] = res
+    return res
+
+
 # ── SELECT: an ORCH patch that changes the gate's test selection is replayed, selection only ─────────────────────────
 # [ORCH-SELECTION-REPLAY-LITE-1] (authors backlog 1498 ORCH-SELECTION-REPLAY-1; retro 12-04→12-11 §6 fix 5 / §13
 # GUARDS-CLOSE; L-727; Roadmap v2-126 §4DD Inc 4 AC-GC-4; George 2026-12-11 "agree with recom"; RA-3: only adds a
@@ -3306,6 +3788,8 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     if enqueue:
         failures += pin_grep_judge(filepath)[0]                         # PIN [PREFIRE-PIN-GREP-1] at enqueue only
         failures += dry_required_problems(filepath)                     # DRYREQ [PREFIRE-DRY-TSC-SERVER-1] at enqueue only
+        failures += dry_required_when_problems(filepath)                # DRYWHEN [PREFIRE-AGENT-GATE-RUN-1] at enqueue only
+        failures += dry_floor_judge(filepath)[0]                        # FLOOR [PREFIRE-SIT-STRING-GREP-1 …] at enqueue only
         failures += selection_replay_judge(filepath)[0]                 # SELECT [ORCH-SELECTION-REPLAY-LITE-1] at enqueue only
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
 
@@ -3394,6 +3878,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if enqueue and pin_off():                                           # [PREFIRE-PIN-GREP-1]
         print("  ⚠⚠ %s=off — PIN (%s: every test file the patch's changes reach is named under RULE #8) SKIPPED "
               "for %s. Unset it to turn it back on." % (PIN_ENV, PIN_RULE, filepath.name))
+    if enqueue and os.environ.get(FLOOR_ENV, "").strip().lower() == "off":   # [PREFIRE-SIT-STRING-GREP-1 …]
+        print("  ⚠⚠ %s=off — FLOOR (%s: SIT strings, scan literals, mount-read pins) SKIPPED for %s. Unset it to "
+              "turn it back on." % (FLOOR_ENV, FLOOR_RULING, filepath.name))
     opex = [v.line for v in check_opex(filepath) if v.ok]               # OPX-1/-2/-3: one line each; a ❌ is a failure
     opex += ["DEPCHANGE ✅ %s@%s (%s) — George go: '%s'" % (e["pkg"], e["version"], e["kind"],
                                                          q if len(q) <= 60 else q[:59] + "…")
@@ -3448,6 +3935,8 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
             sel = selection_replay_judge(filepath)[1]                   # [ORCH-SELECTION-REPLAY-LITE-1]
             if sel:
                 print("  SELECT %s" % sel)
+            for said in dry_floor_judge(filepath)[1]:                   # [PREFIRE-SIT-STRING-GREP-1 …] FLOOR
+                print("  %s" % said)
         return True
 
     print("\n%s" % bar)
