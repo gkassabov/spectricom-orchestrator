@@ -448,6 +448,11 @@ repos:
     # agrees / matches line carries both numbers — or prefire refuses it (CLAIM ❌).
     metric_paths: ["scripts/opx5.py"]
     test_cmd: "pytest -q tests/"
+    # [ORCH-UNIT-GATE-BUDGET-1] (S7-CORE-83 Lane B 2026-12-13): the route's unit leg had the 900 s module default
+    # (orchestrator.UNIT_GATE_TIMEOUT). The suite is 4394 tests: 410–535 s alone this week (sr1 476.7 s, gw1 473.7 s,
+    # dr2 478.3 s, df2 534.5 s), 853.0 s for dr1r and killed at 900.3 s for 00000mc3 beside a clinical route (BLOCKED
+    # (environment), no verdict, queue stopped 15:47). 1800 s = clinical-mp's route budget; a timeout is never a PASS.
+    test_timeout_s: 1800
     # PREFIRE-PIN-GREP-1: the test files prefire greps at enqueue for what a brief's patch changes.
     pin_grep_roots: ["tests"]
     # PREFIRE-SCAN-LITERAL-GREP-1 (L-799; RA-3): a test here that reads source text and holds a name a patch adds is

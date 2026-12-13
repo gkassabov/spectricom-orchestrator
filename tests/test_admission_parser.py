@@ -30,6 +30,8 @@ SHIPPED = ROOT / "config" / "repos.yaml"
 # The wall 8a2842c's admission built for a '2-3 h' brief: 45 (default) + gate budget + 15 slack, in minutes.
 # Route 233's handback, found-and-left 1 table.
 WALL_ON_8A2842C_MIN = {"clinical-mp": 145, "yorsie": 120, "ai-foundation": 110, "orchestrator": 120}
+# Budget raised since 8a2842c, in minutes: ORCH-UNIT-GATE-BUDGET-1 (2026-12-13) orchestrator unit leg 900 → 1800 s.
+BUDGET_SINCE_8A2842C_MIN = {"orchestrator": 15}
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +56,7 @@ class TestP1TheDaemonsWall:
         w = admission.route_wall(b, repo, config_path=SHIPPED, env={})
         assert (w.route_timeout_s, w.route_timeout_source) == (180 * 60, "brief-declared")
         assert w.seconds == 180 * 60 + w.gate_budget_s + admission.ROUTE_WALL_SLACK_S
-        assert w.seconds // 60 == WALL_ON_8A2842C_MIN[repo] + (180 - 45)
+        assert w.seconds // 60 == WALL_ON_8A2842C_MIN[repo] + (180 - 45) + BUDGET_SINCE_8A2842C_MIN.get(repo, 0)
         assert (w.route_timeout_s // 60, w.route_timeout_source) == orchestrator.resolve_timeout(b)
 
     def test_negative_control_90_120_min_is_unchanged(self, tmp_path):

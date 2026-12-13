@@ -747,7 +747,7 @@ class TestP7RouteWall:
     def test_the_shipped_repos_budgets(self):
         cfg = ROOT / "config" / "repos.yaml"
         assert admission.gate_budget("clinical-mp", cfg)[0] == 600 + 600 + 1800 + 1800 + 300
-        assert admission.gate_budget("orchestrator", cfg)[0] == 600 + 900 + 1800 + 300
+        assert admission.gate_budget("orchestrator", cfg)[0] == 600 + 1800 + 1800 + 300   # ORCH-UNIT-GATE-BUDGET-1
         assert admission.gate_budget("ai-foundation", cfg)[0] == 900 + 1800 + 300
 
     @pytest.mark.parametrize("header,env", [

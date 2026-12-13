@@ -141,6 +141,9 @@ def now() -> str:
 
 
 # ── the daemon's phase ──────────────────────────────────────────────────────────────────────────────────────────────
+SIDE_LANE_ENV = "HEAVY_LEG_SIDE_LANE"     # [HEAVY-LEG-SIDE-GATE-1] =off: the side lane's route is not read
+
+
 def daemon_phase(queue_state: Path) -> tuple[str, str]:
     """(phase, detail): 'idle' | 'executor' (a route live, not yet in its gate) | 'gate' (a route in its pre-merge gate,
     or the nightly full gate) | 'unknown' (the state cannot be read — treated as live by the caller)."""
@@ -152,19 +155,34 @@ def daemon_phase(queue_state: Path) -> tuple[str, str]:
         return "unknown", "%s is not a JSON object" % queue_state
     if st.get("full_gate_running"):
         return "gate", "nightly full gate running (%s)" % str(st.get("full_gate_running"))[:80]
-    b = st.get("current_batch") or {}
-    if not isinstance(b, dict) or not b.get("file"):
+    # [HEAVY-LEG-SIDE-GATE-1] (S7-CORE-83 Lane B 2026-12-13): the daemon's side lane (PARALLEL-ORCH-ROUTE-1,
+    # queue-state `side_batch`) runs an orchestrator route — its full `pytest -q tests/` unit leg included — beside the
+    # main one. Only `current_batch` was read, so a lane's 2000-test leg ran beside 00000mc3's gate, whose unit leg hit
+    # its 900 s limit (BLOCKED(environment), queue stopped 15:47). Both batches are read; a gate in either is "gate".
+    # HEAVY_LEG_SIDE_LANE=off reads `current_batch` alone, as before.
+    batches = [("", st.get("current_batch"))]
+    if os.environ.get(SIDE_LANE_ENV, "").strip().lower() != "off":
+        batches.append(("side lane: ", st.get("side_batch")))
+    live = [(tag, b) for tag, b in batches if isinstance(b, dict) and b.get("file")]
+    if not live:
         return "idle", "no route live"
+    phases = [_batch_phase(tag, b) for tag, b in live]
+    gating = [p for p in phases if p[0] == "gate"]
+    return gating[0] if gating else phases[0]
+
+
+def _batch_phase(tag: str, b: dict) -> tuple[str, str]:
+    """('gate' | 'executor', detail) for one live batch of the queue state, read from its route log."""
     log = b.get("log_file")
     try:
         text = Path(log).read_text(encoding="utf-8", errors="replace") if log else ""
     except OSError:
         text = ""
     if GATE_START in text and not GATE_DONE.search(text.split(GATE_START, 1)[1]):
-        return "gate", "%s in its pre-merge gate" % b["file"]
+        return "gate", "%s%s in its pre-merge gate" % (tag, b["file"])
     if GATE_START in text:
-        return "executor", "%s past its gate verdict" % b["file"]
-    return "executor", "%s live, executor phase (its gate may start during the leg)" % b["file"]
+        return "executor", "%s%s past its gate verdict" % (tag, b["file"])
+    return "executor", "%s%s live, executor phase (its gate may start during the leg)" % (tag, b["file"])
 
 
 # ── what the command is ─────────────────────────────────────────────────────────────────────────────────────────────
