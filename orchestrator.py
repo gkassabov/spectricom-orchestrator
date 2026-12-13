@@ -4116,6 +4116,46 @@ def _unit_confirm_cmd(test_cmd: str, files: tuple) -> str:
     return f"{stripped}{sep}{quoted}"
 
 
+UNIT_GATE_WORKERS_KEY = "unit_gate_max_workers"   # [ORCH-UNIT-GATE-WORKERS-1] in the repo's config/repos.yaml block
+UNIT_GATE_WORKERS_VAR = "ORCH_UNIT_GATE_MAX_WORKERS"  # `off` ⇒ no cap (today's vitest default); a whole number overrides
+
+
+def _unit_gate_workers(repo_path: Path, test_cmd: str) -> tuple:
+    """[ORCH-UNIT-GATE-WORKERS-1] (n, why) — the worker cap for the route gate's unit branch leg, or (None, why).
+    Gate evidence (sit-archive/orchestrator-unit-log.json, 2026-11-29…12-12): 666 of 761 kept flake errors were
+    per-test timeouts in the related run at vitest's default workers (cores − 1 = 23 jsdom workers on a 24-core,
+    26 GB box), e.g. k6's branch leg 759 s against a 119 s median; every one passed alone. The cap applies only to a
+    plain vitest run (_unit_list_cmd reads it) in a repo that sets `unit_gate_max_workers`; nothing else changes."""
+    env = (os.environ.get(UNIT_GATE_WORKERS_VAR) or "").strip().lower()
+    if env == "off":
+        return None, f"{UNIT_GATE_WORKERS_VAR}=off"
+    raw = env or ACTIVE_REPO_CONFIG.get(UNIT_GATE_WORKERS_KEY)
+    if raw in (None, ""):
+        return None, f"no {UNIT_GATE_WORKERS_KEY} for this repo"
+    try:
+        n = int(str(raw))
+    except ValueError:
+        return None, f"{UNIT_GATE_WORKERS_KEY} {raw!r} is not a whole number"
+    if n < 1:
+        return None, f"{UNIT_GATE_WORKERS_KEY} {n} is below 1"
+    listed, why = _unit_list_cmd(repo_path, test_cmd)
+    if listed is None:
+        return None, f"not a plain vitest run ({why})"
+    return n, (f"{UNIT_GATE_WORKERS_VAR}" if env else f"{UNIT_GATE_WORKERS_KEY} in config/repos.yaml")
+
+
+def _unit_gate_branch_cmd(repo_path: Path, test_cmd: str, files: tuple) -> str:
+    """[ORCH-UNIT-GATE-WORKERS-1] the route gate's related branch command: _unit_confirm_cmd, with `--maxWorkers=n`
+    after the files when _unit_gate_workers gives n. One log line says which."""
+    cmd = _unit_confirm_cmd(test_cmd, files)
+    n, why = _unit_gate_workers(repo_path, test_cmd)
+    if n is None:
+        log.info(f"🧮 Unit gate workers: vitest default — {why}")
+        return cmd
+    log.info(f"🧮 Unit gate workers: capped at {n} — {why}")
+    return f"{cmd} --maxWorkers={n}"
+
+
 def _unit_confirm_new_files(repo_path: Path, test_cmd: str, ref_label: str,
                             new_files: tuple, tests: Optional[tuple] = None) -> tuple:
     """[ORCH-6] decisions 2 & 4 — re-run exactly `new_files`, alone, on the branch checkout.
@@ -5881,7 +5921,7 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
         return _unit_done(UnitGateOutcome(passed=True, signal="not-applicable", detail=scope.reason, scope="none",
                                           scope_reason=scope.reason), started, repo_path, archive_path)
     if scope is not None and scope.files:
-        branch_cmd = _unit_confirm_cmd(test_cmd, scope.files)
+        branch_cmd = _unit_gate_branch_cmd(repo_path, test_cmd, scope.files)
         scope_label = f"related {len(scope.files)}/{scope.total}"
         log.info(f"🎯 Unit gate: related {len(scope.files)}/{scope.total} files — {scope.reason} (the full suite runs "
                  f"nightly and before every tester session, never per route)")
@@ -6784,7 +6824,7 @@ def _preflight_unit(repo_path: Path, reach: PathReach, label: str) -> dict:
     if not reach.unit:
         return leg
     test_cmd = (ACTIVE_REPO_CONFIG.get("test_cmd") or "").strip()
-    run = _run_unit_suite(_unit_confirm_cmd(test_cmd, reach.unit), repo_path, label)   # the gate's branch leg
+    run = _run_unit_suite(_unit_gate_branch_cmd(repo_path, test_cmd, reach.unit), repo_path, label)   # the gate's branch leg
     log.info(f"🧪 Preflight unit run — {run.describe}")
     if run.error or run.tests_total == 0 or run.test_files_total == 0:
         return {**leg, "status": "environment", "why": f"{run.error or 'nothing collected'} ({run.collection})"}

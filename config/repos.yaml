@@ -103,6 +103,10 @@ repos:
     worktree_mode: single-stream
     briefs_subdir: briefs
     test_cmd: "npm test"
+    # ORCH-UNIT-GATE-WORKERS-1 (George 2026-12-12 21:18 ET "ok, aligned"): the route gate's related unit run caps vitest
+    # at 8 workers (default was cores − 1 = 23 jsdom workers; 88% of the kept flake errors were load timeouts). The full
+    # gate and the nightly keep the default. ORCH_UNIT_GATE_MAX_WORKERS=off restores it for the route gate too.
+    unit_gate_max_workers: 8
     # S7-CORE-9: the 900s default is NOT enough for this repo's branch leg. Measured
     # 2026-09-13 on the RM-I-021 route: the warm-checkout branch run reached 898.3s and was
     # killed at 900 with no summary parsed — BLOCKED(environment), nothing merged. `npm test`
