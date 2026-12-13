@@ -90,6 +90,13 @@ ENFORCED:
                       naming a test (added by the brief's patch, or on the merge target) whose text names doseAndRate,
                       timing, route and the Sig — else "MED ❌ MED-DOSAGE-TRUTH — …". PREFIRE_MED_DOSAGE=off skips it,
                       said on every fire.  [MED-DOSAGE-TRUTH-1] George 2026-12-10 15:55 ET G-1, SAF-1 escape.
+  DRYREQ            — at enqueue, a brief on a repo whose repos.yaml block has `dry_required_runs` (clinical-mp: `tsc -p
+                      server`) shows each named run passing in its '## DRY RUN (pasted)' block (a line matching the
+                      run's pattern, then exit 0 / rc 0 / 0 errors) — else "DRYREQ ❌ PREFIRE-DRY-TSC-SERVER — …".
+                      PREFIRE_DRY_REQUIRED=off skips it, said.  [PREFIRE-DRY-TSC-SERVER-1] dream DR-2026-12-13-1.
+  PIN bodies        — PREFIRE-PIN-GREP also reads the exported symbol (or top-level python def / class) whose BODY a
+                      changed line sits in, not only a changed declaration line. PREFIRE_PIN_BODIES=off drops the
+                      body terms only, said.  [PREFIRE-SYMBOL-PIN-GREP-1] dream DR-2026-12-13-2.
 
   Re-gate          — a brief whose header has '## Re-gate of: <route branch> <sha>' is a gates-only route
                       (orchestrator ORCH-REGATE-GATE-ONLY-1: no executor runs): A2's sizing floor is waived and the
@@ -2788,15 +2795,50 @@ def _pin_patch_texts(filepath: Path) -> list[str]:
     return out
 
 
+# [PREFIRE-SYMBOL-PIN-GREP-1] dream DR-2026-12-13-2 (George 2026-12-13 06:34 ET "Aligned on all DRs"): three reds in
+# one day (K4 "3 related ROS-Confirm fixtures", te9 1e3h H2, agent-write-gate-1 P-B5 on red main) sat in tests that pin a
+# function's BEHAVIOUR by its name while the patch changed only its body — the declaration line never changed, so the
+# exported-symbol term above never fired. A changed line's enclosing symbol is the hunk header's function context or the
+# last exported declaration (TS/JS) / top-level def or class (python) above it in the same hunk; a top-level closing
+# line ("}" / "};") or, in python, any other top-level line ends it. Blank, comment-only and import lines name no body.
+PIN_BODIES_ENV = "PREFIRE_PIN_BODIES"
+PIN_BODY_MAX_HITS_KEY = "pin_grep_body_max_hits"
+PIN_BODY_MAX_HITS_DEFAULT = 25              # a body term in more test files than this is too common to be a pin
+_HUNK_CONTEXT = re.compile(r'^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@ ?(.*)$')
+_PIN_PY_DEF = re.compile(r'^(?:async\s+def|def|class)\s+([A-Za-z_]\w*)')
+_PIN_TOP_END = re.compile(r'^[}\])]+[\s;,)]*$')
+_PIN_NO_BODY = re.compile(r'^\s*(?:$|//|/\*|\*|#)')
+
+
+def pin_bodies_off() -> bool:
+    return os.environ.get(PIN_BODIES_ENV, "").strip().lower() == "off"
+
+
+def _pin_decl(body: str, py: bool) -> Optional[str]:
+    """The exported TS/JS symbol (or, for python, the top-level def / class) `body` declares, else None."""
+    m = (_PIN_PY_DEF if py else _PIN_EXPORT).match(body or "")
+    return next((g for g in m.groups() if g), None) if m else None
+
+
+def _pin_top_end(body: str, py: bool) -> bool:
+    """A top-level line that ends the enclosing symbol."""
+    if py:
+        return bool(body) and not body[0].isspace() and not body.startswith(("#", "@", ")", "]", "}"))
+    return bool(_PIN_TOP_END.match(body))
+
+
 def pin_patch_changes(text: str) -> dict:
-    """{path: {"kind": added | deleted | modified, "minus": [removed line bodies]}} of a git patch; a rename's old path
-    is 'deleted'."""
+    """{path: {"kind": added | deleted | modified, "minus": [removed line bodies], "bodies": [symbols whose body a
+    changed line sits in]}} of a git patch; a rename's old path is 'deleted'."""
     out: dict = {}
     cur = None
+    py = False
+    enclosing = None
     for line in text.splitlines():
         m = _DIFF_GIT.match(line)
         if m:
-            cur = out.setdefault(m.group(2), {"kind": "modified", "minus": []})
+            cur = out.setdefault(m.group(2), {"kind": "modified", "minus": [], "bodies": []})
+            py, enclosing = m.group(2).endswith(".py"), None
             continue
         if cur is None:
             continue
@@ -2805,9 +2847,33 @@ def pin_patch_changes(text: str) -> dict:
         elif line.startswith("deleted file mode"):
             cur["kind"] = "deleted"
         elif line.startswith("rename from "):
-            out.setdefault(line[len("rename from "):].strip(), {"kind": "deleted", "minus": []})
-        elif line.startswith("-") and not line.startswith("---"):
-            cur["minus"].append(line[1:])
+            out.setdefault(line[len("rename from "):].strip(), {"kind": "deleted", "minus": [], "bodies": []})
+        elif line.startswith("@@"):
+            hm = _HUNK_CONTEXT.match(line)
+            enclosing = _pin_decl(hm.group(1), py) if hm else None
+        elif line.startswith("---") or line.startswith("+++"):
+            continue
+        elif line.startswith(("-", "+", " ")):
+            body = line[1:]
+            if line.startswith("-"):
+                cur["minus"].append(body)
+            decl = _pin_decl(body, py)
+            if decl is not None:
+                if not line.startswith("-"):
+                    enclosing = decl
+                continue
+            if line.startswith(" "):
+                if _pin_top_end(body, py):
+                    enclosing = None
+                continue
+            if py and _pin_top_end(body, py):
+                enclosing = None
+                continue
+            if enclosing and not _PIN_NO_BODY.match(body) and not _PIN_IMPORT_LINE.search(body) \
+                    and enclosing not in cur["bodies"]:
+                cur["bodies"].append(enclosing)
+            if not py and line.startswith("+") and _pin_top_end(body, py):
+                enclosing = None
     return out
 
 
@@ -2841,6 +2907,9 @@ def pin_terms(changes: dict, helper_globs=PIN_HELPER_GLOBS_DEFAULT) -> tuple[dic
                     fixed.setdefault(lit, "%s: removed literal %r" % (path, lit[:40]))
         if c["kind"] == "added":
             continue                                                  # a new module has no reader yet
+        if not pin_bodies_off():                                      # [PREFIRE-SYMBOL-PIN-GREP-1]
+            for name in c.get("bodies", []):
+                words.setdefault(name, "%s: body of `%s` changed" % (path, name))
         stem = posixpath.splitext(posixpath.basename(path))[0]
         parent = posixpath.basename(posixpath.dirname(path))
         if py:
@@ -2948,13 +3017,17 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
     changes: dict = {}
     for t in patches:
         for path, c in pin_patch_changes(t).items():
-            have = changes.setdefault(path, {"kind": c["kind"], "minus": []})
+            have = changes.setdefault(path, {"kind": c["kind"], "minus": [], "bodies": []})
             have["minus"] += c["minus"]
+            have["bodies"] += [b for b in c.get("bodies", []) if b not in have["bodies"]]
     globs = entry.get(PIN_HELPER_GLOBS_KEY)
     globs = globs if isinstance(globs, list) and globs else PIN_HELPER_GLOBS_DEFAULT
     words, fixed = pin_terms(changes, globs)
     maxh = entry.get(PIN_MAX_HITS_KEY)
     maxh = maxh if isinstance(maxh, int) and not isinstance(maxh, bool) and maxh > 0 else PIN_MAX_HITS_DEFAULT
+    bmax = entry.get(PIN_BODY_MAX_HITS_KEY)
+    bmax = bmax if isinstance(bmax, int) and not isinstance(bmax, bool) and bmax > 0 else PIN_BODY_MAX_HITS_DEFAULT
+    body_only = {t for t, w in words.items() if ": body of `" in w}      # [PREFIRE-SYMBOL-PIN-GREP-1]
     w_terms, f_terms = list(words), list(fixed)
     capped = len(w_terms) + len(f_terms) > PIN_TERMS_MAX
     w_terms = w_terms[:PIN_TERMS_MAX]
@@ -2974,7 +3047,7 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
         files = hits[term] - in_patch
         if not files:
             continue
-        if len(files) > maxh:
+        if len(files) > (min(maxh, bmax) if term in body_only else maxh):
             common.append("%r in %d" % (term[:40], len(files)))
             continue
         for f in files:
@@ -3000,10 +3073,73 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
             "each named under RULE #8" % (PIN_RULE, len(w_terms) + len(f_terms), repo, q.merge_target, len(w_terms),
                                           len(f_terms), ", capped at %d" % PIN_TERMS_MAX if capped else "",
                                           len(per_file)))
+    if pin_bodies_off():
+        said += "; %s=off: body-changed symbols not read" % PIN_BODIES_ENV
     if common:
         said += "; %d term(s) too common to be a pin (> %s %d): %s" % (
             len(common), PIN_MAX_HITS_KEY, maxh, ", ".join(common[:3]) + (" …" if len(common) > 3 else ""))
+        if body_only:
+            said += " (a body-changed symbol: > %s %d)" % (PIN_BODY_MAX_HITS_KEY, bmax)
     return problems, (None if problems else said)
+
+
+# ── [PREFIRE-DRY-TSC-SERVER-1] dream DR-2026-12-13-1: a lean dry run still runs the server type-check ───────────────
+# Rule (t) — "the lean dry run runs `tsc -p server` too" — broke three times as text (L-600 1113 STOP, L-639 1141b
+# FAIL, agf 12-13 STOP(BLOCKED-PATCH) that kept main red ~2.5 h: an import in src/lib pulled 76 browser-only files into
+# the server graph, and the dry run had run the root tsc only). At enqueue a brief on a repo whose repos.yaml block has
+# `dry_required_runs` (a list of {name, pattern}) must show, in its '## DRY RUN (pasted)' block, each run passing: a line
+# matching the run's pattern (case-insensitive) followed, before the next ' · ' or ';', by exit 0 / rc 0 / 0 errors.
+# No lean exemption. A malformed key fails closed. PREFIRE_DRY_REQUIRED=off skips it, said on every enqueue.
+DRYREQ_ENV = "PREFIRE_DRY_REQUIRED"
+DRYREQ_KEY = "dry_required_runs"
+DRYREQ_RULE = "PREFIRE-DRY-TSC-SERVER"
+DRYREQ_RULING = ('dream DR-2026-12-13-1 (rule (t); L-600, L-639, agf 2026-12-13), George 2026-12-13 06:34 ET '
+                 '"Aligned on all DRs"')
+_DRYREQ_PASS = re.compile(r'\b(?:exit(?:\s+code)?|rc|returncode)\s*[:=]?\s*0\b|\b0\s+errors?\b', re.IGNORECASE)
+_DRYREQ_STOP = re.compile(r'\s·\s|;')
+
+
+def dry_required_off() -> bool:
+    return os.environ.get(DRYREQ_ENV, "").strip().lower() == "off"
+
+
+def dry_required_problems(filepath: Path) -> list[str]:
+    """DRYREQ. [] when off, when the brief's repo has no `dry_required_runs`, or when every named run shows passing in
+    the DRY RUN block; else one 'DRYREQ ❌ …' line per missing run (or one for a malformed key — fails closed)."""
+    if dry_required_off():
+        return []
+    repo = queue_header(filepath).get("repo")
+    runs = _repo_entry(repo).get(DRYREQ_KEY)
+    if runs is None:
+        return []
+    if not (isinstance(runs, list) and runs and all(isinstance(r, dict) and isinstance(r.get("name"), str)
+                                                    and isinstance(r.get("pattern"), str) and r["name"].strip()
+                                                    and r["pattern"].strip() for r in runs)):
+        return ["DRYREQ ❌ %s — repos.yaml %s.%s is not a list of {name, pattern} (%r); the check cannot judge this "
+                "brief (fails closed; %s=off skips it, said)" % (DRYREQ_RULE, repo, DRYREQ_KEY, runs, DRYREQ_ENV)]
+    lines = [l for block in dry_run_blocks(_read(filepath)) for _, l in block]
+    out = []
+    for r in runs:
+        try:
+            pat = re.compile(r["pattern"], re.IGNORECASE)
+        except re.error as e:
+            out.append("DRYREQ ❌ %s — repos.yaml %s.%s pattern for %r does not compile (%s); fails closed"
+                       % (DRYREQ_RULE, repo, DRYREQ_KEY, r["name"], e))
+            continue
+        ok = False
+        for l in lines:
+            for m in pat.finditer(l):
+                tail = _DRYREQ_STOP.split(l[m.end():], maxsplit=1)[0]
+                if _DRYREQ_PASS.search(tail):
+                    ok = True
+                    break
+            if ok:
+                break
+        if not ok:
+            out.append("DRYREQ ❌ %s — the '## DRY RUN (pasted)' block shows no passing `%s` run (a line matching /%s/ "
+                       "and then exit 0 / rc 0 / 0 errors): a lean dry run still runs it, through the heavy-leg runner (%s; "
+                       "%s=off skips it, said)" % (DRYREQ_RULE, r["name"], r["pattern"], DRYREQ_RULING, DRYREQ_ENV))
+    return out
 
 
 # ── SELECT: an ORCH patch that changes the gate's test selection is replayed, selection only ─────────────────────────
@@ -3169,6 +3305,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     failures += med_dosage_problems(filepath)                           # MED [MED-DOSAGE-TRUTH-1]
     if enqueue:
         failures += pin_grep_judge(filepath)[0]                         # PIN [PREFIRE-PIN-GREP-1] at enqueue only
+        failures += dry_required_problems(filepath)                     # DRYREQ [PREFIRE-DRY-TSC-SERVER-1] at enqueue only
         failures += selection_replay_judge(filepath)[0]                 # SELECT [ORCH-SELECTION-REPLAY-LITE-1] at enqueue only
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
 

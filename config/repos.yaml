@@ -404,6 +404,11 @@ repos:
     # PREFIRE-PIN-GREP-1 (weekly retro 12-04→12-11 §6 fix 2; rule #8's grep half as code): at enqueue prefire greps the
     # test files under these folders at main for what the brief's patch changes; each hit is named under RULE #8.
     pin_grep_roots: ["src", "server", "scripts", "sit"]
+    # PREFIRE-DRY-TSC-SERVER-1 (dream DR-2026-12-13-1; George 2026-12-13 06:34 ET "Aligned on all DRs"): at enqueue the
+    # brief's DRY RUN block shows each run below passing — a lean dry run type-checks the server project too (rule (t)).
+    dry_required_runs:
+      - name: "tsc -p server"
+        pattern: 'tsc\b[^\n]*?-p\s+server\b|npm run typecheck\b'
 
   orchestrator:
     # AUTO-PUSH-AFTER-MERGE-1 (H-1; George 2026-12-10 23:49 ET "h1,4 ok"): the daemon pushes the merge target
