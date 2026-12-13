@@ -100,6 +100,17 @@ STOP_GRACE_S = 5
 WATCH_EVERY_S = 15
 EXIT_USAGE, EXIT_REFUSED, EXIT_LOCK, EXIT_NIGHTLY = 2, 3, 4, 5
 EXIT_U1 = 6
+# [HEAVY-LEG-ORPHAN-WAIT-1] a leg whose starting shell is gone while it waits for heavy.lock never takes it (S7-CORE-83
+# Lane B 2026-12-13: a killed dry-run script left two waiting legs that would have run in a deleted tree under the
+# lock). Its parent pid is read at start and on every wake of the wait; reparented ⇒ the wait ends, exit 10, nothing
+# run. HEAVY_LEG_ORPHAN=off keeps an orphan waiting (the old behaviour).
+EXIT_ORPHAN = 10
+ORPHAN_ENV = "HEAVY_LEG_ORPHAN"
+ORPHAN_RULE = "HEAVY-LEG-ORPHAN-WAIT-1"
+
+
+class LegOrphaned(Exception):
+    """The shell that started this leg is gone while it waits for heavy.lock."""
 U1_RULE = "D-S7CORE70-04 U-1"
 U1_ON_E1 = True             # E1: synthetic data, no real patients; full rigour returns as one switch before real patients
 GATE_CALLS = ("route-gate", "full-gate", "nightly", "on-demand-full-gate")   # a gate's own run (U-1 lets it through)
@@ -497,9 +508,11 @@ def lock_held_by_ancestor(lock: Path, proc_locks: Path = Path("/proc/locks"), pi
     return False
 
 
-def take_lock(lock: Path, wait_s: float):
+def take_lock(lock: Path, wait_s: float, wanted=None, wake_s: float = POLL_S):
     """An open fd holding an exclusive flock on `lock`, or None when not taken within wait_s. A blocking wait (as
-    `flock -w` waits), so a leg queues fairly beside the lanes' `flock` waiters instead of polling behind them."""
+    `flock -w` waits), so a leg queues fairly beside the lanes' `flock` waiters instead of polling behind them.
+    [HEAVY-LEG-ORPHAN-WAIT-1] `wanted` (a callable): the wait wakes every `wake_s` and raises LegOrphaned when it
+    answers False; None keeps the one-shot timer."""
     fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -510,12 +523,20 @@ def take_lock(lock: Path, wait_s: float):
         os.close(fd)
         return None
     armed = [True]
+    deadline = time.monotonic() + wait_s
 
     def _expired(*_):
-        if armed[0]:
+        if not armed[0]:
+            return
+        if wanted is None or time.monotonic() >= deadline:
             raise TimeoutError
+        if not wanted():
+            raise LegOrphaned()
     old = signal.signal(signal.SIGALRM, _expired)
-    signal.setitimer(signal.ITIMER_REAL, wait_s)
+    if wanted is None:
+        signal.setitimer(signal.ITIMER_REAL, wait_s)
+    else:
+        signal.setitimer(signal.ITIMER_REAL, min(wait_s, wake_s), wake_s)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         armed[0] = False
@@ -523,6 +544,9 @@ def take_lock(lock: Path, wait_s: float):
     except TimeoutError:
         os.close(fd)
         return None
+    except LegOrphaned:
+        os.close(fd)
+        raise
     finally:
         armed[0] = False
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -581,9 +605,10 @@ def queue_empty(queue_dir: Path) -> bool:
     return not any(Path(queue_dir).glob("*.md"))
 
 
-def take_lock_ranked(lock: Path, wait_s: float, me: dict, queue_dir: Path, poll_s: float = POLL_S):
+def take_lock_ranked(lock: Path, wait_s: float, me: dict, queue_dir: Path, poll_s: float = POLL_S, wanted=None):
     """heavy.lock by rank while the queue is empty, else first come first served (take_lock). The leg's waiter file
-    is written for the whole wait (so a lower leg yields to it) and removed when the wait ends."""
+    is written for the whole wait (so a lower leg yields to it) and removed when the wait ends. `wanted`
+    ([HEAVY-LEG-ORPHAN-WAIT-1]): asked on every poll and wake; False ⇒ LegOrphaned, the waiter file removed."""
     d = waiters_dir(lock)
     d.mkdir(parents=True, exist_ok=True)
     mine = d / ("%d.json" % me["pid"])
@@ -591,8 +616,10 @@ def take_lock_ranked(lock: Path, wait_s: float, me: dict, queue_dir: Path, poll_
     try:
         end = time.monotonic() + max(wait_s, 0)
         while True:
+            if wanted is not None and not wanted():
+                raise LegOrphaned()
             if not queue_empty(queue_dir):
-                return take_lock(lock, max(end - time.monotonic(), 0))
+                return take_lock(lock, max(end - time.monotonic(), 0), wanted, poll_s)
             if my_turn(me, read_waiters(lock)):
                 fd = take_lock(lock, 0)
                 if fd is not None:
@@ -794,7 +821,17 @@ def cmd_run(a) -> int:
             lock, a.lock_wait, a.priority, ", ~%g min" % a.expect_min if a.expect_min is not None else ""))
         me = {"pid": os.getpid(), "priority": a.priority, "expect_min": a.expect_min, "since": time.time(),
               "state": str(st_path)}
-        lock_fd = take_lock_ranked(Path(lock), a.lock_wait, me, Path(a.queue_dir), a.poll)
+        parent = os.getppid()
+        off = "".join(os.environ.get(ORPHAN_ENV, "").split()).lower() == "off"
+        try:
+            lock_fd = take_lock_ranked(Path(lock), a.lock_wait, me, Path(a.queue_dir), a.poll,
+                                       None if off else (lambda: os.getppid() == parent))
+        except LegOrphaned:
+            st["state"] = "refused"
+            say(st_path, st, "REFUSED — %s: the shell that started this leg (pid %d) is gone while it waited for %s "
+                             "(parent now pid %d); a leg nobody waits for never takes the lock; nothing run "
+                             "(%s=off keeps an orphan waiting)" % (ORPHAN_RULE, parent, lock, os.getppid(), ORPHAN_ENV))
+            return EXIT_ORPHAN
         if lock_fd is None:
             st["state"] = "refused"
             say(st_path, st, "REFUSED — %s not taken within %ds; nothing run" % (lock, a.lock_wait))

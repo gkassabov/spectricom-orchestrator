@@ -1,0 +1,20 @@
+# filename: systemd/minig-gate-pause.timer
+# [MINIG-GATE-PAUSE-1] every 60 s, one tick of systemd/minig-gate-pause.sh: a running MiniMe ingest is paused (SIGSTOP)
+# while a route or full gate is open and resumed (SIGCONT) when it closes; at most MINIG_PAUSE_MAX_S (3600 s) per gate.
+# SHIPPED, NOT INSTALLED (George's go — it touches the MiniG cron). Install:
+#   cp ~/spectricom-orchestrator/systemd/minig-gate-pause.service ~/spectricom-orchestrator/systemd/minig-gate-pause.timer ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now minig-gate-pause.timer
+# Verify: systemctl --user list-timers minig-gate-pause.timer; journalctl --user -u minig-gate-pause.service -n 20
+# Undo: systemctl --user disable --now minig-gate-pause.timer; then
+#   GATE_HOLD=off bash ~/spectricom-orchestrator/systemd/minig-gate-pause.sh minime-listen-ingest.service
+#   (resumes anything it paused), delete the two copies in ~/.config/systemd/user/ and systemctl --user daemon-reload.
+[Unit]
+Description=MiniG: gate-pause tick every 60 s (MINIG-GATE-PAUSE-1)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

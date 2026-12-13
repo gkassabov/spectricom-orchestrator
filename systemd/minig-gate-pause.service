@@ -1,0 +1,9 @@
+# filename: systemd/minig-gate-pause.service
+# [MINIG-GATE-PAUSE-1] one gate-pause tick, run by minig-gate-pause.timer — see systemd/minig-gate-pause.sh.
+# SHIPPED, NOT INSTALLED (George's go). Install / undo: see minig-gate-pause.timer.
+[Unit]
+Description=MiniG: pause a running MiniMe ingest while a route or full gate is open (MINIG-GATE-PAUSE-1, one tick)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/spectricom-orchestrator/systemd/minig-gate-pause.sh minime-listen-ingest.service
