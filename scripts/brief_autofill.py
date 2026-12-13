@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+# filename: scripts/brief_autofill.py
+"""[BRIEF-SCAFFOLD-AUTOFILL-1] dream DR-2026-12-13-3 (George 2026-12-13 06:34 ET "Aligned on all DRs"): fill the
+paperwork fields prefire refuses most, then run prefire's own enqueue check before the author says "ready".
+
+Why: on 12-12 six prefire reds in four briefs (vi5, te6, te8 — a lane stopped —, gw) were fields the author could
+derive: the PIN list from the patch, the A2 sizing floor. Each costs minutes; together they stop overnight lanes.
+
+  python3 scripts/brief_autofill.py <brief.md> [--ran FILE] [--leg NAME] [--result TEXT] [--write]
+
+  A2    '## Estimated runtime: <a>[-<b>] min' under the 30-min floor is raised to '30-<max(b, 40)> min' (said).
+  PIN   PREFIRE-PIN-GREP's own judge (prefire.py, the merge target, every hit — no 10-line cap): each test file it would
+        refuse that the author's leg ran unedited (`--ran`: a file of paths, whitespace-separated, as a leg ran them)
+        gets one RULE #8 line "- `<file>` — not affected: ran unedited on the patched tree in the author's <leg> leg
+        (<result>)". A hit the leg did not run is never written — it is listed TO REVIEW: the author re-pins it,
+        grants it, or runs it. Honest by construction: a line is written only for a test that ran.
+  CHECK prefire.check(<brief>, enqueue=True) — the enqueue's own checks — is run last and its refusals printed.
+Without --write nothing is written (the plan is printed). Exit 0 only when nothing is left TO REVIEW and the check
+passes; 1 otherwise; 2 usage / unreadable brief. Read-only outside the brief: git grep at the merge target.
+"""
+import argparse
+import re
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import prefire  # noqa: E402
+
+FLOOR_MIN = 30
+_RUNTIME = re.compile(r"^(##\s*Estimated runtime:\s*)(\d+)(?:\s*-\s*(\d+))?(\s*min\b.*)$", re.MULTILINE)
+_RULE8 = re.compile(r"^##\s*RULE #8\b.*$", re.MULTILINE)
+_NEXT_H2 = re.compile(r"^##\s", re.MULTILINE)
+_HIT = re.compile(r"— (\S+) holds what this route's patch changes \((.*?)\) and no line under")
+
+
+def raise_runtime(text: str) -> tuple[str, list[str]]:
+    m = _RUNTIME.search(text)
+    if not m:
+        return text, []
+    lo, hi = int(m.group(2)), int(m.group(3) or m.group(2))
+    if lo >= FLOOR_MIN:
+        return text, []
+    new = "%s%d-%d%s" % (m.group(1), FLOOR_MIN, max(hi, 40), m.group(4))
+    return text[:m.start()] + new + text[m.end():], ["A2: '%s' → '%s' (the 30-min floor)" % (m.group(0).strip(),
+                                                                                           new.strip())]
+
+
+def pin_hits(brief: Path) -> tuple[dict, list[str]]:
+    """({test file: reasons} prefire's PIN would refuse as unnamed, other PIN problems)."""
+    shown = prefire.PIN_SHOWN
+    prefire.PIN_SHOWN = 10 ** 6
+    try:
+        problems, _ = prefire._pin_judge(brief)
+    finally:
+        prefire.PIN_SHOWN = shown
+    hits, other = {}, []
+    for p in problems:
+        m = _HIT.search(p)
+        if m:
+            hits[m.group(1)] = m.group(2)
+        else:
+            other.append(p)
+    return hits, other
+
+
+def add_rule8_lines(text: str, lines: list[str]) -> str:
+    m = _RULE8.search(text)
+    if not m:
+        return text.rstrip("\n") + "\n\n## RULE #8\n" + "\n".join(lines) + "\n"
+    n = _NEXT_H2.search(text, m.end())
+    end = n.start() if n else len(text)
+    body = text[m.end():end].rstrip("\n")
+    return text[:m.end()] + body + "\n" + "\n".join(lines) + "\n\n" + text[end:]
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="brief_autofill.py")
+    ap.add_argument("brief")
+    ap.add_argument("--ran", help="a file listing the test files the author's leg ran unedited and passed")
+    ap.add_argument("--leg", default="dry-run")
+    ap.add_argument("--result", default="passed")
+    ap.add_argument("--write", action="store_true")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
+        return 2
+    brief = Path(a.brief).expanduser()
+    try:
+        text = brief.read_text(encoding="utf-8")
+        ran = set(Path(a.ran).expanduser().read_text(encoding="utf-8").split()) if a.ran else set()
+    except (OSError, UnicodeDecodeError) as e:
+        print("✗ cannot read: %s" % e)
+        return 2
+    text, said = raise_runtime(text)
+    hits, other = pin_hits(brief)
+    write = sorted(f for f in hits if f in ran)
+    review = sorted(f for f in hits if f not in ran)
+    if write:
+        text = add_rule8_lines(text, ["- `%s` — not affected: ran unedited on the patched tree in the author's %s leg "
+                                      "(%s)" % (f, a.leg, a.result) for f in write])
+        said.append("PIN: %d RULE #8 line(s) for test files the %s leg ran" % (len(write), a.leg))
+    for line in said:
+        print("· " + line)
+    for f in review:
+        print("TO REVIEW: %s — %s (re-pin, grant or run it; never written for you)" % (f, hits[f]))
+    for p in other:
+        print("✗ " + p)
+    if a.write and said:
+        brief.write_text(text, encoding="utf-8")
+        print("· written: %s" % brief)
+    elif said:
+        print("· not written (no --write)")
+    failures = prefire.check(brief, enqueue=True)
+    for f in failures:
+        print("✗ prefire: " + f)
+    left = len(review) + len(other) + len(failures) + (0 if a.write or not said else 1)
+    print("READY for enqueue" if not left else "NOT ready — %d item(s) left" % left)
+    return 0 if not left else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

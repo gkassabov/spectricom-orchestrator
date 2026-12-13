@@ -45,6 +45,14 @@ choices but not all three; a prompt that signs (the driver's Sign press) without
 driver gives before it ("Enrol"). A deliberate choice beyond T1 is declared `- driver-waiver: "<choice>" — <why>` (listed,
 not failed). The driver unreadable ⇒ exit 2 (fails closed); T2_PROMPT_CHOICES=off ⇒ not judged (said). T3r prompts are
 checked the same way.
+[T2-PROMPT-BUILD-STAMP-1] dream DR-2026-12-13-4 (George 2026-12-13 06:34 ET "Aligned on all DRs"; L-683): on 12-12
+George's T2 K3K4 J11–J13 failed on a tab opened before the 16:06 rebuild — the agent tested a build it was not served.
+So a prompt pins its build: one `- build: <sha>` entry (7+ hex). Judged when the ref is the served one (no --ref): the
+build <--app> serves must be that sha — else "stale build", NOT ready; the prompt (outside BUILD CHECK) carries step 0 —
+a line naming build-info.json and the sha's first 7 — in which the agent types <app>/build-info.json into ITS OWN tab
+and stops on another sha; and the prompt never tells the agent to open, close or switch a tab (George 2026-12-12: "the
+prompts resets the tab and kills everything" — the agent runs inside a tab). --ref given ⇒ the stamp is not judged,
+said; T2_PROMPT_STAMP=off ⇒ not judged, said.
 Exit: 0 every entry found and everything named covered — say "ready" · 1 something missing or uncovered — NOT ready ·
 2 not judged (usage, no BUILD CHECK section, the source / ref / build-info / store / login / project unusable).
 """
@@ -74,7 +82,14 @@ RULING = "D-S7CORE78-03 (George 2026-12-09 13:45 ET), T2-PROMPT-BUILD-CHECK (Geo
 SOURCE_KINDS = ("label", "visit-type", "medicine", "regimen")
 STORE_KINDS = ("plan", "fact", "count", "login")
 WAIVER = "driver-waiver"                          # [T2-PROMPT-CHOICES-1] a declared choice beyond the T1 driver
-KINDS = SOURCE_KINDS + STORE_KINDS + ("typed", WAIVER)
+STAMP = "build"                                   # [T2-PROMPT-BUILD-STAMP-1] the build the prompt was written for
+KINDS = SOURCE_KINDS + STORE_KINDS + ("typed", WAIVER, STAMP)
+STAMP_VAR = "T2_PROMPT_STAMP"
+STAMP_RULE = "dream DR-2026-12-13-4 (George 2026-12-13 06:34 ET), T2-PROMPT-BUILD-STAMP-1; L-683"
+_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+_TAB = re.compile(r"\b(?:open|opens|opening|close|closes|closing|switch(?:es|ing)?\s+to|reload|refresh)\s+"
+                  r"(?:(?:a|the|this|that|another|new|its|your)\s+){0,2}tabs?\b|\bnew\s+tab\b|\bctrl\s*\+\s*[tw]\b",
+                  re.IGNORECASE)
 CHOICES_VAR = "T2_PROMPT_CHOICES"
 CHOICES_RULE = "E-4 (George 2026-12-10, retro 12-04→12-11 #24 / L-770), T2-PROMPT-CHOICES-1"
 DRIVER_PY, DRIVER_MJS = HERE / "pilot_t1.py", HERE / "pilot_t1_driver.mjs"
@@ -132,6 +147,8 @@ def parse_entries(section: str) -> tuple[list[dict], list[str]]:
             problems.append("BUILD CHECK line has an unknown kind %r: %s" % (kind, raw.strip()))
             continue
         values = quoted_all(rest) if kind in SOURCE_KINDS + ("plan", "typed", WAIVER) else [rest.strip("` ")]
+        if kind == STAMP:
+            values = [v.lower() for v in values]
         if not values:
             problems.append("BUILD CHECK %s line names nothing in quotes: %s" % (kind, raw.strip()))
             continue
@@ -428,9 +445,38 @@ def judge_choices(rest: str, entries: list[dict], driver: Driver) -> tuple[list[
     return lines, bad
 
 
-def check(text: str, source: Optional[Source], store, driver: Optional[Driver] = None) -> tuple[int, list[str]]:
+def judge_stamp(rest: str, entries: list[dict], served: Optional[str]) -> tuple[list[str], int, int]:
+    """[T2-PROMPT-BUILD-STAMP-1] (lines, refused, unjudged) for the prompt's build stamp against the served sha."""
+    lines, bad = [], 0
+    stamps = [e["values"][0] for e in entries if e["kind"] == STAMP]
+    if len(stamps) != 1 or not _SHA.match(stamps[0]):
+        return ["❌ build stamp — %s: one `- build: <sha>` entry (7+ hex) pins the build the prompt was written for (%s)"
+                % ("none" if not stamps else "malformed or more than one: %s" % stamps, STAMP_RULE)], 1, 0
+    want = stamps[0]
+    if served is None:
+        return ["? build stamp %s — the served build-info.json is unreadable" % want[:12]], 0, 1
+    if served.startswith(want) or want.startswith(served):
+        lines.append("✅ build stamp %s — the app serves it" % want[:12])
+    else:
+        bad += 1
+        lines.append("❌ build stamp %s — the app serves %s: a stale build; rebuild or re-stamp the prompt (%s)"
+                     % (want[:12], served[:12], STAMP_RULE))
+    if not any("build-info.json" in l and want[:7] in l.lower() for l in rest.splitlines()):
+        bad += 1
+        lines.append("❌ no step 0 — the prompt has no line where the agent types <app>/build-info.json into its own "
+                     "tab and confirms %s (stop on another sha) (%s)" % (want[:7], STAMP_RULE))
+    for m in _TAB.finditer(rest):
+        bad += 1
+        lines.append("❌ tab instruction %r — the agent runs inside a tab: it types each URL in its own tab, never "
+                     "opens, closes, reloads or switches one (George 2026-12-12)" % m.group(0))
+    return lines, bad, 0
+
+
+def check(text: str, source: Optional[Source], store, driver: Optional[Driver] = None,
+          stamp: Optional[dict] = None) -> tuple[int, list[str]]:
     """(exit code, report lines). `store` None ⇒ store entries are not judged (exit 2 if any). `driver` None ⇒ the
-    choices are not judged ([T2-PROMPT-CHOICES-1]: main always passes the T1 driver, unless T2_PROMPT_CHOICES=off)."""
+    choices are not judged ([T2-PROMPT-CHOICES-1]: main always passes the T1 driver, unless T2_PROMPT_CHOICES=off).
+    `stamp` None ⇒ the build stamp is not judged; {"served": <sha or None>} ⇒ judged ([T2-PROMPT-BUILD-STAMP-1])."""
     section, rest = split_prompt(text)
     if section is None:
         return EXIT_NOT_JUDGED, ["✗ no `## BUILD CHECK` section — nothing can be checked; NOT ready (%s)" % RULING]
@@ -445,8 +491,8 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
         if kind == "typed":
             lines.append("· typed %s — words the agent types; nothing to find" % e["values"][0][:60])
             continue
-        if kind == WAIVER:
-            continue                                   # [T2-PROMPT-CHOICES-1] judged with the choices
+        if kind in (WAIVER, STAMP):
+            continue                                   # judged with the choices / the stamp
         if kind in SOURCE_KINDS:
             if source is None:
                 unjudged += 1
@@ -479,6 +525,11 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
         more, refused = judge_choices(rest, entries, driver)
         lines += more
         bad += refused
+    if stamp is not None:                              # [T2-PROMPT-BUILD-STAMP-1]
+        more, refused, nj = judge_stamp(rest, entries, stamp.get("served"))
+        lines += more
+        bad += refused
+        unjudged += nj
     if bad:
         code = EXIT_NOT_READY
         lines.append("NOT READY — %d missing or uncovered; do not say ready (%s)" % (bad, RULING))
@@ -554,6 +605,13 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
             print("✗ %s — the choices cannot be judged; NOT JUDGED (%s=off skips them)" % (why, CHOICES_VAR))
             return EXIT_NOT_JUDGED
         head.append("T1 driver choices: %d (%s / %s)" % (len(driver.choices), DRIVER_PY.name, DRIVER_MJS.name))
+    stamp = None                                        # [T2-PROMPT-BUILD-STAMP-1]
+    if "".join(os.environ.get(STAMP_VAR, "").split()).lower() == "off":
+        head.append("· build stamp not judged (%s=off)" % STAMP_VAR)
+    elif a.ref:
+        head.append("· build stamp not judged (--ref given: no served build to compare)")
+    else:
+        stamp = {"served": ref}
     store = None
     if not a.no_store:
         env = env_values(Path(a.env_file) if a.env_file else src_dir / ".env",
@@ -570,7 +628,7 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
                   "pilot's or Dr K's) — NOT JUDGED" % (proj, a.project))
             return EXIT_NOT_JUDGED
         head.append("dev store %s, project %s (GET only)" % (a.store, proj))
-    code, lines = check(text, source, store, driver)
+    code, lines = check(text, source, store, driver, stamp)
     if a.json:
         print(json.dumps({"exit": code, "context": head, "lines": lines}, indent=2, ensure_ascii=False))
     else:
