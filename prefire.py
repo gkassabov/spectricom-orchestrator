@@ -995,13 +995,10 @@ def kanban_line_problems(filepath: Path) -> list[str]:
     line = m.group("text")
     read = kanban_rows(filepath)
     out: list[str] = []
-    missed: list[str] = []
-    for n in _KROWS_NUM.findall(line):
-        if n not in read and n not in missed:
-            missed.append(n)
+    missed = kanban_line_unread(line)                                    # [KANBAN-LINE-ROW-LIST-1] the one reader
     if missed:
-        out.append("KROWS ❌ %s — '## Kanban:' names %s, but the daemon's auto-close and prefire read only %s (the "
-                   "number right after `row` / `rows`): write `row N` before each, e.g. 'row 1593 … row 1594 …', and "
+        out.append("KROWS ❌ %s — '## Kanban:' names %s, but the daemon's auto-close and prefire read only %s (`row N` "
+                   "and the comma / 'and' list after it): write `row N` before each, e.g. 'row 1593 … row 1594 …', and "
                    "`backlog row N` for a backlog row the bundle authors (%s=off skips it)"
                    % (KROWS_RULE, ", ".join(missed), ", ".join(read) or "no row", KROWS_ENV))
     header = parse_kanban_header(filepath)
@@ -2427,14 +2424,62 @@ def refire_off() -> bool:
     return os.environ.get(REFIRE_ENV, "").strip().lower() == "off"
 
 
+# [KANBAN-LINE-ROW-LIST-1] (S7-CORE-83 Lane B 2026-12-13; RA-3; E1 standing go D-S7CORE57-01). DRY-FLOOR-2's line "row
+# 1593 PREFIRE-SIT-STRING-GREP-1 (bundle … also carries rows 1594 PREFIRE-…, 1595 PREFIRE-…, 1596 PREFIRE-…)" was read
+# as 1593, 1594 only: the reading took the one number right after "row(s)", so the merged route closed two of its four
+# rows (1595 / 1596 closed by hand, SCP_Kanban_v0-2122). The one reader of a `## Kanban:` line, here and in the daemon's
+# auto-close (queue_daemon.kanban_rows_of): every `row(s) N`, then the list that follows it — each next number after a
+# comma, "and", "&", "+" or "/" (an ID or a backticked name may sit after each number), and a range "N–M" / "N-M" / "N…M"
+# of at most ROW_RANGE_MAX rows. A number after ";", inside prose, or shaped like a date, time, version or sha is not a
+# row; KROWS still refuses one the reading misses.
+ROW_RANGE_MAX = 12
+_ROW_LIST_ID = re.compile(r"\s+(?:`[^`\n]+`|[A-Z][A-Za-z0-9]*(?:[-_][A-Za-z0-9]+)+)")
+_ROW_LIST_NEXT = re.compile(r"(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*[&+/]\s*)(?:rows?\s+)?(\d{3,5})(?![\w:/-]|\.\d)")
+_ROW_LIST_RANGE = re.compile(r"\s*(?:–|—|-|…|\.\.\.?)\s*(\d{3,5})(?![\w:/-]|\.\d)")
+
+
+def kanban_line_rows(text: str) -> list[str]:
+    """Every row number a `## Kanban:` line's text names, in order, once each — `row(s) N` and the list after it."""
+    out: list[str] = []
+
+    def add(n: str) -> None:
+        if n not in out:
+            out.append(n)
+
+    for m in _KANBAN_ROW_NUM.finditer(text or ""):
+        n, i = m.group(1), m.end()
+        add(n)
+        while True:
+            r = _ROW_LIST_RANGE.match(text, i)
+            if r and len(r.group(1)) == len(n) and 0 < int(r.group(1)) - int(n) <= ROW_RANGE_MAX:
+                for k in range(int(n) + 1, int(r.group(1)) + 1):
+                    add(str(k))
+                n, i = r.group(1), r.end()
+            idm = _ROW_LIST_ID.match(text, i)
+            if idm:
+                i = idm.end()
+            nx = _ROW_LIST_NEXT.match(text, i)
+            if not nx:
+                break
+            n, i = nx.group(1), nx.end()
+            add(n)
+    return out
+
+
+def kanban_line_unread(text: str) -> list[str]:
+    """The 3–5 digit numbers on a `## Kanban:` line that kanban_line_rows does not read, in order, once each."""
+    read = kanban_line_rows(text)
+    out: list[str] = []
+    for n in _KROWS_NUM.findall(text or ""):
+        if n not in read and n not in out:
+            out.append(n)
+    return out
+
+
 def kanban_rows(filepath: Path) -> list[str]:
     """Every row number the brief's `## Kanban:` line names, in order, once each (the daemon's auto-close reading)."""
     m = _KANBAN_ROWS_LINE.search(_read(filepath)[:_HEADER_CHARS])
-    out: list[str] = []
-    for n in _KANBAN_ROW_NUM.findall(m.group("text")) if m else []:
-        if n not in out:
-            out.append(n)
-    return out
+    return kanban_line_rows(m.group("text")) if m else []
 
 
 def last_final_status(stem: str, repo: Optional[str]) -> tuple[Optional[str], Optional[Path]]:

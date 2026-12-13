@@ -849,11 +849,32 @@ def kanban_rows_of(brief: Path) -> list:
         m = _KANBAN_LINE.search(brief.read_text(encoding="utf-8", errors="replace")[:prefire._HEADER_CHARS])
     except OSError:
         return []
-    out = []
-    for n in _KANBAN_ROW_NUM.findall(m.group("text")) if m else []:
-        if n not in out:
-            out.append(n)
-    return out
+    return prefire.kanban_line_rows(m.group("text")) if m else []     # [KANBAN-LINE-ROW-LIST-1] prefire's one reader
+
+
+# [KANBAN-AUTO-CLOSE-UNREAD-1] (S7-CORE-83 Lane B 2026-12-13; RA-3: only adds words): the 📋 close line also names every
+# 3–5 digit number on the `## Kanban:` line that no row reading took, so a row a line names in a shape the reader misses
+# is seen at the merge, not at the next census (DRY-FLOOR-2's 1595 / 1596 were silent). Words only — it closes nothing
+# more. ORCH_KANBAN_UNREAD=off drops the words.
+KANBAN_UNREAD_ENV = "ORCH_KANBAN_UNREAD"
+KANBAN_UNREAD_RULE = "KANBAN-AUTO-CLOSE-UNREAD-1"
+
+
+def kanban_unread_of(brief: Path) -> list:
+    """The numbers on the brief's `## Kanban:` line that kanban_rows_of does not read; [] when none / off / no line."""
+    if os.environ.get(KANBAN_UNREAD_ENV, "").strip().lower() == "off":
+        return []
+    try:
+        m = _KANBAN_LINE.search(brief.read_text(encoding="utf-8", errors="replace")[:prefire._HEADER_CHARS])
+    except OSError:
+        return []
+    return prefire.kanban_line_unread(m.group("text")) if m else []
+
+
+def _unread_words(brief: Path) -> str:
+    unread = kanban_unread_of(brief)
+    return (f" ⚠ the '## Kanban:' line also names {', '.join(unread)}, which no row reading takes — if any is a row, "
+            f"close it by hand (scripts/kanban_write.py close) ({KANBAN_UNREAD_RULE})") if unread else ""
 
 
 def kanban_writer():
@@ -880,10 +901,10 @@ def auto_close(brief: Path, batch_name: str, repo_name: str, log_file) -> str:
             return "not closed — canon_assert.route_merged finds no merge of the route"
         rows = kanban_rows_of(brief)
         if not rows:
-            return "not closed — the brief's '## Kanban:' line names no row"
+            return "not closed — the brief's '## Kanban:' line names no row" + _unread_words(brief)
         _, words = kanban_writer().close_rows(rows, landed[0], Path(batch_name).stem, KANBAN_CLOSE_BY,
                                               config=REPOS_CONFIG, lock_wait_s=KANBAN_CLOSE_LOCK_WAIT_S)
-        return words
+        return words + _unread_words(brief)
     except Exception as e:   # never the loop's end
         return f"not closed — {type(e).__name__}: {e}"
 

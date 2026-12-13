@@ -24,6 +24,7 @@ STATES = {1593: "READY (a)", 1594: "READY (a)", 1595: "READY (a)", 1596: "READY 
           1597: "merged `abc12345` (x) · was READY", 1489: "backlog (x)"}
 DF2 = ("SCP_Kanban row 1593 PREFIRE-SIT-STRING-GREP-1 (bundle DRY-FLOOR-2 also carries rows 1594 "
        "PREFIRE-SCAN-LITERAL-GREP-1, 1595 PREFIRE-MOUNT-READ-PIN-1, 1596 PREFIRE-AGENT-GATE-RUN-1)")
+SEMI = "SCP_Kanban row 1593 A-1 (also rows 1594 B-2; 1595 C-3; 1596 D-4)"   # KL1-G1: ';' ends a row list
 GOOD = "SCP_Kanban row 1593 A-1 (bundle B-2 also carries row 1594 C-3, row 1595 D-4 and row 1596 E-5)"
 MC3 = ("SCP_Kanban row 1594 MINIG-GATE-PAUSE-1 (bundle MACHINE-CLEAR-3 also carries row 1595 HEAVY-LEG-ORPHAN-WAIT-1; "
        "1594 authors backlog row 1489's remaining half; v0-2120, 2026-12-13 15:22 ET, sha 910b0cca, S7-CORE-83)")
@@ -47,7 +48,8 @@ def brief(tmp_path, line, name="00000kr1-x.md"):
 
 
 def test_kr1_df2_line_refused_good_line_clean(canon, tmp_path):
-    out = prefire.kanban_line_problems(brief(tmp_path, DF2))
+    assert prefire.kanban_line_problems(brief(tmp_path, DF2)) == []    # KL1-G1: KANBAN-LINE-ROW-LIST-1 reads it whole
+    out = prefire.kanban_line_problems(brief(tmp_path, SEMI))
     assert len(out) == 1 and out[0].startswith("KROWS ❌ KANBAN-LINE-EVERY-ROW-1 — '## Kanban:' names 1595, 1596")
     assert "read only 1593, 1594" in out[0] and "PREFIRE_KANBAN_ROWS=off" in out[0]
     assert prefire.kanban_line_problems(brief(tmp_path, GOOD)) == []
@@ -64,7 +66,7 @@ def test_kr2_backlog_row_dates_and_ids_are_not_judged(canon, tmp_path):
 
 
 def test_kr3_enqueue_only_and_off(canon, tmp_path, monkeypatch):
-    b = brief(tmp_path, DF2)
+    b = brief(tmp_path, SEMI)                                           # KL1-G1
     monkeypatch.setattr(prefire, "check_kanban", lambda p: ("A1 KANBAN — stubbed", None))
     monkeypatch.setattr(prefire, "refire_problems", lambda p: [])
     monkeypatch.setattr(prefire, "ask_problems", lambda p: [])
