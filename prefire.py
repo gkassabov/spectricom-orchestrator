@@ -971,6 +971,69 @@ def check_kanban(filepath: Path) -> tuple[Optional[str], str]:
     return None, f"{family} row {row} READY ({newest[1]})"
 
 
+# ── KROWS: every row a bundle's '## Kanban:' line names is read, and READY (KANBAN-LINE-EVERY-ROW-1) ──────────────
+# [KANBAN-LINE-EVERY-ROW-1] (S7-CORE-83 Lane B 2026-12-13; RA-3: only adds a check). DRY-FLOOR-2's line "row 1593 … also
+# carries rows 1594 PREFIRE-…, 1595 PREFIRE-…, 1596 PREFIRE-…" was read as 1593, 1594: the daemon's auto-close
+# (queue_daemon.kanban_rows_of) and kanban_rows above read only the number right after "row(s)", so the merged route
+# closed two of its four rows and 1595 / 1596 stayed READY (closed by hand, SCP_Kanban_v0-2122); A1 judges only the
+# first row. At enqueue: (i) a 3–5 digit number on the line that kanban_rows does not read is refused — write `row N`
+# before each; (ii) every other row it reads, except one written "backlog row N", must be READY on the board, as A1
+# asks of the first. PREFIRE_KANBAN_ROWS=off skips it.
+KROWS_ENV = "PREFIRE_KANBAN_ROWS"
+KROWS_RULE = "KANBAN-LINE-EVERY-ROW-1"
+_KROWS_NUM = re.compile(r"(?<![\w.:/-])(\d{3,5})(?![\w:/-]|\.\d)")
+_KROWS_BACKLOG = re.compile(r"\bbacklog\s+rows?\s+(\d{3,5})\b")
+
+
+def kanban_line_problems(filepath: Path) -> list[str]:
+    """KROWS lines for the brief's '## Kanban:' line at enqueue; [] when clean, off, or there is no line (A1 says so)."""
+    if os.environ.get(KROWS_ENV, "").strip().lower() == "off":
+        return []
+    m = _KANBAN_ROWS_LINE.search(_read(filepath)[:_HEADER_CHARS])
+    if not m:
+        return []
+    line = m.group("text")
+    read = kanban_rows(filepath)
+    out: list[str] = []
+    missed: list[str] = []
+    for n in _KROWS_NUM.findall(line):
+        if n not in read and n not in missed:
+            missed.append(n)
+    if missed:
+        out.append("KROWS ❌ %s — '## Kanban:' names %s, but the daemon's auto-close and prefire read only %s (the "
+                   "number right after `row` / `rows`): write `row N` before each, e.g. 'row 1593 … row 1594 …', and "
+                   "`backlog row N` for a backlog row the bundle authors (%s=off skips it)"
+                   % (KROWS_RULE, ", ".join(missed), ", ".join(read) or "no row", KROWS_ENV))
+    header = parse_kanban_header(filepath)
+    if header is None:
+        return out
+    family, first = header
+    backlog = set(_KROWS_BACKLOG.findall(line))
+    others = [r for r in read if r != first and r not in backlog]
+    if not others:
+        return out
+    canon = kanban_dir()
+    newest = disk_family(canon, re.escape(family), family).newest if family in kanban_families() else None
+    try:
+        text = (canon / newest[1]).read_text(encoding="utf-8", errors="replace") if newest else None
+    except OSError:
+        text = None
+    if text is None:
+        return out + ["KROWS ❌ %s — %s rows %s: the board is unreadable, not READY" % (KROWS_RULE, family,
+                                                                                    ", ".join(others))]
+    for r in others:
+        states = kanban_states(text, r)
+        if not states:
+            out.append("KROWS ❌ %s — %s row %s is missing from %s, not READY" % (KROWS_RULE, family, r, newest[1]))
+            continue
+        for state in states:
+            if not _READY_FIRST.match(state) or any(re.search(rf"\b{t}\b", state) for t in KANBAN_DONE):
+                out.append("KROWS ❌ %s — %s row %s is %s, not READY (every row a bundle names is minted READY first, "
+                           "rule #10)" % (KROWS_RULE, family, r, _state_word(state)))
+                break
+    return out
+
+
 # ── A11: the routes a brief depends on ───────────────────────────────────────
 # [ORCH-DEPENDS-ON-1] PDLC v0-34 F-289 · L-184: filename order is not dependency order — 309b ran on top of a
 # STOPPED 309a. A brief that needs another route's code names it, and fires only once that route is on its repo's
@@ -3694,6 +3757,7 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     failures += refire_problems(filepath)                               # REFIRE [REFIRE-CAP-2] H-2, at the fire
     if enqueue:
         failures += ask_problems(filepath)                              # ASK [ASK-LINT-1] at enqueue, not the fire
+        failures += kanban_line_problems(filepath)                      # KROWS [KANBAN-LINE-EVERY-ROW-1] at enqueue
     a1, _ = check_kanban(filepath)
     if a1:
         failures.append(a1)

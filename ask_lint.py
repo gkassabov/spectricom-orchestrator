@@ -19,6 +19,13 @@ least REASON_MIN_WORDS words after the marker ("Rec: keep." is a call with no re
   python3 ask_lint.py FILE [FILE …]     Gemma, before an ask file / a handback's asks go to George: exit 0 clean,
                                         1 an ask without a rec, 2 a file unreadable
 ASK_LINT=off skips it (said by the CLI).
+
+[ASK-LINT-POOL-BLOCKED-1] (L-800; D-S7CORE82-02 ENGRAVED, George 2026-12-13 06:34 / 06:36 ET; RA-3: only adds a check)
+The same files are read for a line that reports the pool as waiting on George: a line saying blocked / waiting / held /
+stuck on (or for) George that either names the pool (pool, queue, everything, the rest, all remaining work, nothing
+to author …) or names no single item (no Kanban row 1NNN, no ID like TEN-8 / SD-1 / LANE-PROC-REAPER-1). Text in
+backticks or quotes is a citation and is not read; a line saying never / not / no longer before the phrase cites the
+rule. Each such line is refused with the census command (scripts/kanban_census.py). ASK_LINT_POOL=off skips only it.
 """
 
 import os
@@ -40,6 +47,44 @@ _ASK_GEORGE = re.compile(r"^[*_\s`]*ask george\b", re.IGNORECASE)
 _REC = re.compile(r"\b(?:rec|recommendation)\s*\**\s*:\s*\**(?P<rest>.*)$", re.IGNORECASE | re.DOTALL)
 _WORD = re.compile(r"[A-Za-z0-9][\w'’/.-]*")
 _NONE = {"none", "n/a", "na", "—", "-", "nothing", "none open"}
+
+
+POOL_RULE = ("ASK-LINT-POOL-BLOCKED-1 (D-S7CORE82-02 ENGRAVED: never report the pool as waiting on George — name only "
+             "the single item that waits on him)")
+POOL_OFF_VAR = "ASK_LINT_POOL"
+CENSUS_CMD = "cd ~/spectricom-orchestrator && python3 scripts/kanban_census.py"
+_WAITS_ON_GEORGE = re.compile(r"\b(?:blocked|blocking|waiting|waits|wait|held|stuck|stalled|parked)\s+(?:up\s+)?"
+                              r"(?:on|for)\s+George\b", re.IGNORECASE)
+_POOL_WORDS = re.compile(r"\b(?:pool|queue|everything|all\s+(?:the\s+)?(?:remaining\s+|other\s+|open\s+)?"
+                         r"(?:work|rows|items|bundles|briefs|lanes)|the\s+rest|whole\s+(?:board|kanban|roadmap)|"
+                         r"nothing\s+(?:else\s+|left\s+)?to\s+author|nothing\s+authorable)\b", re.IGNORECASE)
+_NOT_ITEMS = re.compile(r"\bD-S7CORE\d+-\d+\b|\bS7-CORE-\d+\b|\b\d{4}-\d{2}-\d{2}\b")
+_ITEM_ID = re.compile(r"\b(?:1\d{3}[a-z]?|[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+)+)\b")
+_CITED = re.compile(r"`[^`]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d")
+_NEGATED = re.compile(r"\b(?:never|not|no\s+longer|don't|do\s+not|isn't|is\s+not)\b", re.IGNORECASE)
+
+
+def pool_off(env=None) -> bool:
+    return "".join(str((os.environ if env is None else env).get(POOL_OFF_VAR, "")).split()).lower() == "off"
+
+
+def pool_blocked(text: str) -> list[tuple[int, str]]:
+    """[(line number, line)] for every line (outside code fences) that reports the pool as waiting on George."""
+    out: list[tuple[int, str]] = []
+    fence = False
+    for i, raw in enumerate(text.splitlines(), 1):
+        if raw.lstrip().startswith("```"):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        bare = _CITED.sub(" ", raw)
+        m = _WAITS_ON_GEORGE.search(bare)
+        if not m or _NEGATED.search(bare[:m.start()]):
+            continue
+        if _POOL_WORDS.search(bare) or not _ITEM_ID.search(_NOT_ITEMS.sub(" ", bare)):
+            out.append((i, raw.strip()))
+    return out
 
 
 def lint_off(env=None) -> bool:
@@ -114,6 +159,11 @@ def problems(text: str, name: str = "") -> list[str]:
             out.append("ASK ❌ ASK-LINT — %s:%d an ask without a recommendation and its reason (%s): \"%s\" — write "
                        "`Rec: <the call> — <why>` (%s; ASK_LINT=off skips it)" % (name or "<text>", n, why,
                                                                                    item[:100], RULE))
+    if not pool_off():                                                   # [ASK-LINT-POOL-BLOCKED-1]
+        for n, line in pool_blocked(text):
+            out.append("POOL ❌ ASK-LINT-POOL — %s:%d reports the pool as waiting on George: \"%s\" — name the one item "
+                       "that waits on him and author the rest; the next authorable row: `%s` (%s; ASK_LINT_POOL=off "
+                       "skips it)" % (name or "<text>", n, line[:100], CENSUS_CMD, POOL_RULE))
     return out
 
 
@@ -148,7 +198,9 @@ def main(argv: Optional[list] = None) -> int:
         found, bad = asks(text), problems(text, f)
         for line in bad:
             print(line)
-        print("%s %s — %d ask(s), %d without a rec" % ("❌" if bad else "✅", f, len(found), len(bad)))
+        pool = sum(1 for b in bad if b.startswith("POOL "))
+        print("%s %s — %d ask(s), %d without a rec%s" % ("❌" if bad else "✅", f, len(found), len(bad) - pool,
+                                                           ", %d pool line(s)" % pool if pool else ""))
         if bad and code == EXIT_OK:
             code = EXIT_REFUSED
     return code

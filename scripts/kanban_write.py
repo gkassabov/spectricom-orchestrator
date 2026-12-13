@@ -21,6 +21,12 @@ two first lines stay as they are). Every other row is untouched.
   python3 scripts/kanban_write.py close --row N [--row N …] --sha SHA --route STEM --by "<who>"
       State of each READY row → "merged `<sha8>` (auto-close <time> by <who>; route <stem>; …) · was READY" — lower
       case (kanban_row refuses upper-case MERGED in State; prefire A1 reads any State not starting READY as not READY).
+      [KANBAN-BACKLOG-LINK-CLOSE-1] a closed row whose Item says "closes backlog row N" (or "closes backlog rows N, M")
+      also closes backlog row N once every row on the board saying it closes N reads merged; else N is left and said.
+      KANBAN_BACKLOG_LINK_CLOSE=off skips it.
+  python3 scripts/kanban_write.py close-backlog --row N [--row N …] --via-row M [--via-row M …] --by "<who>"
+      [KANBAN-CLOSE-BACKLOG-1] State of each backlog row → "done via row(s) M (merged `<sha8>`; close <time> by <who>)
+      · was backlog". Every via row must already read merged `<sha>` on the board, else nothing is written (rule #1).
   common: [--kanban-dir D] [--config config/repos.yaml] [--lock-wait S]
 
 Config (config/repos.yaml): `kanban_dir` (as prefire), `kanban_locks` (a list of lock files; default the two session
@@ -236,7 +242,12 @@ def close_edit(rows: list, sha: str, route: str, by: str, said: list) -> Callabl
                 closed.append(str(row))
         if not closed:
             raise Refused("no row closed — " + "; ".join(said))
-        return out, f"row(s) {', '.join(closed)} READY → merged `{sha[:8]}` (route {route}), each linted by scripts/kanban_row.py."
+        words = f"row(s) {', '.join(closed)} READY → merged `{sha[:8]}` (route {route}), each linted by scripts/kanban_row.py."
+        if not link_close_off():                                         # [KANBAN-BACKLOG-LINK-CLOSE-1]
+            out, linked = link_close(out, cells, closed, by, said, datetime.now())
+            if linked:
+                words += f" Backlog row(s) {', '.join(linked)} → done via the rows that close them (KANBAN-BACKLOG-LINK-CLOSE-1)."
+        return out, words
     return edit
 
 
@@ -255,10 +266,133 @@ def close_rows(rows: list, sha: str, route: str, by: str, config: Optional[Path]
         f" ({'; '.join(said)})" if said else "")
 
 
+# [KANBAN-CLOSE-BACKLOG-1] (L-795, S7-CORE-81): `close` closes READY rows only, so a backlog row whose work merged under
+# minted READY rows (1458 ← 1479, 1459 ← 1480, 1490–1498 ← 1502–1511) stayed open until an EOS status block by hand.
+# `close-backlog` closes a backlog row through the row(s) it was done by; each must already read merged `<sha>` on the
+# board (the auto-close writes that from the route's merge), so the close cites the board, never a fresh claim.
+# [KANBAN-BACKLOG-LINK-CLOSE-1]: the same close, automatic — a row closed by `close` (the daemon's auto-close or the
+# CLI) whose Item says "closes backlog row N" also closes backlog row N, once every row naming it so reads merged.
+# Only "closes backlog row" links: "authors backlog row N" (1501 authored half of 1489) never closes anything.
+_BACKLOG = re.compile(r"^\W*backlog\b")
+_MERGED = re.compile(r"^\W*merged\s+`([0-9a-f]{7,40})`")
+_CLOSES_LINK = re.compile(r"\bcloses backlog rows? (\d{3,5}(?:(?:\s*,\s*|\s+and\s+)\d{3,5})*)")
+LINK_CLOSE_ENV = "KANBAN_BACKLOG_LINK_CLOSE"
+
+
+def link_close_off(env=None) -> bool:
+    return "".join(str((os.environ if env is None else env).get(LINK_CLOSE_ENV, "")).split()).lower() == "off"
+
+
+def link_targets(item: str) -> list:
+    """The backlog row numbers an Item cell says it closes ("closes backlog row 1489", "closes backlog rows 1490, 1491
+    and 1492"), in order, once each."""
+    out: list = []
+    for m in _CLOSES_LINK.finditer(item):
+        for n in re.findall(r"\d{3,5}", m.group(1)):
+            if n not in out:
+                out.append(n)
+    return out
+
+
+def backlog_done_state(via: list, by: str, at: datetime, auto: bool = False) -> str:
+    """`via`: [(row, sha)] — the rows the backlog row was done by, each merged on the board."""
+    rows = ", ".join(str(r) for r, _ in via)
+    shas = ", ".join(f"`{s[:8]}`" for _, s in via)
+    return (f"done via row(s) {rows} (merged {shas}; {'auto-close' if auto else 'close'} "
+            f"{at.strftime('%Y-%m-%d %H:%M')} by {by}) · was backlog")
+
+
+def _row_cells(line: str, cells: int) -> Optional[list]:
+    c = kanban_row.split_cells(line) if line.endswith(" |") else []
+    return c if len(c) == cells else None
+
+
+def _set_backlog_done(out: list, cells: int, row: str, state: str, said: list) -> bool:
+    """Set backlog row `row`'s State to `state` in `out`; False (said) when it is missing, not backlog or would not lint."""
+    at = [i for i, l in enumerate(out) if l.startswith(f"| {row} |")]
+    if not at:
+        said.append(f"row {row}: not on the board — left")
+        return False
+    done = False
+    for i in at:
+        c = _row_cells(out[i], cells)
+        st = c[kanban_row.STATE_COL - 1] if c else "?"
+        if c is None or not _BACKLOG.match(st):
+            said.append(f"row {row}: State is not backlog ({st[:40]}…) — left")
+            continue
+        c[kanban_row.STATE_COL - 1] = state
+        new = "| " + " | ".join(c) + " |"
+        problems = kanban_row.lint_row(new, cells)
+        if problems:
+            said.append(f"row {row}: the closed row would not lint ({problems[0]}) — left")
+            continue
+        out[i], done = new, True
+    return done
+
+
+def link_close(lines: list, cells: int, closed: list, by: str, said: list, at: datetime) -> tuple:
+    """(lines, [backlog rows set done]) — every backlog row a just-closed row says it closes, once all its closers read
+    merged on the board; the others are said and left."""
+    out = list(lines)
+    wanted: list = []
+    for r in closed:
+        for i, l in enumerate(out):
+            if l.startswith(f"| {r} |"):
+                c = _row_cells(l, cells)
+                for n in (link_targets(c[1]) if c else []):
+                    if n not in wanted:
+                        wanted.append(n)
+    done: list = []
+    for n in wanted:
+        closers = []
+        for l in out:
+            m = _ROW.match(l)
+            c = _row_cells(l, cells) if m and m.group(1) != n else None
+            if c and n in link_targets(c[1]):
+                closers.append((m.group(1), c[kanban_row.STATE_COL - 1]))
+        open_ = [r for r, st in closers if not _MERGED.match(st)]
+        if open_:
+            said.append(f"backlog row {n}: row(s) {', '.join(open_)} that close it are not merged yet — left")
+            continue
+        via = [(r, _MERGED.match(st).group(1)) for r, st in closers]
+        if _set_backlog_done(out, cells, n, backlog_done_state(via, by, at, auto=True), said):
+            done.append(n)
+    return out, done
+
+
+def close_backlog_edit(rows: list, via: list, by: str, said: list) -> Callable[[list], tuple]:
+    """The edit that sets each backlog row in `rows` done via the rows in `via` (each must read merged `<sha>`)."""
+    def edit(lines: list) -> tuple:
+        cells = _cells_of(lines)
+        merged = []
+        for v in via:
+            at = [l for l in lines if l.startswith(f"| {v} |")]
+            c = _row_cells(at[0], cells) if at else None
+            m = _MERGED.match(c[kanban_row.STATE_COL - 1]) if c else None
+            if not m:
+                st = (c[kanban_row.STATE_COL - 1] if c else "not on the board")[:40]
+                raise Refused(f"via row {v}: not merged on the board ({st}…) — a backlog row closes only through rows "
+                              f"whose State reads merged `<sha>` (rule #1; KANBAN-CLOSE-BACKLOG-1)")
+            merged.append((str(v), m.group(1)))
+            for r in rows:
+                if not re.search(rf"\b{re.escape(str(r))}\b", c[1]):
+                    said.append(f"note: via row {v}'s Item does not name row {r}")
+        state = backlog_done_state(merged, by, datetime.now())
+        out, closed = list(lines), []
+        for row in rows:
+            if _set_backlog_done(out, cells, str(row), state, said):
+                closed.append(str(row))
+        if not closed:
+            raise Refused("no backlog row closed — " + "; ".join(said))
+        return out, (f"backlog row(s) {', '.join(closed)} → done via row(s) {', '.join(v for v, _ in merged)} "
+                     f"(KANBAN-CLOSE-BACKLOG-1), each linted by scripts/kanban_row.py.")
+    return edit
+
+
 def main(argv: list) -> int:
     ap = argparse.ArgumentParser(prog="kanban_write.py", description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
-    for name in ("mint", "close"):
+    for name in ("mint", "close", "close-backlog"):
         p = sub.add_parser(name)
         p.add_argument("--by", required=True, help="who writes (the change block names it)")
         p.add_argument("--kanban-dir")
@@ -272,9 +406,22 @@ def main(argv: list) -> int:
     c.add_argument("--row", action="append", required=True)
     c.add_argument("--sha", required=True)
     c.add_argument("--route", required=True)
+    cb = sub.choices["close-backlog"]
+    cb.add_argument("--row", action="append", required=True)
+    cb.add_argument("--via-row", action="append", required=True)
     a = ap.parse_args(argv)
     cfg = Path(a.config)
     kdir = Path(a.kanban_dir) if a.kanban_dir else kanban_dir(cfg)
+    if a.cmd == "close-backlog":                                         # [KANBAN-CLOSE-BACKLOG-1]
+        said: list = []
+        try:
+            name, words = bump(close_backlog_edit(a.row, a.via_row, a.by, said), a.by, kdir, kanban_locks(cfg),
+                               a.lock_wait)
+        except Refused as e:
+            print(f"✗ {e}", file=sys.stderr)
+            return e.code
+        print(f"ok {name}: {words}" + (f" ({'; '.join(said)})" if said else ""))
+        return EXIT_OK
     if a.cmd == "close":
         if not re.fullmatch(r"[0-9a-f]{7,40}", a.sha):
             print(f"kanban_write: --sha {a.sha!r} is not a commit sha", file=sys.stderr)
