@@ -3841,14 +3841,338 @@ def mount_read_judge(filepath: Path, changes: dict, q, entry: dict, dry: str) ->
     return problems, (None if problems else said)
 
 
+# ── [PREFIRE-PIN-GREP-SCAN-CALLS-1] dream DR-2026-12-14-1 (extends PREFIRE-SYMBOL-PIN-GREP-1; RA-3) ──────────────────
+# Three FAIL(product) re-cuts on 12-13 / 12-14 (dr1 → the orchestrator script-scan test test_o1, apgc →
+# AdminPracticeSettingsPage.test.tsx, phrd1 → do-not-perform-readers.test.ts) sat in tests that pin no changed symbol
+# by name: two read the source tree as text, one counts the calls of a function the patch newly calls. Two more floor
+# greps at enqueue, each reading the brief's patch(es) at the merge target:
+# GUARD [GUARD-TEST-1]: a guard test is a test under `guard_test_roots` that reads source text (a `guard_read_markers`
+#   marker: readFileSync( / read_text( / git grep …) and walks the tree (a `guard_walk_markers` marker: readdirSync( /
+#   glob( / rglob( / os.walk( / git grep …) or quotes a changed file by name. It is named in the DRY RUN block or under
+#   '## RULE #8' when its roots cover a changed non-test path, or it holds a quoted code name (with _ . - inside, or an
+#   inner capital) that an added non-test line also holds. Its roots are its quoted path literals whose first part is a
+#   top-level entry of the repo at the merge target ('./' / '../' literals resolved from the test's folder); a walking
+#   test with no such literal is read as walking the whole repo (fails closed). A code name held by more than
+#   `guard_name_max_tests` guard tests is too common for the name leg, said (its roots leg still judges).
+# CALLS [CALL-COUNT-1]: a function the patch newly calls — a non-test source file whose added lines call `name(` more
+#   often than its removed lines (declarations, imports, comments, keywords and builtins not read) — and a test under
+#   `call_count_pins.roots` that names it, asserts a call count (`call_count_pins.counts`) and imports a changed source
+#   file: that test is named in the DRY RUN block or under '## RULE #8'. A name in more than `call_count_pins.max_tests`
+#   such tests is too common, said.
+# [GUARD-LIST-FILE-1] For these two checks only, a DRY RUN line that names a list file (`~/…/<name>.txt` or an absolute
+#   path, one test path per line) and shows it passing (exit 0 / rc 0 / 0 errors, or "N passed" with no failed count)
+#   names every test listed in it — a census of ~100 tree-walking tests is pasted as one line, never 100.
+# PREFIRE_GUARD_TESTS=off / PREFIRE_CALL_COUNTS=off skip one; PREFIRE_DRY_FLOOR=off skips the whole floor.
+GUARD_ENV, GUARD_KEY, CALLS_ENV, CALLS_KEY = ("PREFIRE_GUARD_TESTS", "guard_test_roots", "PREFIRE_CALL_COUNTS",
+                                              "call_count_pins")
+SCANCALLS_RULE = "PREFIRE-PIN-GREP-SCAN-CALLS"
+SCANCALLS_RULING = ('dream DR-2026-12-14-1 (dr1, apgc, phrd1; extends PREFIRE-SYMBOL-PIN-GREP-1); RA-3 (George '
+                    '2026-11-28 10:13 ET "yes on ra 1-8")')
+GUARD_READ_KEY, GUARD_WALK_KEY, GUARD_NAME_MAX_KEY = "guard_read_markers", "guard_walk_markers", "guard_name_max_tests"
+GUARD_READ_DEFAULT = ("readFileSync(", "readFile(", "read_text(", "read_bytes(", "git grep", "'grep'", '"grep"')
+GUARD_WALK_DEFAULT = ("readdirSync(", "readdir(", "globSync(", "glob(", "rglob(", "os.walk(", "listdir(", "iterdir(",
+                      "git grep", "'grep'", '"grep"', "ls-files")
+GUARD_NAME_MAX_DEFAULT = 3
+CALLS_COUNTS_DEFAULT = ("toHaveBeenCalledTimes", "toHaveBeenNthCalledWith", "toHaveBeenCalledOnce", "mock.calls",
+                        "call_count", "assert_called_once", "call_args_list", "await_count", "requestCount",
+                        "request_count")
+CALLS_MAX_DEFAULT = 25
+_GUARD_PATH_LIT = re.compile(r"""['"]((?:\.{1,2}/)*(?:\.{1,2}|[A-Za-z0-9_@][\w@.-]*(?:/[\w@.-]+)*))/?['"]""")
+_GUARD_NAME = re.compile(r"""['"]([A-Za-z_][A-Za-z0-9_.-]{3,})['"]""")
+_GUARD_CODE_NAME = re.compile(r"[_.-]|[a-z][A-Z]")    # read_text, brief.md, ServiceRequest — not a plain word
+_GUARD_LIST_FILE = re.compile(r"(?:~|/home/|/tmp/|/mnt/)[^\s`'\"()|,;]*\.txt")
+_GUARD_PASSED = re.compile(r"\b\d+\s+passed\b", re.IGNORECASE)
+_GUARD_FAILED = re.compile(r"\b[1-9]\d*\s+(?:failed|errors?)\b", re.IGNORECASE)
+_CALLS_CALL = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\s*\(")
+_CALLS_DECL = re.compile(r"\b(?:function\s*\*?|def|class)\s+([A-Za-z_$][\w$]*)")
+_CALLS_METHOD_DECL = re.compile(r"^\s*(?:(?:async|static|public|private|protected|readonly|override|get|set)\s+)*"
+                                r"([A-Za-z_$][\w$]*)\s*\([^()]*\)\s*(?::[^={;]*)?\{\s*$")
+_CALLS_SKIP = frozenset((
+    "if", "for", "while", "switch", "return", "catch", "function", "typeof", "await", "new", "super", "import",
+    "require", "expect", "describe", "test", "it", "assert", "print", "len", "str", "int", "float", "bool", "dict",
+    "list", "set", "tuple", "sorted", "isinstance", "range", "enumerate", "zip", "min", "max", "sum", "any", "all",
+    "map", "filter", "forEach", "push", "join", "split", "slice", "includes", "some", "every", "find", "reduce", "keys",
+    "values", "entries", "from", "then", "resolve", "reject", "toString", "trim", "replace", "startsWith", "endsWith",
+    "exec", "match", "get", "has", "add", "delete", "String", "Number", "Boolean", "Array", "Object", "Date", "Promise",
+    "JSON", "Math", "parseInt", "parseFloat", "setTimeout", "clearTimeout", "log", "error", "warn", "info", "debug",
+    "format", "append", "extend", "update", "pop", "strip", "lower", "upper", "items", "Path", "open", "type", "repr",
+    "hasattr", "getattr", "setattr", "self", "this", "sort", "indexOf", "concat", "flatMap", "at", "fill", "trimEnd",
+    "trimStart", "padStart", "padEnd", "toLowerCase", "toUpperCase", "toFixed", "isArray", "assign", "stringify",
+    "parse", "Set", "Map", "Error", "Symbol", "RegExp", "sprintf", "elif", "else", "with", "lambda", "not", "and", "or",
+    "in", "is", "of", "as", "do", "void", "case", "throw", "yield", "async", "constructor", "useState", "useEffect",
+    "useMemo", "useCallback", "useRef"))
+
+
+def _scancalls_listed(dry: str) -> set:
+    """[GUARD-LIST-FILE-1] every test path listed in a list file that a passing DRY RUN line names."""
+    out: set = set()
+    for line in dry.splitlines():
+        files = _GUARD_LIST_FILE.findall(line)
+        if not files:
+            continue
+        ok = bool(_DRYREQ_PASS.search(line)) or (bool(_GUARD_PASSED.search(line)) and not _GUARD_FAILED.search(line))
+        if not ok:
+            continue
+        for ref in files:
+            try:
+                text = Path(os.path.expanduser(ref)).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            out.update(t for t in text.split() if t)
+    return out
+
+
+def _scancalls_named(f: str, dry: str, rule8: list, listed: set) -> bool:
+    return f in listed or _floor_named_dry(f, dry) or _pin_named(f, rule8) is True
+
+
+def guard_roots(test_file: str, text: str, top: set) -> Optional[set]:
+    """The folders / files a guard test reads: its quoted path literals whose first part is a top-level entry of the
+    repo ('./' and '../' literals resolved from the test's folder). None when it holds no such literal."""
+    roots: set = set()
+    for m in _GUARD_PATH_LIT.finditer(text):
+        s = m.group(1).rstrip("/")
+        if s.startswith("."):
+            s = posixpath.normpath(posixpath.join(posixpath.dirname(test_file), s))
+            if s in (".", "") or s.startswith(".."):
+                continue
+        if "*" in s or s.split("/", 1)[0] not in top:
+            continue
+        roots.add(s)
+    return roots or None
+
+
+def _scancalls_cap(problems: list, rule: str) -> list:
+    if len(problems) > PIN_SHOWN and not _PIN_ALL[0]:                  # [PIN-LIST-ALL-1] `--pins` lists every one
+        return problems[:PIN_SHOWN] + ["%s ❌ %s — (+%d more test file(s) the same way; `python3 prefire.py --pins "
+                                       "<brief>` lists every one)" % (rule, SCANCALLS_RULE, len(problems) - PIN_SHOWN)]
+    return problems
+
+
+def _scancalls_markers(entry: dict, key: str, default) -> Optional[list]:
+    v = entry.get(key)
+    if v is None:
+        return list(default)
+    return v if isinstance(v, list) and v and all(isinstance(x, str) and x for x in v) else None
+
+
+def guard_test_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list, dry: str,
+                     listed: set) -> tuple[list[str], Optional[str]]:
+    roots = entry.get(GUARD_KEY)
+    if roots is None:
+        return [], None
+    if _floor_off(GUARD_ENV):
+        return [], "— skipped: %s=off" % GUARD_ENV
+    reads = _scancalls_markers(entry, GUARD_READ_KEY, GUARD_READ_DEFAULT)
+    walks = _scancalls_markers(entry, GUARD_WALK_KEY, GUARD_WALK_DEFAULT)
+    if not (isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots)) \
+            or reads is None or walks is None:
+        return ["GUARD ❌ %s — repos.yaml %s / %s / %s is not a list (%r) (fails closed)"
+                % (SCANCALLS_RULE, GUARD_KEY, GUARD_READ_KEY, GUARD_WALK_KEY, roots)], None
+    maxn = entry.get(GUARD_NAME_MAX_KEY)
+    maxn = maxn if isinstance(maxn, int) and not isinstance(maxn, bool) and maxn > 0 else GUARD_NAME_MAX_DEFAULT
+    changed = sorted(p for p in changes if not is_test_path(p) and not _PIN_TEST_FILE.search(p))
+    if not changed:
+        return [], "✅ %s (guard tests) — the patch changes no non-test file" % SCANCALLS_RULE
+    quote = {"%s%s%s" % (lead, posixpath.basename(p), qc): p for p in changed for qc in ("'", '"') for lead in (qc, "/")}
+    found = _floor_grep(q.path, q.merge_target, roots, list(dict.fromkeys(list(reads) + list(walks) + list(quote))))
+    readers = set().union(*[found.get(m, set()) for m in reads])
+    walkers = set().union(*[found.get(m, set()) for m in walks])
+    quoting: dict = {}
+    for t, p in quote.items():
+        for f in found.get(t, ()):
+            quoting.setdefault(f, set()).add(p)
+    guards = sorted(f for f in readers if _PIN_TEST_FILE.search(f) and f not in changes
+                    and (f in walkers or f in quoting))
+    if not guards:
+        return [], "✅ %s (guard tests) — no test under %s reads source text" % (SCANCALLS_RULE, ", ".join(roots))
+    top = set(_floor_git(q.path, "ls-tree", "--name-only", q.merge_target).split())
+    added = [(p, b) for p in changed for b in changes[p]["plus"]
+             if not _PIN_IMPORT_LINE.search(b) and not _PIN_NO_BODY.match(b)]
+    held: dict = {}
+    texts: dict = {}
+    for f in guards:
+        texts[f] = _floor_git(q.path, "show", "%s:%s" % (q.merge_target, f))
+        for m in _GUARD_NAME.finditer(texts[f]):
+            if _GUARD_CODE_NAME.search(m.group(1).strip("_.-")):
+                held.setdefault(m.group(1), set()).add(f)
+    adds: dict = {}
+    common = []
+    for name in sorted(held):
+        rx = re.compile(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(name))
+        where = sorted({p for p, b in added if rx.search(b)})
+        if not where:
+            continue
+        if len(held[name]) > maxn:
+            common.append("%r in %d" % (name[:30], len(held[name])))
+            continue
+        for f in held[name]:
+            adds.setdefault(f, []).append("holds %r, which the patch adds to %s" % (name[:30], _list(where, 2)))
+    per_file: dict = {}
+    for f in guards:
+        why = []
+        if f in quoting:
+            why.append("quotes %s" % _list(sorted(quoting[f]), 2))
+        if f in walkers:
+            rts = guard_roots(f, texts[f], top)
+            cov = changed if rts is None else [p for p in changed
+                                               if any(p == r or p.startswith(r + "/") for r in rts)]
+            if cov:
+                why.append("walks %s, covering %s" % ("the whole repo (no folder literal)" if rts is None
+                                                      else _list(sorted(rts), 2), _list(cov, 2)))
+        why += adds.get(f, [])
+        if why:
+            per_file[f] = why
+    problems = ["GUARD ❌ %s — %s reads source text and %s: run it on the patched tree and name it in '## DRY RUN "
+                "(pasted)' (or under '## RULE #8'; a passing list-file line names many) (%s)"
+                % (SCANCALLS_RULE, f, "; ".join(per_file[f][:2]), SCANCALLS_RULING)
+                for f in sorted(per_file) if not _scancalls_named(f, dry, rule8, listed)]
+    said = ("✅ %s (guard tests) — %d guard test(s) under %s read; %d cover a changed path or hold an added name, each "
+            "in the DRY RUN or RULE #8" % (SCANCALLS_RULE, len(guards), ", ".join(roots), len(per_file)))
+    if common:
+        said += "; name too common (> %s %d): %s" % (GUARD_NAME_MAX_KEY, maxn, ", ".join(common[:3]))
+    return _scancalls_cap(problems, "GUARD"), (None if problems else said)
+
+
+def _calls_in(lines: list) -> dict:
+    """{name: count} of the calls the lines make (import / comment lines, declarations, keywords, builtins skipped)."""
+    out: dict = {}
+    for b in lines:
+        if _PIN_IMPORT_LINE.search(b) or _PIN_NO_BODY.match(b):
+            continue
+        decl = set(_CALLS_DECL.findall(b))
+        md = _CALLS_METHOD_DECL.match(b)
+        if md:
+            decl.add(md.group(1))
+        for m in _CALLS_CALL.finditer(b):
+            name = m.group(1)
+            if name in decl or name in _CALLS_SKIP or len(name) < 3:
+                continue
+            out[name] = out.get(name, 0) + 1
+    return out
+
+
+def new_calls(changes: dict, clients=(), client_calls=()) -> dict:
+    """{name: [changed non-test source files whose added lines call it more often than their removed lines]}. A newly
+    called function handed a client named in `clients` (apgc: `readPracticeAgentsBasic(medplum, …)`) newly reaches
+    every name in `client_calls` (the client's methods a test spies on), labelled 'path (through name(client…))'."""
+    out: dict = {}
+    crx = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\s*\(\s*(?:%s)\b" % "|".join(map(re.escape, clients))) \
+        if clients else None
+    for path, c in sorted(changes.items()):
+        if c["kind"] == "deleted" or is_test_path(path) or _PIN_TEST_FILE.search(path) \
+                or not _PIN_SOURCE.search(path) or path.endswith(".d.ts"):
+            continue
+        plus, minus = _calls_in(c["plus"]), _calls_in(c["minus"])
+        for name, n in plus.items():
+            if n > minus.get(name, 0):
+                out.setdefault(name, []).append(path)
+        if crx is None:
+            continue
+
+        def via(lines: list) -> dict:
+            got: dict = {}
+            for b in lines:
+                if not (_PIN_IMPORT_LINE.search(b) or _PIN_NO_BODY.match(b)):
+                    for m in crx.finditer(b):
+                        if m.group(1) not in _CALLS_SKIP:
+                            got[m.group(1)] = got.get(m.group(1), 0) + 1
+            return got
+        was = via(c["minus"])
+        for fn, n in sorted(via(c["plus"]).items()):
+            if n > was.get(fn, 0):
+                for name in client_calls:
+                    label = "%s (through %s(%s…))" % (path, fn, "/".join(clients))
+                    if label not in out.setdefault(name, []):
+                        out[name].append(label)
+    return out
+
+
+def call_count_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list, dry: str,
+                     listed: set) -> tuple[list[str], Optional[str]]:
+    cfg = entry.get(CALLS_KEY)
+    if cfg is None:
+        return [], None
+    if _floor_off(CALLS_ENV):
+        return [], "— skipped: %s=off" % CALLS_ENV
+    roots = cfg.get("roots") if isinstance(cfg, dict) else None
+    counts = (cfg.get("counts") if isinstance(cfg, dict) else None) or list(CALLS_COUNTS_DEFAULT)
+    if not (isinstance(roots, list) and roots and all(isinstance(r, str) and r.strip() for r in roots)
+            and isinstance(counts, list) and all(isinstance(c, str) and c for c in counts)):
+        return ["CALLS ❌ %s — repos.yaml %s is not {roots: [folders], counts?: [texts], max_tests?: n} (%r) (fails "
+                "closed)" % (SCANCALLS_RULE, CALLS_KEY, cfg)], None
+    maxt = cfg.get("max_tests")
+    maxt = maxt if isinstance(maxt, int) and not isinstance(maxt, bool) and maxt > 0 else CALLS_MAX_DEFAULT
+    clients = cfg.get("client_args") or []
+    client_calls = cfg.get("client_calls") or []
+    if not (isinstance(clients, list) and all(isinstance(c, str) and _PIN_IDENT.fullmatch(c) for c in clients)
+            and isinstance(client_calls, list)
+            and all(isinstance(c, str) and _PIN_IDENT.fullmatch(c) for c in client_calls)):
+        return ["CALLS ❌ %s — repos.yaml %s.client_args / client_calls is not a list of names (%r) (fails closed)"
+                % (SCANCALLS_RULE, CALLS_KEY, cfg)], None
+    calls = new_calls(changes, clients if client_calls else (), client_calls)
+    if not calls:
+        return [], "✅ %s (call counts) — the patch newly calls no function" % SCANCALLS_RULE
+    src = sorted(p for p, c in changes.items() if c["kind"] != "added" and _PIN_SOURCE.search(p)
+                 and not is_test_path(p) and not _PIN_TEST_FILE.search(p))
+    terms: dict = {}
+    for p in src:
+        if p.endswith(".py"):
+            stem = posixpath.splitext(posixpath.basename(p))[0]
+            for t in ("import %s" % stem, "from %s import" % stem):
+                terms.setdefault(t, set()).add(p)
+        else:
+            for t in _floor_spec_terms(p):
+                terms.setdefault(t, set()).add(p)
+    counted = _floor_grep(q.path, q.merge_target, roots, counts)
+    cand = sorted(f for f in set().union(*counted.values()) if _PIN_TEST_FILE.search(f) and f not in changes) \
+        if counted else []
+    if not cand or not terms:
+        return [], "✅ %s (call counts) — %d new call(s); no counting test imports a changed file" % (
+            SCANCALLS_RULE, len(calls))
+    imp = _floor_grep(q.path, q.merge_target, cand, list(terms))
+    reach: dict = {}
+    for t, fs in imp.items():
+        for f in fs:
+            reach.setdefault(f, set()).update(terms[t])
+    if not reach:
+        return [], "✅ %s (call counts) — %d new call(s); no counting test imports a changed file" % (
+            SCANCALLS_RULE, len(calls))
+    names = _floor_grep(q.path, q.merge_target, sorted(reach), list(calls))
+    hits: dict = {}
+    for name, fs in names.items():                 # named as a call, a spied / mocked name or a member: not prose
+        rx = re.compile(r"(?<![\w$])%s\s*\(|['\"]%s['\"]|\.%s(?![\w$])" % ((re.escape(name),) * 3))
+        for f in fs:
+            text = canon_assert.git(Path(q.path), "show", "%s:%s" % (q.merge_target, f)) or ""
+            if rx.search(text):
+                hits.setdefault(name, set()).add(f)
+    per_file: dict = {}
+    common = []
+    for name in sorted(hits):
+        if len(hits[name]) > maxt:
+            common.append("%s in %d" % (name, len(hits[name])))
+            continue
+        for f in hits[name]:
+            per_file.setdefault(f, []).append("`%s` (newly called in %s)" % (name, _list(calls[name], 2)))
+    problems = ["CALLS ❌ %s — %s counts calls, names %s and imports %s: run it on the patched tree and name it in "
+                "'## DRY RUN (pasted)' (or under '## RULE #8') (%s)"
+                % (SCANCALLS_RULE, f, "; ".join(sorted(per_file[f])[:3]), _list(sorted(reach[f]), 2), SCANCALLS_RULING)
+                for f in sorted(per_file) if not _scancalls_named(f, dry, rule8, listed)]
+    said = ("✅ %s (call counts) — %d new call(s); %d counting test(s) import a changed file; %d name one, each in the "
+            "DRY RUN or RULE #8" % (SCANCALLS_RULE, len(calls), len(reach), len(per_file)))
+    if common:
+        said += "; too common (> %s.max_tests %d): %s" % (CALLS_KEY, maxt, ", ".join(common[:3]))
+    return _scancalls_cap(problems, "CALLS"), (None if problems else said)
+
+
 def dry_floor_judge(filepath: Path) -> tuple[list[str], list[str]]:
-    """FLOOR. (problems, summaries) of SITSTR, SCANLIT and MOUNT for a brief; ([], []) when its repo has none of the
-    three keys. Cached per brief file and mtime."""
+    """FLOOR. (problems, summaries) of SITSTR, SCANLIT, MOUNT, GUARD and CALLS for a brief; ([], []) when its repo has
+    none of the five keys. Cached per brief file and mtime."""
     if os.environ.get(FLOOR_ENV, "").strip().lower() == "off":
         return [], ["FLOOR — skipped: %s=off" % FLOOR_ENV]
     repo = queue_header(filepath).get("repo")
     entry = _repo_entry(repo)
-    if not any(k in entry for k in (SITSTR_KEY, SCANLIT_KEY, MOUNT_KEY)):
+    if not any(k in entry for k in (SITSTR_KEY, SCANLIT_KEY, MOUNT_KEY, GUARD_KEY, CALLS_KEY)):
         return [], []
     try:
         key = (str(filepath), filepath.stat().st_mtime_ns)
@@ -3867,10 +4191,13 @@ def dry_floor_judge(filepath: Path) -> tuple[list[str], list[str]]:
         text = _HTML_NOTE.sub(lambda m: "\n" * m.group(0).count("\n"), _read(filepath))
         dry = "\n".join(l for block in dry_run_blocks(text) for _, l in block)
         rule8 = _pin_rule8_lines(filepath)
+        listed = _scancalls_listed(dry)                                   # [GUARD-LIST-FILE-1]
         problems, said = [], []
         for tag, fn in (("SITSTR", lambda: sit_string_judge(filepath, changes, q, entry, rule8)),
                         ("SCANLIT", lambda: scan_literal_judge(filepath, changes, q, entry, rule8, dry)),
-                        ("MOUNT", lambda: mount_read_judge(filepath, changes, q, entry, dry))):
+                        ("MOUNT", lambda: mount_read_judge(filepath, changes, q, entry, dry)),
+                        ("GUARD", lambda: guard_test_judge(filepath, changes, q, entry, rule8, dry, listed)),
+                        ("CALLS", lambda: call_count_judge(filepath, changes, q, entry, rule8, dry, listed))):
             try:
                 p, s = fn()
             except Exception as e:   # noqa: BLE001 — git missing, a bad ref: fail closed, said

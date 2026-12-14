@@ -425,6 +425,15 @@ repos:
       client_args: ["medplum"]
       readers: ["*.tsx", "*.jsx", "use[A-Z]*.ts", "use-*.ts"]
       roots: ["src"]
+    # PREFIRE-PIN-GREP-SCAN-CALLS-1 (dream DR-2026-12-14-1: dr1, apgc, phrd1; RA-3): a test here that reads source text
+    # and walks the tree (or quotes a changed file) whose roots cover a changed path or that holds a name the patch adds,
+    # and a test that counts calls of a function the patch newly calls, are named in the DRY RUN block or RULE #8.
+    guard_test_roots: ["src", "server", "scripts", "sit"]
+    call_count_pins:
+      roots: ["src", "server", "scripts", "sit"]
+      client_args: ["medplum"]
+      client_calls: ["searchResources", "searchOne", "searchResourcePages", "readResource", "readReference",
+                     "createResource", "updateResource", "patchResource", "deleteResource", "executeBatch"]
 
   orchestrator:
     # AUTO-PUSH-AFTER-MERGE-1 (H-1; George 2026-12-10 23:49 ET "h1,4 ok"): the daemon pushes the merge target
@@ -458,6 +467,10 @@ repos:
     # PREFIRE-SCAN-LITERAL-GREP-1 (L-799; RA-3): a test here that reads source text and holds a name a patch adds is
     # named in the DRY RUN block or under RULE #8.
     scan_literal_roots: ["tests"]
+    # PREFIRE-PIN-GREP-SCAN-CALLS-1 (dream DR-2026-12-14-1; RA-3): guard tests and call-count tests, as for clinical-mp.
+    guard_test_roots: ["tests"]
+    call_count_pins:
+      roots: ["tests"]
     # ORCH-LEAN-GATE-1 (D-S7CORE54-77): the build leg compiles; the suite runs ONCE per route, as the unit leg
     # (its test command) — it ran twice before (build 112 s + unit 108 s, route 000000697). AC-ORCH1-09 still gates the lane.
     build_gate_cmd: "python3 -m py_compile orchestrator.py queue_daemon.py prefire.py admission.py canon_assert.py executor_auth.py"
