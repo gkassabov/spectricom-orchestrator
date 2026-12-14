@@ -27,6 +27,29 @@ write mints a new v1-N), every configured repo's merge-target SHA and the argume
 cache_write); while the key is unchanged the kept answer is printed after one "cached" line and no registry is re-read.
 --refresh re-runs it regardless. The cache file is the only thing --cache writes; an unreadable cache is a miss, an
 unwritable one is said on stderr and the census still prints. Exit 0, or 2 when a named registry cannot be read.
+
+[BUG-CENSUS-STATUS-1] (S7-CORE-84 Lane B; VJ1's lane read the registry behind BC1's first live top 5 and found most of
+them closed, deferred or waiting on a ruling): the topmost line now gives its newest state in the forms the registry
+actually writes —
+  - a bold list label anywhere on the line (`… **FIXED (10):** A, B. **Checked and left OPEN (…):** C`), not only at its
+    start; `**CLOSED (orchestrator `sha`)** <ID>` counts; a label that names an ID is the ID's own head, not a label;
+  - `<ID> CLOSED NOT A DEFECT` is CLOSED; `<ID> … Fixed by `<sha>`` in the ID's own head is FIXED ("not fixed by" is not);
+  - `<ID> OPEN **P1** (…) → Kanban 402 …` — an arrow to a Kanban row anywhere in the ID's own text is ROUTED;
+  - an ID inside another ID's still-open parenthesis is a reference (`<A> (Kanban 1122 names only <B>; … stays OPEN)`):
+    B takes no state from it and A's own text runs on past it.
+[BUG-CENSUS-WAITING-1]: an open ID is buildable only when nothing else carries it. Apart from "named in a merge":
+  on the Kanban  a numbered row's Item names the ID (the newest SCP_Kanban_v0-N in the same dir; --no-board-check skips)
+  fix landed     its own text on its state line says the fix is in and a re-check is owed ("FIX MERGED", "fixed in /
+                 by / at", "closes after …", "close on re-run", "until the … sweep", "re-sweep")
+  waiting        its own text says it waits on a person or a decision ("George's", "Dr K", "pending", "waits for",
+                 "→ Roadmap", "question for", "owner step", "deferred to", "held for / until", "on hold", "blocked on", "pre-patient",
+                 "→ after T3", "gap by ruling", "not a product defect"); WITHDRAWN is closed, REOPENED open
+When the topmost state line carries no such words (a sweep list's `**Checked and still OPEN:**`, a Status cell that
+only says OPEN), the newest older line of the same ID that is still open gives them ("OPEN — needs Dr. K", "on hold").
+An arrow may carry a severity before its state (`→ P4, DEFERRED`), and an arrow to a Kanban row may run a few words
+first (`→ their routes Kanban 962 / 963 are MERGED`).
+A bare list separator (`A and B (3) — George's`) gives A both B's state and B's words. The Kanban file's name joins the
+cache key, so a board bump re-runs the census.
 """
 import argparse
 import json
@@ -43,6 +66,7 @@ if str(HERE) not in sys.path:
 import yaml  # noqa: E402
 import kanban_write  # noqa: E402
 import kanban_census  # noqa: E402  (its cache key, cache read/write and repo heads)
+import kanban_row  # noqa: E402  (row cells, the State column)
 
 ROOT = HERE.parent
 CACHE_FILE_DEFAULT = ROOT / "state" / "bug-census-cache.json"
@@ -51,24 +75,41 @@ FAMILIES = {"sca": "SCA_Bug_Registry", "yorsie": "Yorsie_Bug_Registry"}
 CLASS_OF = {"NEW": "open", "OPEN": "open", "ROUTED": "routed", "QUEUED": "routed", "ENQUEUED": "routed",
             "HOLD": "held", "DEFERRED": "held", "PARKED": "held",
             "FIXED": "closed", "CLOSED": "closed", "WONTFIX": "closed", "MERGED": "closed", "SUPERSEDED": "closed",
-            "DUPLICATE": "closed", "REJECTED": "closed", "RESOLVED": "closed", "RETIRED": "closed"}
+            "DUPLICATE": "closed", "REJECTED": "closed", "RESOLVED": "closed", "RETIRED": "closed",
+            "WITHDRAWN": "closed", "REOPENED": "open"}  # [BUG-CENSUS-STATUS-1] "→ WITHDRAWN as a new row"
 CLASSES = ("open", "routed", "held", "closed", "none")
 _ID = re.compile(r"(?<![A-Za-z0-9-])(?:SCA|BUG)-[A-Z0-9]+(?:-[A-Z0-9]+)*-(?:\d+|Y\d+|R\d+)(?![A-Za-z0-9-])")
 _WORDS = "|".join(CLASS_OF)
 # a state word after an arrow, not the first word of a longer upper-case phrase ("→ NEW FAILURES" is not a state);
 # an arrow to a route, a Kanban row or a bare row number, or "fix in flight", is ROUTED
-_ARROW = re.compile(r"→\s*\**\s*(?:still\s+)?(?:(%s)\b(?!\s+[A-Z]{3,})|(fix in flight|ROUTE\b|Kanban\s+\d|\d{3,5}[a-z]?\w*\b))"
+_ARROW = re.compile(r"→\s*\**\s*(?:still\s+)?(?:(?:P[0-4],?\s+)?(%s)\b(?!\s+[A-Z]{3,})|(fix in flight|ROUTE\b|Kanban\s+\d|\d{3,5}[a-z]?\w*\b))"
                     % _WORDS)
 _HEAD_END = re.compile(r":\*\*|\*\*:|(?<=[\w).])\*\*")      # where the bold head closes (after a word, not before one)
 _FIRST_PAREN = re.compile(r"^\W{0,4}\(([^()]*)\)")
-_AFTER = re.compile(r"^(?:/-?\d+)*\**\s*(%s)\b(?!\s+[A-Z]{3,})" % "|".join(CLASS_OF))
+_AFTER = re.compile(r"^(?:/-?\d+)*\**\s*(%s)\b(?!\s+(?!NOT\b)[A-Z]{3,})" % "|".join(CLASS_OF))
 _LABEL = re.compile(r"^\s*(?:[-*]\s*)?\*\*([^*]{2,60}?)\*\*")
 _BEFORE = re.compile(r"(?:^|[\s*(])(NEW|CLOSED|FIXED|STATUS)\s*\**\s*$")
 _CELL_STATE = re.compile(r"\b(%s)\b" % _WORDS)
 _SEV = re.compile(r"\bP([0-4])\b")
-_SEP_ONLY = re.compile(r"^[\s*·+,;&]*(?:NEW|and|existing candidate)?[\s*·+,;&]*$")
+_SEP_ONLY = re.compile(r"^[\s*·+,;&]*(?:NEW|and|existing candidates?|"     # "A · B · C → all three plus the
+                       r"→\s*all\s+\w+(?:\s+plus\s+the\s+existing\s+candidates?)?)?"  # existing candidates D and E → FIXED"
+                       r"[\s*·+,;&]*$")
 _PAREN = re.compile(r"\([^()]*\)")
 _STATUS_COLS = ("status", "now", "state")
+# [BUG-CENSUS-STATUS-1]
+_BOLD = re.compile(r"\*\*([^*]{2,160}?)\*\*")
+_KANBAN_ARROW = re.compile(r"→[^→.;]{0,30}?\bKanban\s+\**\s*\d{3,5}")
+_FIXED_BY = re.compile(r"(?<!not )\b(?:fixed|closed)\s+(?:by|at|in)\s+`?[0-9a-f]{7,40}\b", re.IGNORECASE)
+# [BUG-CENSUS-WAITING-1]
+_VERIFY = re.compile(r"\bFIX MERGED\b|(?<!not )\bfixed (?:in|by|at)\b|\bclose[sd]? (?:on|after) re-?(?:run|check|walk)|"
+                     r"\bcloses after\b|\buntil the\b[^.;]{0,40}?\b(?:sweep|re-?run|re-?check|re-?walk)|\bre-?sweep\b",
+                     re.IGNORECASE)
+_WAITING = re.compile(r"\bGeorge's\b|\bDr\.? K\b|\bpending\b|\bwaits? (?:for|on)\b|\bwaiting (?:for|on)\b|"
+                      r"→\s*\**\s*Roadmap\b|\bquestion for\b|\bowner step\b|\bdeferred to\b|\bheld (?:for|until)\b|\bon hold\b|\bblocked on\b|"
+                      r"\bpre-patient\b|→\s*after\b|\bby ruling\b|\bnot a product defect\b",
+                      re.IGNORECASE)
+_KROW = re.compile(r"^\| (\d{3,5}) \|")
+GROUPS = ("buildable", "named", "board", "verify", "waiting")
 
 
 def newest(kdir: Path, family: str) -> Optional[tuple]:
@@ -82,20 +123,62 @@ def _cells(line: str) -> list:
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
+def _label_state(text: str) -> Optional[str]:
+    """The state a bold list label names by its first words, else None (`Not closed (…):` OPEN, `FIXED (10):` CLOSED)."""
+    a = re.findall(r"→\s*\**\s*(%s)\b" % _WORDS, text)     # "**Lane R2 checked …, no defect → CLOSED (…):**"
+    if a:
+        return a[-1]
+    s = re.sub(r"^[\W_]+", "", text).strip().lower()
+    if re.match(r"(?:routed|queued)\b", s):
+        return "ROUTED"
+    if re.match(r"(?:not closed|still open|checked and (?:still|left) open|left open|open)\b", s):
+        return "OPEN"
+    if re.match(r"(?:closed|fixed)\b", s):
+        return "CLOSED"
+    if re.match(r"(?:held|hold|deferred|parked)\b", s):
+        return "HOLD"
+    return None
+
+
+def _top_level(line: str, ms: list) -> list:
+    """The ID matches that are not inside an earlier ID's still-open parenthesis (those are references)."""
+    keep, i = [], 0
+    while i < len(ms):
+        keep.append(ms[i])
+        depth, k, j = 0, ms[i].end(), i + 1
+        while j < len(ms):
+            while k < ms[j].start():
+                if line[k] == "(":
+                    depth += 1
+                elif line[k] == ")" and depth > 0:
+                    depth -= 1
+                k += 1
+            if depth <= 0:
+                break
+            j += 1
+        i = j
+    return keep
+
+
+def _wait(text: str) -> Optional[tuple]:
+    """(kind, words) when an open ID's own text says its fix landed ('verify') or it waits on someone ('waiting')."""
+    t = re.sub(r"[*`]", "", text)[:300]
+    v = _VERIFY.search(t)
+    if v:
+        return "verify", v.group(0)
+    w = _WAITING.search(t)
+    if w:
+        return "waiting", w.group(0)
+    return None
+
+
 def _occurrences(line: str) -> list:
-    """[(id, state or None, segment text)] for every ID on a prose line, states settled as the docstring says."""
-    ms = list(_ID.finditer(line))
+    """[(id, state or None, segment text, words text)] for every top-level ID on a prose line, settled as the
+    docstring says; `words` is the text its waiting / fix-landed words are read from."""
+    ms = _top_level(line, list(_ID.finditer(line)))
+    labels = [(b.end(), st) for b in _BOLD.finditer(line) if not _ID.search(b.group(1))
+              for st in [_label_state(b.group(1))] if st]
     occ = []
-    lab = _LABEL.match(line)
-    label = None
-    if lab and re.search(r":\s*$|\bat\b", lab.group(1).strip()):      # a list label: "**CLOSED:**", "**Not closed:**"
-        t = lab.group(1).strip().lower()                       # the label's first words name the state
-        if re.match(r"(?:routed|queued)\b", t):
-            label = "ROUTED"
-        elif re.match(r"(?:not closed|still open|open)\b", t):
-            label = "OPEN"
-        elif re.match(r"(?:closed|fixed)\b", t):
-            label = "CLOSED"
     for i, m in enumerate(ms):
         end = ms[i + 1].start() if i + 1 < len(ms) else len(line)
         seg = line[m.end():end]
@@ -104,22 +187,30 @@ def _occurrences(line: str) -> list:
         state = None
         for a in _ARROW.finditer(head):
             state = a.group(1) or "ROUTED"
+        if state is None and _KANBAN_ARROW.search(seg[:400]):
+            state = "ROUTED"
         if state is None:
             w = _AFTER.match(seg)
             state = w.group(1) if w else None
+        if state is None and _FIXED_BY.search(head):
+            state = "FIXED"
         if state is None:
             p = _FIRST_PAREN.match(seg)
             words = _CELL_STATE.findall(p.group(1)) if p else []
-            state = words[-1] if words else label
+            state = words[-1] if words else next((st for e, st in reversed(labels) if e <= m.start()), None)
         before = None
         b = _BEFORE.search(line[:m.start()][-24:])
         if b and b.group(1) != "STATUS":
             before = b.group(1)
-        occ.append([m.group(0), state, seg, before])
-    for i in range(len(occ) - 2, -1, -1):          # a bare list separator takes the next ID's state
-        if occ[i][1] is None and occ[i + 1][1] and len(occ[i][2]) <= 80 and _SEP_ONLY.match(_PAREN.sub("", occ[i][2])):
-            occ[i][1] = occ[i + 1][1]
-    return [(o[0], o[1] or o[3], o[2]) for o in occ]
+        occ.append([m.group(0), state, seg, before, seg])
+    for i in range(len(occ) - 2, -1, -1):          # a bare list separator takes the next ID's state and words
+        bare = _PAREN.sub("", occ[i][2])       # its own parenthesis may be long ("(P4; reopens … level)** · ")
+        if len(bare) <= 80 and _SEP_ONLY.match(bare):
+            if _SEP_ONLY.match(occ[i][2]):         # no words of its own: it reads the next ID's
+                occ[i][4] = occ[i + 1][4]
+            if occ[i][1] is None and occ[i + 1][1]:
+                occ[i][1] = occ[i + 1][1]
+    return [(o[0], o[1] or o[3], o[2], o[4]) for o in occ]
 
 
 def parse(text: str) -> dict:
@@ -142,20 +233,33 @@ def parse(text: str) -> dict:
                 sev_col = next((i for i, h in enumerate(header) if h == "severity"), None)
                 sev = _SEV.search(c[sev_col]) if sev_col is not None and sev_col < len(c) else None
                 found.append((ids[0], words[-1] if words else None, " | ".join(c[1:3]),
-                              sev.group(1) if sev else None))
+                              sev.group(1) if sev else None, c[col]))
         else:
-            for i, state, seg in _occurrences(line):
+            for i, state, seg, wseg in _occurrences(line):
                 s = _SEV.search(seg)
-                found.append((i, state, seg, s.group(1) if s else None))
-        for i, state, seg, sev in found:
-            r = recs.setdefault(i, {"id": i, "state": None, "cls": "none", "sev": None, "line": n, "text": ""})
+                found.append((i, state, seg, s.group(1) if s else None, wseg))
+        for i, state, seg, sev, wseg in found:
+            r = recs.setdefault(i, {"id": i, "state": None, "cls": "none", "sev": None, "line": n, "text": "",
+                                    "wait_kind": None, "wait": None})
             if r["sev"] is None and sev is not None:
                 r["sev"] = int(sev)
             if r["state"] is None and state:
+                w = _wait(wseg) if CLASS_OF.get(state) == "open" else None
                 r.update(state=state, cls=CLASS_OF.get(state, "none"), line=n,
-                         text=re.sub(r"[*`]", "", seg).strip(" .:;—-")[:160])
+                         text=re.sub(r"[*`]", "", seg).strip(" .:;—-")[:160],
+                         wait_kind=w[0] if w else None, wait=w[1] if w else None)
+                r["_seek"] = r["cls"] == "open" and not w
+            elif r.get("_seek"):                  # a bare sweep line: the newest older open line gives the words
+                if state and CLASS_OF.get(state) != "open":
+                    r["_seek"] = False
+                else:
+                    w = _wait(wseg)
+                    if w:
+                        r.update(wait_kind=w[0], wait=w[1], _seek=False)
                 if sev is not None:
                     r["sev"] = int(sev)
+    for r in recs.values():
+        r.pop("_seek", None)
     return recs
 
 
@@ -189,8 +293,26 @@ def commit_names(config: Path, ids: list) -> dict:
     return out
 
 
-def census(registries: list, config: Optional[Path] = None) -> dict:
-    """registries: [(product, file name, text)] → {"files", "counts", "buildable", "named", "routed", "held"}."""
+def board_rows(lines: list) -> dict:
+    """[BUG-CENSUS-WAITING-1] {bug id: ["<row> <State's first word>", …]} for every numbered Kanban row whose Item
+    cell names the ID. Read-only."""
+    out: dict = {}
+    for l in lines:
+        m = _KROW.match(l)
+        if not m or not l.endswith(" |"):
+            continue
+        c = kanban_row.split_cells(l)
+        if len(c) < kanban_row.STATE_COL:
+            continue
+        st = (re.findall(r"[A-Za-z]+", c[kanban_row.STATE_COL - 1]) or ["?"])[0]
+        for i in sorted(set(_ID.findall(c[1]))):
+            out.setdefault(i, []).append(f"{m.group(1)} {st}")
+    return out
+
+
+def census(registries: list, config: Optional[Path] = None, board: Optional[dict] = None) -> dict:
+    """registries: [(product, file name, text)] → {"files", "counts", "buildable", "named", "board", "verify",
+    "waiting", "routed", "held"}; `board` is board_rows() of the Kanban, or None (no Kanban check)."""
     allr = []
     for product, fname, text in registries:
         for r in parse(text).values():
@@ -201,25 +323,30 @@ def census(registries: list, config: Optional[Path] = None) -> dict:
     key = lambda r: (r["sev"] if r["sev"] is not None else 9, r["line"])  # noqa: E731
     for r in opened:
         r["named"] = named.get(r["id"])
-    buildable = sorted((r for r in opened if not r["named"]), key=key)
+        r["board"] = (board or {}).get(r["id"])
+        r["group"] = ("named" if r["named"] else "board" if r["board"] else r.get("wait_kind") or "buildable")
+    groups = {g: sorted((r for r in opened if r["group"] == g), key=key) for g in GROUPS}
     counts = {c: sum(1 for r in allr if r["cls"] == c) for c in CLASSES}
-    counts.update(buildable=len(buildable), named=len(opened) - len(buildable))
-    return {"files": [f for _, f, _ in registries], "counts": counts, "buildable": buildable,
-            "named": sorted((r for r in opened if r["named"]), key=key),
+    counts.update({g: len(groups[g]) for g in GROUPS})
+    return {"files": [f for _, f, _ in registries], "counts": counts, **groups,
             "routed": sorted((r for r in allr if r["cls"] == "routed"), key=key),
             "held": sorted((r for r in allr if r["cls"] == "held"), key=key)}
 
 
 def _row(r: dict) -> str:
     sev = f"P{r['sev']}" if r["sev"] is not None else "P?"
-    extra = f" — named in {r['named']}" if r.get("named") else ""
+    extra = (f" — named in {r['named']}" if r.get("named") else
+             f" — Kanban {', '.join(r['board'][:3])}" if r.get("board") else
+             f" — \"{r['wait']}\"" if r.get("wait") else "")
     return f"  {sev} {r['id']} ({r['product']} line {r['line']}, {r['state']}){extra} — {r['text'][:110]}"
 
 
 def render(c: dict, top: Optional[int] = None, quiet: bool = False) -> str:
     k = c["counts"]
-    out = [f"bug census of {' + '.join(c['files'])} (read-only)",
-           f"open {k['open']} (buildable {k['buildable']} · named in a merge {k['named']}) · routed {k['routed']} · "
+    bf = c.get("board_file")
+    out = [f"bug census of {' + '.join(c['files'])} (read-only)" + (f" · Kanban rows from {bf}" if bf else ""),
+           f"open {k['open']} (buildable {k['buildable']} · named in a merge {k['named']} · on the Kanban {k['board']} · "
+           f"fix landed {k['verify']} · waiting {k['waiting']}) · routed {k['routed']} · "
            f"held {k['held']} · closed {k['closed']} · no state line {k['none']}"]
     lim = 5 if quiet and top is None else top
     out.append("buildable, by severity then newest:")
@@ -227,6 +354,11 @@ def render(c: dict, top: Optional[int] = None, quiet: bool = False) -> str:
     if not quiet:
         out.append("named in a merged commit, registry still open — verify, close or narrow:")
         out += [_row(r) for r in c["named"][:lim]] or ["  none"]
+        for g, head in (("board", "on the Kanban, registry still open — the row carries it:"),
+                        ("verify", "fix landed, registry still open — re-check and close:"),
+                        ("waiting", "waiting on a person or a decision — not buildable until it lands:")):
+            out.append(head)
+            out += [_row(r) for r in c.get(g, [])[:lim]] or ["  none"]
     nxt = c["buildable"][0] if c["buildable"] else None
     out.append(f"next: {nxt['id']} (P{nxt['sev'] if nxt['sev'] is not None else '?'}, {nxt['product']})" if nxt
                else "next: none open and unnamed — check the routed / held lists and the Kanban before saying so")
@@ -240,6 +372,7 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--quiet", action="store_true", help="counts and the top 5 only")
     ap.add_argument("--no-git-check", action="store_true", help="skip the merged-commit check (no git read)")
+    ap.add_argument("--no-board-check", action="store_true", help="skip the Kanban check (no board read)")
     ap.add_argument("--kanban-dir")
     ap.add_argument("--config", default=str(kanban_write.REPOS_CONFIG))
     ap.add_argument("--cache", action="store_true",
@@ -258,6 +391,9 @@ def main(argv: Optional[list] = None) -> int:
         found.append((p, cur[1]))
     key = None
     files = "+".join(f.name for _, f in found)
+    bcur = None if a.no_board_check else kanban_write.newest(kdir)
+    if bcur:
+        files += "+" + bcur[1].name
     if a.cache:
         args = {k: v for k, v in sorted(vars(a).items()) if k not in ("cache", "refresh", "cache_file")}
         heads = {} if a.no_git_check else kanban_census.repo_heads(Path(a.config))
@@ -274,10 +410,18 @@ def main(argv: Optional[list] = None) -> int:
     except (OSError, UnicodeDecodeError) as e:
         print(f"✗ registry unreadable: {e}", file=sys.stderr)
         return EXIT_UNREADABLE
-    c = census(regs, None if a.no_git_check else Path(a.config))
+    board = None
+    if bcur:
+        try:
+            board = board_rows(bcur[1].read_text(encoding="utf-8").split("\n"))
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"⚠ {bcur[1].name} unreadable — Kanban check skipped: {e}", file=sys.stderr)
+    c = census(regs, None if a.no_git_check else Path(a.config), board)
+    c["board_file"] = bcur[1].name if board is not None else None
     if a.json:
-        out = json.dumps({"files": c["files"], "counts": c["counts"], "buildable": c["buildable"][:a.top],
-                          "named": c["named"]}, indent=1)
+        out = json.dumps({"files": c["files"], "board_file": c["board_file"], "counts": c["counts"],
+                          "buildable": c["buildable"][:a.top], "named": c["named"], "board": c["board"],
+                          "verify": c["verify"], "waiting": c["waiting"]}, indent=1)
     else:
         out = render(c, a.top, a.quiet)
     print(out)
