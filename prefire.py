@@ -2864,6 +2864,7 @@ _PIN_SPECIFIER = re.compile(r"(?:@[\w.-]+/|\.{1,2}/)\S*|[\w.-]+(?:/[\w.@-]+)+")
 _PIN_IDENT = re.compile(r'[A-Za-z_$][\w$]*')
 _PIN_NOT_AFFECTED = re.compile(r'\bnot\s+affected\b', re.IGNORECASE)
 _pin_cache: dict = {}
+_PIN_ALL = [False]          # [PIN-LIST-ALL-1] `prefire.py --pins <brief>`: every PIN problem, uncapped
 
 
 def pin_off() -> bool:
@@ -3036,6 +3037,63 @@ def pin_terms(changes: dict, helper_globs=PIN_HELPER_GLOBS_DEFAULT) -> tuple[dic
     return words, fixed
 
 
+# ── [PIN-SPECIFIER-RESOLVE-1] S7-CORE-83 Lane B: LAK1 (00lak1) was refused on 17 care-gap tests because its patch changed
+# src/lib/outreach/scheduler.ts and they import src/lib/cds/care-gaps/scheduler — the "/scheduler'" suffix term matched a
+# DIFFERENT module. A suffix-specifier hit now counts only when one of the test's specifiers ending in /<stem> resolves to a
+# changed module: a relative specifier is resolved from the test's own folder (.ts/.tsx/.js/.jsx/.mts/.cts/.mjs/.cjs, or
+# <dir>/index.*), `@/x` as `src/x` and a repo-root path (`src/…`, `server/…`, `sit/…`, `scripts/…`) as written; any other
+# (a package, an unknown alias) cannot be resolved here, so it still counts (fails closed). Only ever NARROWS: a term's
+# "too common" cut is taken on its count before resolving, so no hit hidden today is newly named.
+# PREFIRE_PIN_RESOLVE=off restores the plain suffix match (said in the summary).
+PIN_RESOLVE_ENV = "PREFIRE_PIN_RESOLVE"
+_PIN_SPEC_EXTS = (".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs")
+_PIN_SPEC_ROOTS = ("src/", "server/", "sit/", "scripts/")
+
+
+def pin_resolve_off() -> bool:
+    return os.environ.get(PIN_RESOLVE_ENV, "").strip().lower() == "off"
+
+
+def pin_specifier_targets(changes: dict, helper_globs=PIN_HELPER_GLOBS_DEFAULT) -> dict:
+    """{suffix term ("/<stem>'" and '/<stem>"'): {changed module paths it stands for}} — the same modules pin_terms gives a
+    suffix term (a changed, not added, non-test source or helper file; not python)."""
+    out: dict = {}
+    for path, c in sorted(changes.items()):
+        if _PIN_TEST_FILE.search(path) or c["kind"] == "added" or path.endswith(".py"):
+            continue
+        if not (_PIN_SOURCE.search(path) or any(_pin_glob(path, g) for g in helper_globs)):
+            continue
+        stem = posixpath.splitext(posixpath.basename(path))[0]
+        if stem == "index" and posixpath.basename(posixpath.dirname(path)):
+            stem = posixpath.basename(posixpath.dirname(path))
+        for q in ("'", '"'):
+            out.setdefault("/%s%s" % (stem, q), set()).add(path)
+    return out
+
+
+def pin_specifier_reaches(test_file: str, text: str, term: str, targets: set) -> bool:
+    """Does a specifier in `text` (the test file's source) that ends in `term` reach one of `targets`? A relative one is
+    resolved from the test's folder; any non-relative one counts (cannot be resolved here — fails closed)."""
+    q = term[-1]
+    stem = term[1:-1]
+    found = False
+    for m in re.finditer(r"%s([^%s\n]*/%s)%s" % (re.escape(q), re.escape(q), re.escape(stem), re.escape(q)), text):
+        found = True
+        spec = m.group(1)
+        if spec.startswith("."):
+            base = posixpath.normpath(posixpath.join(posixpath.dirname(test_file), spec))
+        elif spec.startswith("@/"):
+            base = posixpath.normpath("src/" + spec[2:])
+        elif spec.startswith(_PIN_SPEC_ROOTS):
+            base = posixpath.normpath(spec)
+        else:
+            return True
+        cands = {base} | {base + e for e in _PIN_SPEC_EXTS} | {base + "/index" + e for e in _PIN_SPEC_EXTS}
+        if cands & targets:
+            return True
+    return not found          # the grep hit a line the regex cannot read as a specifier: keep it (fails closed)
+
+
 def _pin_grep(project: Path, ref: str, roots: list, terms: list, word: bool) -> dict:
     """{term: {test files at `ref` under `roots` holding it}} — one `git grep -F` for all `terms`, each matching line
     then read for every term (`-o` prints only the leftmost of overlapping terms: 'clinical/due' hid "/due'", so a
@@ -3147,6 +3205,19 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
     except Exception as e:   # noqa: BLE001 — git missing, a timeout, a bad ref: fail closed, said
         return ["PIN ❌ %s — git grep at %s's %s failed (%s: %s); the check cannot judge this brief (fails closed; "
                 "%s=off skips it, said)" % (PIN_RULE, repo, q.merge_target, type(e).__name__, e, PIN_ENV)], None
+    resolved_away = 0                                                   # [PIN-SPECIFIER-RESOLVE-1]
+    before = {t: len(fs - set(changes)) for t, fs in hits.items()}      # the "too common" cut stays on this count
+    if not pin_resolve_off():
+        spec = pin_specifier_targets(changes, globs)
+        for term in [t for t in hits if t in spec]:
+            keep = set()
+            for f in hits[term]:
+                text = canon_assert.git(Path(q.path), "show", "%s:%s" % (q.merge_target, f))
+                if text is None or pin_specifier_reaches(f, text, term, spec[term]):
+                    keep.add(f)
+                else:
+                    resolved_away += 1
+            hits[term] = keep
     why = {**fixed, **words}
     in_patch = set(changes)
     per_file: dict = {}
@@ -3155,8 +3226,8 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
         files = hits[term] - in_patch
         if not files:
             continue
-        if len(files) > (min(maxh, bmax) if term in body_only else maxh):
-            common.append("%r in %d" % (term[:40], len(files)))
+        if before.get(term, len(files)) > (min(maxh, bmax) if term in body_only else maxh):
+            common.append("%r in %d" % (term[:40], before.get(term, len(files))))
             continue
         for f in files:
             per_file.setdefault(f, []).append(why.get(term, term))
@@ -3174,15 +3245,19 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
         else:
             problems.append("PIN ❌ %s — %s is marked 'not affected' under '## RULE #8' with no reason (write >= 3 "
                             "words after it; it holds %s)" % (PIN_RULE, f, reasons))
-    if len(problems) > PIN_SHOWN:
-        problems = problems[:PIN_SHOWN] + ["PIN ❌ %s — (+%d more test file(s) the same way)"
-                                           % (PIN_RULE, len(problems) - PIN_SHOWN)]
+    if len(problems) > PIN_SHOWN and not _PIN_ALL[0]:
+        problems = problems[:PIN_SHOWN] + ["PIN ❌ %s — (+%d more test file(s) the same way; `python3 prefire.py "
+                                           "--pins <brief>` lists every one)" % (PIN_RULE, len(problems) - PIN_SHOWN)]
     said = ("✅ %s — %d term(s) read at %s %s (%d symbol(s), %d literal / module text(s)%s); %d test file(s) hold one, "
             "each named under RULE #8" % (PIN_RULE, len(w_terms) + len(f_terms), repo, q.merge_target, len(w_terms),
                                           len(f_terms), ", capped at %d" % PIN_TERMS_MAX if capped else "",
                                           len(per_file)))
     if pin_bodies_off():
         said += "; %s=off: body-changed symbols not read" % PIN_BODIES_ENV
+    if resolved_away:                                                   # [PIN-SPECIFIER-RESOLVE-1]
+        said += "; %d specifier hit(s) resolved to another module, not read" % resolved_away
+    if pin_resolve_off():
+        said += "; %s=off: suffix specifiers not resolved" % PIN_RESOLVE_ENV
     if common:
         said += "; %d term(s) too common to be a pin (> %s %d): %s" % (
             len(common), PIN_MAX_HITS_KEY, maxh, ", ".join(common[:3]) + (" …" if len(common) > 3 else ""))
@@ -3519,9 +3594,9 @@ def sit_string_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list)
         problems.append("SITSTR ❌ %s — %s holds rendered words this patch changes (%s) and no line under '## RULE #8' "
                         "names it: re-pin it (a GRANT) or write '`%s` — not affected: <reason>' (%s)"
                         % (SITSTR_RULE, f, "; ".join(sorted(per_file[f])[:2]), f, FLOOR_RULING))
-    if len(problems) > PIN_SHOWN:
-        problems = problems[:PIN_SHOWN] + ["SITSTR ❌ %s — (+%d more file(s) the same way)"
-                                           % (SITSTR_RULE, len(problems) - PIN_SHOWN)]
+    if len(problems) > PIN_SHOWN and not _PIN_ALL[0]:                  # [PIN-LIST-ALL-1] `--pins` lists every one
+        problems = problems[:PIN_SHOWN] + ["SITSTR ❌ %s — (+%d more file(s) the same way; `python3 prefire.py --pins "
+                                           "<brief>` lists every one)" % (SITSTR_RULE, len(problems) - PIN_SHOWN)]
     said = ("✅ %s — %d phrase(s), %d quoted word term(s) read under %s at %s; %d file(s) hold one, each named under "
             "RULE #8" % (SITSTR_RULE, len(p_terms), len(w_terms), ", ".join(roots), q.merge_target, len(per_file)))
     if common:
@@ -4073,6 +4148,18 @@ if __name__ == "__main__":
             for line in problems:
                 print("  • %s" % line)
             ok = ok and not problems
+        raise SystemExit(0 if ok else 1)
+    if sys.argv[1:2] == ["--pins"]:                                     # [PIN-LIST-ALL-1] read-only, writes nothing
+        _PIN_ALL[0] = True
+        for arg in sys.argv[2:]:
+            problems, said = _pin_judge(Path(arg))
+            floor, floor_said = dry_floor_judge(Path(arg))                # SITSTR / SCANLIT / MOUNT, uncapped too
+            print("=== %s: %d PIN problem(s), %d floor problem(s)" % (Path(arg).name, len(problems), len(floor)))
+            for line in problems + floor:
+                print("  • %s" % line)
+            for line in ([said] if said else []) + list(floor_said):
+                print("  %s" % line)
+            ok = ok and not problems and not floor
         raise SystemExit(0 if ok else 1)
     enqueue = "--enqueue" in sys.argv[1:]                               # [A11-QUEUED-ENQUEUE-1]
     for arg in [a for a in sys.argv[1:] if a != "--enqueue"]:
