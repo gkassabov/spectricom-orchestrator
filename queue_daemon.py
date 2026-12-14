@@ -53,6 +53,7 @@ import executor_auth   # [ORCH-EXECUTOR-AUTH-PROBE-1] G-C2: is the executor logg
 import prefire     # [ORCH-DEPENDS-ON-1] D4: a brief's `## Depends-on:` routes, judged as A11 judges them
 import canon_assert   # [KANBAN-AUTO-CLOSE-1] route_merged: the commit a passed route merged as
 import ledger_chain      # [ORCH-LEDGER-CHAIN-1] (623): kill, unkill, override and release-hold append to logs/ledger.jsonl
+import agentic_pin       # [AGENTIC-PIN-DRIFT-1] after a merge: is the agentic daemon's pinned tree behind its own code
 # QUEUE-RETIRE-1: one implementation of the trunk invariant, shared by the boot path and the
 # tests. It lives with the other boot asserts; nothing here reimplements it.
 from canon_assert import (DEFAULT_EXECUTOR_EFFORT, DEFAULT_EXECUTOR_MODEL, EXECUTOR_ENV,
@@ -1105,6 +1106,72 @@ def auto_push(batch_name: str, repo_name: str, log_file) -> str:
     if record.get("ok"):
         return f"pushed {record['repo']} {record.get('ref')} {short} to {record.get('remote')} (ls-remote equals local)"
     return f"push FAILED {record['repo']} {short}: {record.get('reason')} — the queue goes on; Gemma pushes by hand"
+
+
+# ── [AGENTIC-PIN-AFTER-MERGE-1] (SCA-PIPE-AFTERMERGE-REDEPLOY-MISSED-1; RA-3 — adds a check) ─────────────────────────
+# After a route of the agentic repo (ORCH_AGENTIC_REPO, default clinical-mp) passed and merged, the daemon asks
+# agentic_pin.check whether the agentic daemon's pinned tree is behind a commit that touches the code it loads, and says
+# so in one line with Gemma's after-merge command. One JSON line per check to logs/agentic-pin-events.ndjson. It never
+# redeploys, restarts, pauses or refuses: the redeploy stays Gemma's step (D-S7CORE36-04). ORCH_AGENTIC_PIN_CHECK=off ⇒
+# no check, no line, no event.
+AGENTIC_PIN_EVENTS_NAME = "agentic-pin-events.ndjson"
+
+
+def agentic_pin_events_file() -> Path:
+    """logs/agentic-pin-events.ndjson, resolved per call (LOG_DIR is patched in tests)."""
+    return LOG_DIR / AGENTIC_PIN_EVENTS_NAME
+
+
+def _agentic_launcher() -> Path:
+    return Path(os.path.expanduser(os.environ.get(agentic_pin.ENV_LAUNCHER) or agentic_pin.DEFAULT_LAUNCHER))
+
+
+def agentic_pin_after_merge(batch_name: str, repo_name: str, log_file) -> Optional[str]:
+    """One line, or None when this merge is not one to check (off, another repo, nothing merged). Never raises."""
+    try:
+        if os.environ.get(agentic_pin.ENV_OFF, "").strip().lower() == "off":
+            return None
+        if repo_name != (os.environ.get(agentic_pin.ENV_REPO) or agentic_pin.DEFAULT_REPO):
+            return None
+        if route_outcome(log_file) != "merged":
+            return None
+        r = repo_route(repo_name)
+        if not r:
+            return None
+        rec = agentic_pin.check(Path(r.path), _agentic_launcher(), r.merge_target)
+    except Exception as e:   # never the loop's end
+        rec = {"state": "not-checked", "reason": f"{type(e).__name__}: {e}"}
+    rec.update(at=datetime.now().isoformat(timespec="seconds"), route=batch_name, repo=repo_name)
+    try:
+        f = agentic_pin_events_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with open(f, "a", encoding="utf-8") as out:
+            out.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as e:
+        print(f"[QUEUE] could not write {AGENTIC_PIN_EVENTS_NAME}: {e}")
+    return agentic_pin.summary(rec)
+
+
+def agentic_pin_last() -> Optional[dict]:
+    """[AGENTIC-PIN-STATUS-1] the last check's record, with `stale: true` when the launcher's pin changed since (a
+    redeploy happened — the record no longer describes the running tree). None when no check was made."""
+    try:
+        lines = agentic_pin_events_file().read_text(encoding="utf-8").splitlines()
+        rec = json.loads(next(l for l in reversed(lines) if l.strip()))
+    except (OSError, StopIteration, ValueError):
+        return None
+    now = agentic_pin.pinned_sha(_agentic_launcher())
+    pin = str(rec.get("pin") or "")
+    rec["stale"] = bool(now and pin and not pin.startswith(now) and not now.startswith(pin))
+    return rec
+
+
+def agentic_pin_line(rec: Optional[dict]) -> str:
+    """The status line-1 segment: only for a last check that said behind and still describes the running pin."""
+    if not rec or rec.get("state") != "behind" or rec.get("stale"):
+        return ""
+    return (f"🤖 agentic daemon BEHIND: pinned {str(rec.get('pin'))[:8]}, {rec.get('behind_n')} commit(s) touch its "
+            f"code — {agentic_pin.DEPLOY_CMD} {str(rec.get('target_sha') or '')[:8]}")
 
 
 def parked_dir() -> Path:
@@ -3160,6 +3227,12 @@ class QueueDaemon:
             with self.lock:
                 entry["push"] = pushed
                 self._save_state()
+            pin = agentic_pin_after_merge(batch_name, b_repo, log_path)   # [AGENTIC-PIN-AFTER-MERGE-1]
+            if pin is not None:
+                print(f"[QUEUE] 🤖 agentic pin: {batch_name}: {pin}")
+                with self.lock:
+                    entry["agentic_pin"] = pin
+                    self._save_state()
         if self.red_lane == batch_name:          # [RED-MAIN-LANE-1] paused again after the lane brief
             self._end_red_lane(batch_name, exit_code)
 
@@ -3847,11 +3920,14 @@ def main(argv: list) -> int:
             park += (" | " if park else "") + "⏸ held for a human merge: " + ", ".join(p["file"] for p in merge_held)
         stops = [str(p) for p in stop_markers()]   # [TICK-STOP-MARKER-1]
         alert = auth_alert()                       # [EXECUTOR-AUTH-WATCH-1]
+        apin = agentic_pin_last()                  # [AGENTIC-PIN-STATUS-1]
+        apin_seg = agentic_pin_line(apin)
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
                   + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
-                  + (f" | {auth_alert_line(alert)}" if alert else ""))
+                  + (f" | {auth_alert_line(alert)}" if alert else "")
+                  + (f" | {apin_seg}" if apin_seg else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
@@ -3859,6 +3935,7 @@ def main(argv: list) -> int:
         r["full_gate"] = summary
         r["stop_marker"] = stops   # [TICK-STOP-MARKER-1] [] when none
         r["executor_auth_alert"] = alert   # [EXECUTOR-AUTH-WATCH-1] None when none
+        r["agentic_pin"] = apin   # [AGENTIC-PIN-STATUS-1] the last after-merge check (stale: redeployed since); None when none
         r["queue_depth"] = queue_depth(st)   # [QUEUE-DEPTH-2] queued briefs not firing, and whether below the floor
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
