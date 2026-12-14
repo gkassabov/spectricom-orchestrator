@@ -58,6 +58,10 @@ ENFORCED:
                       OPX-2/-3 refuse a brief on row >= 393 with no ALLOWED FILES section (fail closed). An
                       ALLOWED FILES heading is read at any depth, ## … ######; its section runs to the next heading
                       of its depth or shallower.  [ORCH-PREFIRE-ALLOWED-H3-MISSED-1] D-S7CORE53-09.
+  ISODEPS           — a brief whose patch or ALLOWED FILES change a package.json or a lockfile (package-lock.json,
+                      npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock) carries '## Isolated deps: true' in its first
+                      6000 characters, so its route and unit-baseline worktrees build their own dependency trees
+                      instead of linking the main checkout's (BUG-S7CORE22-Y02; PREFIRE_ISODEPS=off skips it, said)
   DEPCHANGE         — each '## Dependency change: <pkg>@<exact version> (dev|prod) — George go "<George's words>"'
                       line names an npm package, an exact version (no range, tag or URL) and a go whose quoted words
                       pass OPX-3's go grammar; a bad line, or two for one package, is a refusal. The fire hands the
@@ -1804,6 +1808,51 @@ def dependency_changes(filepath: Path) -> tuple[list[dict], list[str]]:
     are not read."""
     good, problems = _dependency_lines(filepath)
     return [e for e, _ in good], problems
+
+
+# ── ISODEPS: a dependency route builds its own trees (PREFIRE-ISOLATED-DEPS-REQUIRED-1; BUG-S7CORE22-Y02) ─────────────
+# Y02 (S7-CORE-22, Yorsie registry): a route worktree links the main checkout's node_modules (`_link_unit_deps`,
+# UNIT_BASELINE_LINK_PATHS), so a route that changes a manifest or a lockfile would install into the tree the dev
+# server runs from, and its gates would run on the main checkout's packages. 5aa1c54 (ORCH-PREFIRE-RUNTIME-1 D3) gave
+# a route the opt-in — '## Isolated deps: true' builds its own trees (`npm ci`) — but nothing made a dependency route
+# use it. This refuses one that does not: every path the brief's readable patch(es) touch (brief_patch_paths) and every
+# path its ALLOWED FILES name (allowed_paths), whose file name is a manifest or lockfile below, in any repo or folder.
+# The header is read the way orchestrator.parse_isolated_deps reads it (same pattern, first 6000 characters, '*' and
+# '`' stripped, 'true' only). A brief that changes none of those files is not judged and prints nothing.
+ISODEPS_ENV = "PREFIRE_ISODEPS"
+ISODEPS_RULE = "PREFIRE-ISOLATED-DEPS-REQUIRED-1"
+ISODEPS_FILES = ("package.json", "package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
+ISODEPS_WINDOW = 6000                           # orchestrator.parse_isolated_deps reads this much of the brief
+_ISODEPS_HEADER = re.compile(r'^##[ \t]*Isolated deps:[ \t]*(.*?)[ \t]*$', re.MULTILINE)   # = orchestrator's
+
+
+def isodeps_off() -> bool:
+    return os.environ.get(ISODEPS_ENV, "").strip().lower() == "off"
+
+
+def isolated_deps_declared(filepath: Path) -> bool:
+    """True iff the brief's first ISODEPS_WINDOW characters hold '## Isolated deps: true' — what the orchestrator acts on."""
+    m = _ISODEPS_HEADER.search(_read(filepath)[:ISODEPS_WINDOW])
+    return bool(m) and re.sub(r"[*`]", "", m.group(1)).strip().lower() == "true"
+
+
+def dependency_manifest_paths(filepath: Path) -> list[str]:
+    """The manifest / lockfile paths the brief changes: from its readable patch(es) and its ALLOWED FILES, sorted."""
+    paths = set(brief_patch_paths(filepath)) | set(allowed_paths(filepath) or [])
+    return sorted(p for p in paths if p.rstrip("/").rsplit("/", 1)[-1] in ISODEPS_FILES)
+
+
+def isodeps_problems(filepath: Path) -> list[str]:
+    """ISODEPS. [] when off, when the brief changes no manifest or lockfile, or when it declares isolated deps."""
+    if isodeps_off():
+        return []
+    changed = dependency_manifest_paths(filepath)
+    if not changed or isolated_deps_declared(filepath):
+        return []
+    return ["ISODEPS ❌ %s — the brief changes %s, but its route worktree would link the main checkout's dependency "
+            "trees (BUG-S7CORE22-Y02). FIX: add the header line '## Isolated deps: true' (within the brief's first %d "
+            "characters) so the route and its unit baseline build their own"
+            % (ISODEPS_RULE, ", ".join(changed), ISODEPS_WINDOW)]
 
 
 # ── DRY / VERIFY / INPUTS: the author's run, pasted (ORCH-PREFIRE-DRYRUN-GATE-1, Kanban 727) ─────────────────────
@@ -4554,6 +4603,7 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
 
     failures += [v.line for v in check_opex(filepath) if not v.ok]     # OPX-1/-2/-3 [ORCH-OPEX-PREFIRE-1]
     failures += dependency_changes(filepath)[1]                         # DEPCHANGE [ORCH-NPM-FROZEN-1]
+    failures += isodeps_problems(filepath)                              # ISODEPS [PREFIRE-ISOLATED-DEPS-REQUIRED-1]
     failures += header_window_problems(filepath)                        # HDR [ORCH-PREFIRE-PARSE-HAZARDS-1]
     if dryrun_on():
         failures += brief_verify_problems(filepath)                     # VERIFY [ORCH-PREFIRE-DRYRUN-GATE-1]
@@ -4870,6 +4920,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if enqueue and stem_class_off():                                    # [QUEUE-STEM-CLASS-1]
         print("  ⚠⚠ %s=off — STEMCLASS (%s: the stem's zeros match its class) SKIPPED for %s. Unset it to turn it "
               "back on." % (STEMCLASS_ENV, STEMCLASS_RULE, filepath.name))
+    if isodeps_off():                                                   # [PREFIRE-ISOLATED-DEPS-REQUIRED-1]
+        print("  ⚠⚠ %s=off — ISODEPS (%s: a brief changing a package.json or lockfile declares '## Isolated deps: "
+              "true') SKIPPED for %s. Unset it to turn it back on." % (ISODEPS_ENV, ISODEPS_RULE, filepath.name))
     if enqueue and os.environ.get(FLOOR_ENV, "").strip().lower() == "off":   # [PREFIRE-SIT-STRING-GREP-1 …]
         print("  ⚠⚠ %s=off — FLOOR (%s: SIT strings, scan literals, mount-read pins) SKIPPED for %s. Unset it to "
               "turn it back on." % (FLOOR_ENV, FLOOR_RULING, filepath.name))
