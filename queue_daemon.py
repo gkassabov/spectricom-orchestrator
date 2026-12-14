@@ -402,6 +402,21 @@ AUTH_WATCH_EVERY_S = 300
 AUTH_WATCH_FIRST_S = 30     # the first reading, after start; a loop that ends sooner (a test's main()) reads nothing
 AUTH_ALERT_NAME = "executor-auth-alert.json"
 NIGHTLY_ON_AUTH_PAUSE_VAR = "ORCH_NIGHTLY_ON_AUTH_PAUSE"   # =off ⇒ an executor-auth pause defers the nightly again
+# [AUTH-WATCH-CONFIRM-1] S7-CORE-83 Lane B. On 2026-12-12 18:06, 12-13 18:27 and 12-13 21:00 one `claude auth status`
+# reading did not answer in 30 s; the watch alerted and pushed "login FAILED" at once, and the next reading 5 min later
+# CLEARED it (daemon log) — three false alarms on George's desktop. A reading with no verdict (kind "environment") is
+# now read once more, AUTH_WATCH_CONFIRM_S later, before any alert: still no verdict ⇒ the alert exactly as before;
+# a pass ⇒ no alert, one line, and the reading is counted (AUTH-WATCH-TRANSIENT-COUNT-1). A refused / expired login
+# (kind "auth") is alerted at the first reading, as before. EXECUTOR_AUTH_WATCH_CONFIRM_S=0 ⇒ no re-read (the old
+# behaviour). The per-fire probe (G-C2) is untouched: a fire still needs a passing probe.
+AUTH_WATCH_CONFIRM_VAR = "EXECUTOR_AUTH_WATCH_CONFIRM_S"
+AUTH_WATCH_CONFIRM_S = 120
+# [AUTH-WATCH-TRANSIENT-COUNT-1] every reading the re-read answered is kept in state/executor-auth-transient.json (the
+# last 24 h); the AUTH_TRANSIENT_ALERT_N-th inside 24 h is alerted and pushed (kind "environment"), once per 24 h, so a
+# CLI that keeps stalling is never hidden by the re-read.
+AUTH_TRANSIENT_NAME = "executor-auth-transient.json"
+AUTH_TRANSIENT_ALERT_N = 3
+AUTH_TRANSIENT_WINDOW_S = 24 * 3600
 
 
 def auth_watch_off(env=None) -> bool:
@@ -413,6 +428,45 @@ def auth_watch_every(env=None) -> int:
     """EXECUTOR_AUTH_WATCH_S when it is a whole number of seconds >= 30, else AUTH_WATCH_EVERY_S."""
     v = str((os.environ if env is None else env).get(AUTH_WATCH_EVERY_VAR, "")).strip()
     return int(v) if v.isdigit() and int(v) >= 30 else AUTH_WATCH_EVERY_S
+
+
+def auth_watch_confirm(env=None) -> int:
+    """[AUTH-WATCH-CONFIRM-1] EXECUTOR_AUTH_WATCH_CONFIRM_S when it is a whole number of seconds (0 = no re-read),
+    else AUTH_WATCH_CONFIRM_S."""
+    v = str((os.environ if env is None else env).get(AUTH_WATCH_CONFIRM_VAR, "")).strip()
+    return int(v) if v.isdigit() else AUTH_WATCH_CONFIRM_S
+
+
+def auth_transient_file() -> Path:
+    """state/executor-auth-transient.json, resolved per call like auth_alert_file()."""
+    return ORCH_DIR / "state" / AUTH_TRANSIENT_NAME
+
+
+def auth_transient_note(at: datetime, detail: str) -> tuple[int, bool]:
+    """[AUTH-WATCH-TRANSIENT-COUNT-1] keeps one reading the re-read answered: (how many inside the last 24 h, this one
+    included; True when that is >= AUTH_TRANSIENT_ALERT_N and none was alerted inside the last 24 h). A missing or
+    unreadable file reads as empty. Never raises."""
+    def _in_window(v) -> bool:
+        try:
+            return 0 <= (at - datetime.fromisoformat(str(v))).total_seconds() < AUTH_TRANSIENT_WINDOW_S
+        except (TypeError, ValueError):
+            return False
+    try:
+        d = _read_json(auth_transient_file())
+    except Exception:
+        d = None
+    d = d if isinstance(d, dict) else {}
+    seen = [s for s in d.get("seen") or [] if isinstance(s, dict) and _in_window(s.get("at"))]
+    seen.append({"at": at.isoformat(timespec="seconds"), "detail": str(detail)[:200]})
+    alerted = d.get("alerted_at") if _in_window(d.get("alerted_at")) else None
+    alert_now = len(seen) >= AUTH_TRANSIENT_ALERT_N and alerted is None
+    rec = {"seen": seen, "alerted_at": at.isoformat(timespec="seconds") if alert_now else alerted}
+    try:
+        auth_transient_file().parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(auth_transient_file(), rec)
+    except OSError as e:
+        print(f"[QUEUE] could not write {auth_transient_file()}: {e}")
+    return len(seen), alert_now
 
 
 def auth_alert_file() -> Path:
@@ -432,19 +486,43 @@ def auth_alert_line(a: dict) -> str:
 
 
 def auth_alert_text(a: dict) -> str:
-    """The alert as one push message."""
-    return (f":rotating_light: Spectricom executor login FAILED at {a.get('first_at')} — {a.get('detail')}. "
+    """The alert as one push message. [AUTH-ALERT-WORDING-1] Only a refused / expired login (kind "auth") reads
+    "login FAILED"; a check with no verdict reads "login could NOT BE CHECKED" — its fix already says the login itself
+    was not judged."""
+    what = "login FAILED" if a.get("kind") == "auth" else "login could NOT BE CHECKED"
+    return (f":rotating_light: Spectricom executor {what} at {a.get('first_at')} — {a.get('detail')}. "
             f"{a.get('fix')} The next brief will not fire until then; the nightly full gate still runs.")
 
 
-def auth_watch_tick(probe: Optional[Callable] = None, now: Optional[datetime] = None) -> tuple[str, Optional[dict]]:
-    """One watch reading: ("ok" | "cleared" | "standing" | "alerted", the alert). Never raises."""
+def _auth_watch_read(probe: Optional[Callable]):
     try:
-        v = (probe or executor_auth.status_probe)()
+        return (probe or executor_auth.status_probe)()
     except Exception as e:
-        v = executor_auth.AuthProbe(False, "environment", f"the watch could not run the status check ({e})", None)
-    at = (now or datetime.now()).isoformat(timespec="seconds")
+        return executor_auth.AuthProbe(False, "environment", f"the watch could not run the status check ({e})", None)
+
+
+def auth_watch_tick(probe: Optional[Callable] = None, now: Optional[datetime] = None,
+                    sleep: Optional[Callable] = None, confirm_s: Optional[int] = None) -> tuple[str, Optional[dict]]:
+    """One watch reading: ("ok" | "cleared" | "standing" | "alerted", the alert). Never raises.
+    [AUTH-WATCH-CONFIRM-1] a reading with no verdict that is not already the standing alert is read once more,
+    `confirm_s` (default auth_watch_confirm()) seconds later, before it is alerted; 0 ⇒ no re-read."""
+    v = _auth_watch_read(probe)
+    when = now or datetime.now()
+    at = when.isoformat(timespec="seconds")
     cur = auth_alert()
+    wait = auth_watch_confirm() if confirm_s is None else confirm_s
+    if not v.ok and v.kind != "auth" and wait > 0 and not (cur and cur.get("kind") == v.kind):
+        first = v
+        (time.sleep if sleep is None else sleep)(wait)
+        v = _auth_watch_read(probe)
+        if v.ok:
+            n, flap = auth_transient_note(when, first.detail)
+            print(f"[QUEUE] 🛡 executor-auth watch: no verdict at {at} ({first.detail}); the re-read {wait} s later "
+                  f"answered — {v.detail}; {'alerted' if flap else 'not alerted'} ({n} such reading(s) in 24 h)")
+            if flap:   # [AUTH-WATCH-TRANSIENT-COUNT-1]
+                v = executor_auth.AuthProbe(
+                    False, "environment", f"`claude auth status` had no verdict {n} times in 24 h (last at {at}: "
+                    f"{first.detail}); each re-read answered", None)
     if v.ok:
         if cur:
             try:
@@ -505,7 +583,8 @@ def start_auth_watch(daemon, every_s: Optional[int] = None, tick: Optional[Calla
     t = threading.Thread(target=_loop, daemon=True, name="executor-auth-watch")
     t.start()
     print(f"[QUEUE] 🛡 executor-auth watch: every {every}s — `claude auth status` (no live call); the first failure "
-          f"is alerted at once ({AUTH_ALERT_NAME} + push), {AUTH_WATCH_VAR}=off stops it")
+          f"is alerted at once ({AUTH_ALERT_NAME} + push), a reading with no verdict after one re-read "
+          f"{auth_watch_confirm()}s later, {AUTH_WATCH_VAR}=off stops it")
     return t
 
 

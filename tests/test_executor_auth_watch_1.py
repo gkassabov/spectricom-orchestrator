@@ -96,6 +96,7 @@ def orch(tmp_path, monkeypatch):
                       ("QUEUE_FAILED", queue / "failed"), ("QUEUE_STATE", tmp_path / "queue-state.json"),
                       ("REPOS_CONFIG", cfg), ("LOG_DIR", tmp_path / "logs")):
         monkeypatch.setattr(queue_daemon, name, val)
+    monkeypatch.setenv("EXECUTOR_AUTH_WATCH_CONFIRM_S", "0")   # [AUTH-WATCH-CONFIRM-1] these readings as before: no re-read
     pushed = []
     monkeypatch.setattr(queue_daemon, "notify_slack", lambda text: pushed.append(text) or "Slack not configured — not sent")
     return types.SimpleNamespace(dir=orch, pushed=pushed, alert=orch / "state" / "executor-auth-alert.json")
