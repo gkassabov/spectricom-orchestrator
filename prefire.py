@@ -3869,9 +3869,62 @@ def selection_replay_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
     return res
 
 
-def check(filepath: Path, enqueue: bool = False) -> list[str]:
+# [DRAFT-CHECK-1] S7-CORE-83 Lane B (RA-3: only adds a check; read-only). Tonight's lanes minted rows READY first and
+# met the enqueue's refusals after (Lane B log: 20:27 A2 floor, 21:26 + 00:37 DRYWHEN "exit 0" — the same miss twice,
+# 23:50 OPX-1 "none" with no reason, 00:37 PIN, 01:17 SCANLIT); each refusal is a re-cut after the mint. Run before the
+# mint, `check` refuses A1 (row not READY) and — because A1 failed — skips DRY / LIVE / CLAIM, so a draft run hid those.
+# `python3 prefire.py --draft <brief>` runs the enqueue's own checks with `draft=True` (DRY / LIVE / CLAIM run even when
+# A1 fails), sorts the lines into problems and "expected before mint" (A1 / KROWS: a row missing or not READY; INPUTS:
+# the brief's own briefs/ copy not made yet), prints one summary by class (DRAFT-CHECK-CLASSES-1) and exits 0 only when
+# no problem is left. `check(…)` without `draft` is unchanged.
+DRAFT_ROW_STATE = re.compile(r"^(?!.*unreadable)(A1 KANBAN — .*(missing from|, not READY|names no Kanban row)"
+                             r"|KROWS ❌ .*(missing from|, not READY))")
+_DRAFT_CLASS = re.compile(r"^\W*([A-Z][A-Z0-9#-]*(?: [A-Z][A-Z0-9-]+)?)")
+
+
+def dry_family_problems(filepath: Path) -> list[str]:
+    """DRY / LIVE / CLAIM (ORCH-PREFIRE-DRYRUN-GATE-1, SCRIPT-LIVE-PROBE-1, LANE-CLAIM-VERIFY-1) as `check` runs them."""
+    return dry_run_problems(filepath) + live_run_problems(filepath) + claim_problems(filepath)
+
+
+def draft_split(failures: list[str], filepath: Path) -> tuple[list[str], list[str]]:
+    """[DRAFT-CHECK-1] (problems, expected before mint). Expected: an A1 / KROWS line about a row missing or not READY,
+    and an INPUTS line saying the brief's own `briefs/<name>` copy does not exist yet. Everything else is a problem."""
+    own = "/briefs/" + Path(filepath).name
+    problems, expected = [], []
+    for f in failures:
+        own_copy = f.startswith("INPUTS ❌") and own in f and "does not exist" in f
+        (expected if DRAFT_ROW_STATE.match(f) or own_copy else problems).append(f)
+    return problems, expected
+
+
+def draft_class(line: str) -> str:
+    """[DRAFT-CHECK-CLASSES-1] the check a line came from: its leading capitalised tag (A1, KROWS, DRY, OPX-1, PIN …)."""
+    m = _DRAFT_CLASS.match(line)
+    return m.group(1).split(" ")[0] if m else "OTHER"
+
+
+def draft_summary(problems: list[str], expected: list[str]) -> str:
+    """[DRAFT-CHECK-CLASSES-1] one line: problems and expected lines counted by class, in first-seen order."""
+    def by(lines):
+        seen: dict = {}
+        for l in lines:
+            seen[draft_class(l)] = seen.get(draft_class(l), 0) + 1
+        return ", ".join("%s %d" % kv for kv in seen.items())
+    head = ("DRAFT ✅ ready to mint — 0 problems" if not problems
+            else "DRAFT ⛔ %d problem(s) — %s" % (len(problems), by(problems)))
+    return head + ("; %d expected before mint (%s)" % (len(expected), by(expected)) if expected else "")
+
+
+def draft_check(filepath: Path) -> tuple[list[str], list[str]]:
+    """[DRAFT-CHECK-1] the enqueue's checks on a draft (DRY / LIVE / CLAIM included when A1 fails), split."""
+    return draft_split(check(filepath, enqueue=True, draft=True), filepath)
+
+
+def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[str]:
     """Return a list of assertion failures. Empty list == all checks pass. `enqueue` (the CLI's --enqueue,
-    A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure."""
+    A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure.
+    `draft` ([DRAFT-CHECK-1]): DRY / LIVE / CLAIM run even when A1 fails (a draft's row is not minted yet)."""
     failures: list[str] = []
 
     failures += refire_problems(filepath)                               # REFIRE [REFIRE-CAP-2] H-2, at the fire
@@ -3881,10 +3934,8 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
     a1, _ = check_kanban(filepath)
     if a1:
         failures.append(a1)
-    elif dryrun_on():
-        failures += dry_run_problems(filepath)                          # DRY [ORCH-PREFIRE-DRYRUN-GATE-1]
-        failures += live_run_problems(filepath)                         # LIVE [SCRIPT-LIVE-PROBE-1]
-        failures += claim_problems(filepath)                            # CLAIM [LANE-CLAIM-VERIFY-1]
+    if (draft or not a1) and dryrun_on():
+        failures += dry_family_problems(filepath)                       # DRY / LIVE / CLAIM; [DRAFT-CHECK-1] draft
 
     line = _runtime_line(filepath)
     estimate = parse_declared_estimate(filepath)
@@ -4377,6 +4428,16 @@ if __name__ == "__main__":
             for line in ([said] if said else []) + list(floor_said):
                 print("  %s" % line)
             ok = ok and not problems and not floor
+        raise SystemExit(0 if ok else 1)
+    if sys.argv[1:2] == ["--draft"]:                                    # [DRAFT-CHECK-1] read-only, writes nothing
+        for arg in sys.argv[2:]:
+            problems, expected = draft_check(Path(arg))
+            print("=== %s: %s" % (Path(arg).name, draft_summary(problems, expected)))
+            for line in problems:
+                print("  • %s" % line)
+            for line in expected:
+                print("  · expected before mint: %s" % line)
+            ok = ok and not problems
         raise SystemExit(0 if ok else 1)
     if sys.argv[1:2] == ["--queue-overlap"]:                            # [QUEUE-OVERLAP-REPORT-1] read-only
         raise SystemExit(queue_overlap_main(Path(sys.argv[2]) if len(sys.argv) > 2 else None))

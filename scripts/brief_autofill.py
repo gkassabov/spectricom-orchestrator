@@ -15,6 +15,9 @@ derive: the PIN list from the patch, the A2 sizing floor. Each costs minutes; to
         (<result>)". A hit the leg did not run is never written — it is listed TO REVIEW: the author re-pins it,
         grants it, or runs it. Honest by construction: a line is written only for a test that ran.
   CHECK prefire.check(<brief>, enqueue=True) — the enqueue's own checks — is run last and its refusals printed.
+        [DRAFT-AUTOFILL-1] when A1 refused (row not minted yet) the DRY / LIVE / CLAIM lines check skipped are added
+        (prefire.dry_family_problems), and one prefire.draft_summary line says what is left before the mint
+        (A1 / KROWS row state and the brief's own briefs/ copy are "expected before mint"). Exit code unchanged.
 Without --write nothing is written (the plan is printed). Exit 0 only when nothing is left TO REVIEW and the check
 passes; 1 otherwise; 2 usage / unreadable brief. Read-only outside the brief: git grep at the merge target.
 """
@@ -112,8 +115,12 @@ def main(argv=None) -> int:
     elif said:
         print("· not written (no --write)")
     failures = prefire.check(brief, enqueue=True)
+    if any(f.startswith("A1 ") for f in failures) and prefire.dryrun_on():     # [DRAFT-AUTOFILL-1]
+        failures += [f for f in prefire.dry_family_problems(brief) if f not in failures]
     for f in failures:
         print("✗ prefire: " + f)
+    problems, expected = prefire.draft_split(failures, brief)                  # [DRAFT-AUTOFILL-1]
+    print("· " + prefire.draft_summary(problems, expected))
     left = len(review) + len(other) + len(failures) + (0 if a.write or not said else 1)
     print("READY for enqueue" if not left else "NOT ready — %d item(s) left" % left)
     return 0 if not left else 1
