@@ -8,7 +8,7 @@ four bundles were authorable, and the queue sat empty ~1 h 20 m. The census was 
 the one reader, and ask_lint's pool check (ASK-LINT-POOL-BLOCKED-1) names it.
 
   python3 scripts/kanban_census.py [--repo R] [--tier T] [--from-row N] [--json] [--quiet]
-                                   [--kanban-dir D] [--queue-dir Q] [--config C]
+                                   [--kanban-dir D] [--queue-dir Q] [--config C] [--cache [--refresh] [--cache-file F]]
 
 Rows read: every numbered row whose State starts READY or backlog (any case). Each gets one class:
   queued    READY, its brief file is in the live queue
@@ -25,13 +25,25 @@ Rows read: every numbered row whose State starts READY or backlog (any case). Ea
   author    backlog that no row authors or closes and is not on hold — author it
 The last line names the next row to take — class enqueue, then author — by tier (SAFETY > L > ORCH > PP > S > O >
 rest; the tier is read from the Item: "ORCH tier"), then row number; or says the board holds nothing to author or
-enqueue. Exit 0 (it never writes anything), 2 when the board cannot be read.
+enqueue. Exit 0 (it writes nothing but, with --cache, its cache file), 2 when the board cannot be read.
+
+[KANBAN-CENSUS-CACHE-1] (L-822, S7-CORE-84): lanes re-ran this census every run and it came back the same (Lane A runs
+10–14, Lane B runs 8, 9, 11 at S7-CORE-83). With --cache the answer is kept in state/census-cache.json under a key made
+of the board file's name, every configured repo's merge-target SHA, the queue's file listing and the arguments; while
+the key is unchanged the kept answer is printed with a "cached" line saying when it was taken, and the board is not
+re-read. Any move — a Kanban bump, a merge, an enqueue or fire, other arguments — re-runs it. --refresh re-runs it
+regardless. The cache file is the only thing --cache writes; an unreadable cache is a miss, an unwritable one is said
+on stderr and the census still prints (exit 0). Without --cache nothing changes.
 """
 
 import argparse
+import hashlib
 import json
+import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -44,6 +56,8 @@ import kanban_write  # noqa: E402
 
 ROOT = HERE.parent
 QUEUE_DIR_DEFAULT = ROOT / "queue"
+CACHE_FILE_DEFAULT = ROOT / "state" / "census-cache.json"
+CACHE_KEEP = 20
 EXIT_OK, EXIT_UNREADABLE = 0, 2
 TIERS = ("SAFETY", "L", "ORCH", "PP", "S", "O")
 CLASSES = ("enqueue", "author", "queued", "parked", "closable", "fired", "authored", "hold")
@@ -198,6 +212,63 @@ def render(recs: list[dict], quiet: bool = False) -> str:
     return "\n".join(out)
 
 
+def repo_heads(config: Path) -> dict:
+    """[KANBAN-CENSUS-CACHE-1] {repo: merge-target SHA or None} for every repo in config/repos.yaml. Read-only."""
+    try:
+        repos = (yaml.safe_load(Path(config).read_text(encoding="utf-8")) or {}).get("repos") or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    out = {}
+    for name, r in sorted(repos.items()):
+        sha = None
+        d, tgt = (r or {}).get("project_dir"), (r or {}).get("merge_target", "main")
+        if d and Path(d).is_dir():
+            try:
+                p = subprocess.run(["git", "-C", str(d), "rev-parse", "--verify", "-q", tgt],
+                                   capture_output=True, text=True, timeout=20)
+                sha = (p.stdout.strip() or None) if p.returncode == 0 else None
+            except (OSError, subprocess.SubprocessError):
+                sha = None
+        out[name] = sha
+    return out
+
+
+def queue_listing(qdir: Path) -> str:
+    """[KANBAN-CENSUS-CACHE-1] sha256 of the sorted relative paths of every brief under the queue (live, held, done,
+    failed) — the census classes READY rows by where their brief sits."""
+    names = sorted(str(p.relative_to(qdir)) for p in Path(qdir).rglob("*.md")) if Path(qdir).is_dir() else []
+    return hashlib.sha256("\n".join(names).encode()).hexdigest()
+
+
+def cache_key(board: str, heads: dict, queue: str, args: list) -> str:
+    return hashlib.sha256(json.dumps({"board": board, "heads": heads, "queue": queue, "args": args},
+                                     sort_keys=True).encode()).hexdigest()
+
+
+def cache_read(path: Path) -> dict:
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and isinstance(d.get("entries"), dict) else {"entries": {}}
+    except (OSError, ValueError):
+        return {"entries": {}}
+
+
+def cache_write(path: Path, d: dict, key: str, entry: dict) -> Optional[str]:
+    """Keep the newest CACHE_KEEP entries; atomic replace. Returns an error string, or None."""
+    d.setdefault("entries", {})[key] = entry
+    keep = sorted(d["entries"].items(), key=lambda kv: kv[1].get("at", ""), reverse=True)[:CACHE_KEEP]
+    d["entries"] = dict(keep)
+    try:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".tmp{os.getpid()}")
+        tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+        return None
+    except OSError as e:
+        return str(e)
+
+
 def main(argv: Optional[list] = None) -> int:
     ap = argparse.ArgumentParser(prog="kanban_census.py", description=__doc__.split("\n")[0])
     ap.add_argument("--repo")
@@ -209,12 +280,28 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--kanban-dir")
     ap.add_argument("--queue-dir", default=str(QUEUE_DIR_DEFAULT))
     ap.add_argument("--config", default=str(kanban_write.REPOS_CONFIG))
+    ap.add_argument("--cache", action="store_true",
+                    help="reuse the last answer while the board, every merge target and the queue are unchanged")
+    ap.add_argument("--refresh", action="store_true", help="with --cache: re-run and store, whatever the key")
+    ap.add_argument("--cache-file", default=str(CACHE_FILE_DEFAULT))
     a = ap.parse_args(argv)
     kdir = Path(a.kanban_dir) if a.kanban_dir else kanban_write.kanban_dir(Path(a.config))
     cur = kanban_write.newest(kdir)
     if cur is None:
         print(f"✗ no SCP_Kanban_v0-*.md in {kdir}", file=sys.stderr)
         return EXIT_UNREADABLE
+    key = None
+    if a.cache:
+        args = {k: v for k, v in sorted(vars(a).items()) if k not in ("cache", "refresh", "cache_file")}
+        args["queue_dir"] = str(Path(a.queue_dir).resolve())
+        key = cache_key(cur[1].name, repo_heads(Path(a.config)), queue_listing(Path(a.queue_dir)), args)
+        hit = cache_read(Path(a.cache_file))["entries"].get(key)
+        if hit and not a.refresh and isinstance(hit.get("out"), str):
+            if not a.json:
+                print(f"cached {hit.get('at', '?')} — {cur[1].name}, every merge target and the queue unchanged since "
+                      f"(--refresh re-runs it)")
+            print(hit["out"])
+            return EXIT_OK
     try:
         lines = cur[1].read_text(encoding="utf-8").split("\n")
         merged = None if a.no_merge_check else (lambda name, repo: merged_commit(name, repo, Path(a.config)))
@@ -223,10 +310,15 @@ def main(argv: Optional[list] = None) -> int:
         print(f"✗ {cur[1].name} unreadable: {e}", file=sys.stderr)
         return EXIT_UNREADABLE
     if a.json:
-        print(json.dumps({"board": cur[1].name, "rows": recs, "next": next_row(recs)}, indent=1))
+        out = json.dumps({"board": cur[1].name, "rows": recs, "next": next_row(recs)}, indent=1)
     else:
-        print(f"census of {cur[1].name} (read-only)")
-        print(render(recs, a.quiet))
+        out = f"census of {cur[1].name} (read-only)\n" + render(recs, a.quiet)
+    print(out)
+    if key:
+        err = cache_write(Path(a.cache_file), cache_read(Path(a.cache_file)), key,
+                          {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "board": cur[1].name, "out": out})
+        if err:
+            print(f"⚠ census cache not written ({a.cache_file}): {err}", file=sys.stderr)
     return EXIT_OK
 
 
