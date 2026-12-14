@@ -20,7 +20,8 @@ Rows read: every numbered row whose State starts READY or backlog (any case). Ea
   enqueue   READY, its brief file is nowhere in the queue — enqueue it (prefire --enqueue) or say why not
   hold      backlog whose State says hold / waits on George / George's step, or whose Item names an owner step, or
             whose State, Item or Brief says George ruling / Dr K confirms / pre-patient-#1 / design first —
-            named, never counted as authorable
+            named, never counted as authorable; also ANY READY or backlog row named on the "**Hold" bullet of the
+            newest EOS status block (KANBAN-CENSUS-BOARD-HOLDS-1) — its line says "held by the EOS block (was <cls>)"
   authored  backlog that a row "authors" or "closes" (each such row listed with its State's first word)
   author    backlog that no row authors or closes and is not on hold — author it
 The last line names the next row to take — class enqueue, then author — by tier (SAFETY > L > ORCH > PP > S > O >
@@ -79,6 +80,31 @@ _BRIEF = re.compile(r"([\w.-]+\.md)\b")
 _BRIEF_IN_ITEM = re.compile(r"\bbrief file ([\w.-]+?)(?:\.md)?(?=[;,)\s]|$)")
 _AUTHORS = re.compile(r"\b(?:authors (?:the rest of |part of )?|closes )backlog rows? "
                       r"(\d{3,5}(?:(?:\s*,\s*|\s+and\s+)\d{3,5})*)")
+
+# [KANBAN-CENSUS-BOARD-HOLDS-1] (S7-CORE-84 Lane A 2026-12-14): row 400 VOICE-LOCAL-EVAL-1 is READY on the board and held
+# only in the S7-CORE-83 EOS status block ("Hold (unchanged): 149, 151, 170, 515 (census `hold`); 400 … (local model)"),
+# a block the board says to read as those rows' current state; the census read the row alone and named it "enqueue"
+# (CC1's live run, next: row 400). The newest EOS status block (the board is newest-first) and its "**Hold" bullet(s)
+# win over the row's own State: a row they name is "hold", whatever class it would have had. The block is the "###"
+# heading; the "## v0-N" version note above it names the block too and is not it.
+_EOS_BLOCK = re.compile(r"^#{3,4} .*\bEOS status block\b")
+_NEXT_SECTION = re.compile(r"^#{1,3} ")
+_HOLD_BULLET = re.compile(r"^\s*[-*]\s*\*\*Hold\b", re.IGNORECASE)
+_ROW_NUM = re.compile(r"(?<![\w.-])(\d{3,5})(?![\w.-])")
+
+
+def board_holds(lines: list) -> set:
+    """Row numbers on the "**Hold" bullet(s) of the newest (first) EOS status block; empty when there is none."""
+    out: set = set()
+    start = next((i for i, l in enumerate(lines) if _EOS_BLOCK.match(l)), None)
+    if start is None:
+        return out
+    for l in lines[start + 1:]:
+        if _NEXT_SECTION.match(l):
+            break
+        if _HOLD_BULLET.match(l):
+            out.update(int(n) for n in _ROW_NUM.findall(l))
+    return out
 
 
 def _rank(tier: Optional[str]) -> int:
@@ -146,6 +172,7 @@ def census(lines: list, qdir: Path, repo: Optional[str] = None, tier: Optional[s
                 st = c[kanban_row.STATE_COL - 1]
                 word = (re.findall(r"[A-Za-z]+", st) or ["?"])[0]
                 authored.setdefault(n, []).append(f"{num} {word}")
+    held_by_block = board_holds(lines)
     out = []
     for num, c in rows:
         if int(num) < from_row:
@@ -169,6 +196,8 @@ def census(lines: list, qdir: Path, repo: Optional[str] = None, tier: Optional[s
             rec["cls"] = "hold" if held else ("authored" if rec["by"] else "author")
         else:
             continue
+        if int(num) in held_by_block and rec["cls"] != "hold":
+            rec["was"], rec["cls"] = rec["cls"], "hold"
         if repo and rec["repo"] != repo:
             continue
         if tier and rec["tier"] != tier:
@@ -189,6 +218,8 @@ def _line(r: dict) -> str:
     extra = f" — brief {r['brief']}" if r["brief"] else ""
     if r["by"]:
         extra += f" — by row(s) {', '.join(r['by'])}"
+    if r.get("was"):
+        extra += f" — held by the EOS block (was {r['was']})"
     if r.get("sha"):
         extra += (f" — merged `{r['sha'][:8]}`: python3 scripts/kanban_write.py close --by \"<who>\" --row {r['row']} "
                   f"--sha {r['sha']} --route {Path(r['brief']).stem}")
