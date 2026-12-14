@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+# filename: scripts/finish_route.py
+"""[ROUTE-FINISHER-IN-REPO-1] dream DR-2026-12-14-2 (George 2026-12-14 08:18 ET "4 approve"): the one route finisher.
+
+Why: brief_autofill.py and `prefire --draft` exist, but every session wrote its own finisher (gen/finish.py,
+finish_pin.py, te*/finish.py, gw/finish.py, laneB/*/finish.py + enq.sh) and none called both, so the same paperwork
+reds came back on the first prefire try: TZ1 the A2 floor, SS1R a stacked base named by its patch path, HRD1R PIN
+files new on main + DRYWHEN, APD1 SCANLIT — each met only after the rows were minted READY.
+
+  python3 scripts/finish_route.py <route.json> [--dry] [--no-legs] [--rows N,N,…]
+
+Steps, in this order; the first red stops the run with one '✗ step <n> <name>: …' line and exit 1:
+  1 legs      each spec leg runs (`bash -c`, cwd, its own log under <work>/legs/); a leg with "expect": "fail" (the RED
+              leg) needs a non-zero exit, every other leg exit 0. --no-legs skips them (said).
+  2 autofill  scripts/brief_autofill.py --write on the work copy (the draft with dummy row numbers), --ran / --leg /
+              --result from the spec. Red: a TO REVIEW line, a ✗ line that is not prefire's, or exit 2. Its prefire
+              lines are judged in step 4.
+  3 pin       a PIN refresh against LIVE main at mint time: the target repo's merge target is read; the patch (on the
+              spec's `base_patches`) must `git apply --check` on a git archive of it; autofill runs again, so the PIN
+              judge greps live main; a hit new since step 2 is run by the spec's `pin_leg` ({FILES}) and written, else red.
+  4 draft     the brief may name no `~/_eos/….patch` but its own: a stacked base is written `## Depends-on: <stem>`,
+              never as a path (the spec's `depends_on` stems are written on that line; checked before step 2's
+              autofill too — prefire reads every named patch as the route's); then `prefire.py --draft`
+              (DRAFT-CHECK-1) on the work copy must exit 0.
+  5 mint      scripts/kanban_write.py mint (lock-held) with the spec's row files. First a quiet window: no enqueue
+              (state/queue-enqueued.json) and no fire (queue_daemon.py status) within 60 s; when one lands while
+              steps 3–4 run, they run again. A lock not taken (exit 2) is retried, never forced.
+  6 wait      the enqueue waits until >= 60 s after the newest Kanban bump — this mint or anyone's (the newest
+              SCP_Kanban_v0-N.md mtime), rule #10; the finisher enforces the gap itself.
+  7 enqueue   the filled brief is written to `briefs_dir`; `prefire.py --enqueue`; exit 0 => `queue_daemon.py enqueue`.
+--dry: steps 1–4 on the work copy; 5–7 are printed as "would …"; nothing is minted, written to briefs_dir or enqueued.
+--rows N,…: the rows are already minted (a re-run after a step-7 red); step 5 is skipped, said.
+
+Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
+base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
+pin_leg {cmd, cwd}, repo_dir + merge_target (default: the brief's #!queue repo in config/repos.yaml), orch_dir,
+kanban_dir, min_gap_s (never below 60), max_wait_s. Placeholders in the draft and the row files: {ROW1}…, {SHA},
+{SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry clean), 1 a red, 2 usage.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+GAP_MIN_S = 60                      # rule #10: never bump within ±60 s of an enqueue or fire
+DUMMY_BASE = 99990                  # draft rows {ROWn} -> 99990+n until the mint
+_PLACE = re.compile(r"\{(ROW\d+|SHA8?|BASE7|LEG:[\w.-]+)\}")
+_PATCH_PATH = re.compile(r"(?:~|/home/[^/\s`'\"]+)/_eos/[^\s`'\"()|]+?\.patch\b")
+_DEPENDS = re.compile(r"^##[ \t]*Depends-on:[ \t]*(.*?)[ \t]*$", re.MULTILINE)
+_REPO_LINE = re.compile(r"^##[ \t]*Repo:.*$", re.MULTILINE)
+_MINTED = re.compile(r"row\(s\) ([\d, ]+) minted")
+_SUMMARY = re.compile(r"\d+ (passed|failed)|\berror|Tests? +\d+|rc[ =]\d")
+_ANSI = re.compile(r"\x1b\[[0-9;]*m")
+HEADER_CHARS = 6000                 # prefire reads header lines in the first 6000 characters
+
+
+class Red(Exception):
+    """A step failed: the run stops here."""
+
+    def __init__(self, step: str, words: str):
+        super().__init__("✗ step %s: %s" % (step, words))
+
+
+class Env:
+    """The outside world. Tests replace it with a fake; nothing here is called at import."""
+
+    def run(self, kind: str, argv: list, cwd=None, timeout=None, log: Optional[Path] = None) -> tuple:
+        try:
+            p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+            out, rc = (p.stdout or "") + (p.stderr or ""), p.returncode
+        except subprocess.TimeoutExpired as e:
+            out, rc = "timed out after %ss: %s" % (timeout, e), 124
+        if log:
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(out, encoding="utf-8")
+        return rc, out
+
+    def now(self) -> float:
+        return time.time()
+
+    def sleep(self, s: float) -> None:
+        time.sleep(s)
+
+    def status(self, orch: Path) -> dict:
+        rc, out = self.run("status", [sys.executable, str(orch / "queue_daemon.py"), "status"], cwd=str(orch))
+        try:
+            return json.loads(out[out.index("{"):])
+        except ValueError:
+            return {}
+
+    def enqueued(self, orch: Path) -> dict:
+        try:
+            return json.loads((orch / "state" / "queue-enqueued.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+
+    def is_file(self, path: str) -> bool:
+        return os.path.isfile(path)
+
+    def newest_bump(self, kdir: Path) -> float:
+        times = [p.stat().st_mtime for p in kdir.glob("SCP_Kanban_v0-*.md")]
+        return max(times) if times else 0.0
+
+
+def _epoch(iso) -> float:
+    try:
+        return datetime.fromisoformat(str(iso)).timestamp()
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def last_activity(env: Env, orch: Path) -> tuple:
+    """(newest enqueue epoch, newest fire epoch): state/queue-enqueued.json (QUEUE-WAIT-RECORD-1) and the status
+    file's current / side batch started_at. A queue file's mtime is never used (copy2 keeps the author's time)."""
+    enq = max([_epoch(v) for v in env.enqueued(orch).values()] or [0.0])
+    st = env.status(orch)
+    fire = max([_epoch((st.get(k) or {}).get("started_at")) for k in ("current_batch", "side_batch")] or [0.0])
+    return enq, fire
+
+
+def quiet_left(env: Env, orch: Path, gap: float) -> float:
+    """Seconds until no enqueue and no fire lies within `gap` s; 0 when quiet now."""
+    enq, fire = last_activity(env, orch)
+    return max(0.0, enq + gap - env.now(), fire + gap - env.now())
+
+
+def wait_for(env: Env, step: str, left, max_wait: float, what: str) -> None:
+    """Sleep until left() is 0, re-read each time; Red after max_wait."""
+    start = env.now()
+    while True:
+        s = left()
+        if s <= 0:
+            return
+        if env.now() - start + s > max_wait:
+            raise Red(step, "%s not reached within %d s — nothing minted or enqueued" % (what, max_wait))
+        env.sleep(min(s, 15.0) if s > 1 else s)
+
+
+def load_spec(path: Path) -> dict:
+    spec = json.loads(path.read_text(encoding="utf-8"))
+    need = [k for k in ("brief", "draft", "rows", "patch", "briefs_dir", "by") if not spec.get(k)]
+    if need:
+        raise ValueError("spec %s lacks %s" % (path, ", ".join(need)))
+    for k in ("draft", "patch", "briefs_dir", "work", "ran", "repo_dir", "orch_dir", "kanban_dir"):
+        if spec.get(k):
+            spec[k] = os.path.expanduser(spec[k])
+    spec["rows"] = [os.path.expanduser(r) for r in spec["rows"]]
+    spec["base_patches"] = [os.path.expanduser(p) for p in spec.get("base_patches") or []]
+    spec["depends_on"] = list(spec.get("depends_on") or [])
+    spec.setdefault("work", str(Path(spec["draft"]).parent / "finish"))
+    spec.setdefault("ran_leg", "pinset")
+    spec.setdefault("merge_target", "main")
+    spec["min_gap_s"] = max(GAP_MIN_S, int(spec.get("min_gap_s") or GAP_MIN_S))
+    spec.setdefault("max_wait_s", 1800)
+    return spec
+
+
+def leg_summary(log: Path) -> str:
+    """The last line of a leg log that reads like a result (pytest / vitest counts, rc), ANSI stripped."""
+    try:
+        lines = _ANSI.sub("", log.read_text(encoding="utf-8", errors="replace")).splitlines()
+    except OSError:
+        return ""
+    hits = [l.strip().strip("=").strip() for l in lines if _SUMMARY.search(l)]
+    return hits[-1] if hits else ""
+
+
+def fill(text: str, values: dict) -> str:
+    return _PLACE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
+
+
+def placeholders_left(text: str) -> list:
+    return sorted(set(m.group(0) for m in _PLACE.finditer(text)))
+
+
+def with_depends(text: str, stems: list) -> str:
+    """The brief with every stem on its one '## Depends-on:' line (added after '## Repo:' when it has none)."""
+    if not stems:
+        return text
+    m = _DEPENDS.search(text)
+    if m:
+        have = [s.strip() for s in m.group(1).split(",") if s.strip()]
+        add = [s for s in stems if s not in have and s.split("@")[0] not in [h.split("@")[0] for h in have]]
+        if not add:
+            return text
+        line = "## Depends-on: " + ", ".join(have + add)
+        return text[:m.start()] + line + text[m.end():]
+    line = "## Depends-on: " + ", ".join(stems)
+    r = _REPO_LINE.search(text)
+    at = r.end() if r else (text.find("\n") if "\n" in text else len(text))
+    return text[:at] + "\n" + line + text[at:]
+
+
+def other_patch_paths(text: str, own: str, is_file=os.path.isfile) -> list:
+    """Every `~/_eos/….patch` (or /home/<u>/_eos/….patch) the brief names that is not its own patch and is a file —
+    prefire reads only the readable ones (`_pin_patch_texts`), so a path in prose that names no file is left."""
+    own_n = os.path.realpath(os.path.expanduser(own))
+    seen = []
+    for m in _PATCH_PATH.finditer(text):
+        p = m.group(0)
+        if os.path.realpath(os.path.expanduser(p)) != own_n and p not in seen and is_file(os.path.expanduser(p)):
+            seen.append(p)
+    return seen
+
+
+def stems_naming(path: str, dirs: list, skip: str) -> list:
+    """Stems of briefs in `dirs` (not handbacks, not `skip`) whose text names `path` — the stacked base's stem."""
+    want = {path, os.path.expanduser(path), path.replace(os.path.expanduser("~"), "~")}
+    out = []
+    for d in dirs:
+        for f in sorted(Path(d).glob("*.md")) if Path(d).is_dir() else []:
+            if f.name == skip or f.name.endswith(".handback.md"):
+                continue
+            try:
+                t = f.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(w in t for w in want) and f.stem not in out:
+                out.append(f.stem)
+    return out
+
+
+APPLY_CHECK = r'''set -e
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+git -C "$1" archive "$2" | tar -x -C "$T"
+cd "$T"; git init -q; shift 2
+last=$1; shift
+for p in "$@"; do git apply "$p"; done
+git apply --check "$last"
+'''
+
+
+class Finisher:
+    def __init__(self, spec: dict, env: Env, dry: bool = False, no_legs: bool = False, rows: Optional[list] = None,
+                 say=print):
+        self.s, self.env, self.dry, self.no_legs, self.given_rows, self.say = spec, env, dry, no_legs, rows, say
+        self.orch = Path(spec.get("orch_dir") or ROOT)
+        self.work = Path(spec["work"])
+        self.copy = self.work / "pf" / spec["brief"]           # the work copy, under the enqueue name
+        self.ran = self.work / "ran.txt"
+        self.values: dict = {}
+        self.main_sha = ""
+
+    # -- helpers ---------------------------------------------------------------------------------------------------
+    def py(self, kind: str, script: str, *args, log: Optional[str] = None) -> tuple:
+        return self.env.run(kind, [sys.executable, str(self.orch / script), *args], cwd=str(self.orch),
+                            log=(self.work / log) if log else None)
+
+    def target(self) -> tuple:
+        """(repo dir, merge target) of the brief's target repo."""
+        if self.s.get("repo_dir"):
+            return Path(self.s["repo_dir"]), self.s["merge_target"]
+        sys.path.insert(0, str(self.orch))
+        import prefire  # noqa: E402 — the repo's own reading of '#!queue repo=' and config/repos.yaml
+        q = prefire.queue_repo(prefire.queue_header(self.copy).get("repo"))
+        if q is None:
+            raise Red("3 pin", "the brief's #!queue repo is not in config/repos.yaml; give repo_dir in the spec")
+        return Path(q.path), q.merge_target
+
+    def kdir(self) -> Path:
+        if self.s.get("kanban_dir"):
+            return Path(self.s["kanban_dir"])
+        sys.path.insert(0, str(self.orch / "scripts"))
+        import kanban_write  # noqa: E402
+        return kanban_write.kanban_dir(self.orch / "config" / "repos.yaml")
+
+    def dummies(self) -> dict:
+        return {"ROW%d" % i: str(DUMMY_BASE + i) for i in range(1, len(self.s["rows"]) + 1)}
+
+    # -- steps -----------------------------------------------------------------------------------------------------
+    def step_legs(self) -> None:
+        legs = self.s.get("legs") or []
+        if self.no_legs or not legs:
+            self.say("· step 1 legs: skipped (%s), said" % ("--no-legs" if self.no_legs else "the spec names no leg"))
+        for leg in [] if self.no_legs else legs:
+            log = self.work / "legs" / ("%s.log" % leg["name"])
+            rc, out = self.env.run("leg", ["bash", "-c", leg["cmd"]], cwd=leg.get("cwd"),
+                                   timeout=leg.get("timeout_s", 3600), log=log)
+            want_fail = leg.get("expect", "pass") == "fail"
+            summary = leg_summary(log) or (out.strip().splitlines() or [""])[-1][:200]
+            if (rc == 0) == want_fail:
+                raise Red("1 legs", "leg %s exit %d, expected %s — %s (log %s)"
+                          % (leg["name"], rc, "non-zero (the RED leg)" if want_fail else "0", summary, log))
+            self.say("· step 1 legs: %s exit %d ok — %s" % (leg["name"], rc, summary))
+        for leg in legs:
+            self.values["LEG:%s" % leg["name"]] = leg_summary(self.work / "legs" / ("%s.log" % leg["name"]))
+
+    def prepare(self) -> None:
+        """The work copy: the draft (Depends-on written) with dummy rows and the patch sha filled in."""
+        text = Path(self.s["draft"]).read_text(encoding="utf-8")
+        for v in self.dummies().values():
+            if re.search(r"(?<!\d)%s(?!\d)" % v, text):
+                raise Red("2 autofill", "the draft already holds %s (a dummy row number); rename it" % v)
+        sha = self.env.run("sha", ["sha256sum", self.s["patch"]])[1].split()[:1]
+        if not sha or len(sha[0]) != 64:
+            raise Red("2 autofill", "patch %s unreadable (sha256sum)" % self.s["patch"])
+        self.values.update({"SHA": sha[0], "SHA8": sha[0][:8]})
+        if self.s.get("base"):                                  # the sha the legs ran at; else live main (step 3)
+            self.values["BASE7"] = str(self.s["base"])[:7]
+        self.values.update(self.dummies())
+        text = with_depends(fill(text, self.values), self.s["depends_on"])
+        self.copy.parent.mkdir(parents=True, exist_ok=True)
+        self.copy.write_text(text, encoding="utf-8")
+        ran = Path(self.s["ran"]).read_text(encoding="utf-8").split() if self.s.get("ran") else []
+        self.ran.write_text("\n".join(ran) + "\n", encoding="utf-8")
+
+    def autofill(self, step: str) -> list:
+        """brief_autofill --write on the work copy; Red on rc 2 or a non-prefire ✗; returns its TO REVIEW files."""
+        result = self.s.get("ran_result") or self.values.get("LEG:%s" % self.s["ran_leg"]) or "passed"
+        rc, out = self.py("autofill", "scripts/brief_autofill.py", str(self.copy), "--write", "--ran", str(self.ran),
+                          "--leg", self.s["ran_leg"], "--result", result, log="autofill.out")
+        if rc == 2:
+            raise Red(step, "brief_autofill exit 2 — %s" % out.strip()[-200:])
+        other = [l for l in out.splitlines() if l.startswith("✗ ") and not l.startswith("✗ prefire:")]
+        if other:
+            raise Red(step, "brief_autofill: %s" % " | ".join(other)[:400])
+        for l in out.splitlines():
+            if l.startswith("· ") and not l.startswith("· DRAFT") and "prefire" not in l:
+                self.say("  %s" % l)
+        return [l.split(" — ")[0][len("TO REVIEW: "):] for l in out.splitlines() if l.startswith("TO REVIEW: ")]
+
+    def step_autofill(self) -> None:
+        self.prepare()
+        self.stacked_check("2 autofill")
+        review = self.autofill("2 autofill")
+        if review and not self.s.get("pin_leg"):
+            raise Red("2 autofill", "%d PIN hit(s) no leg ran: %s — run them unedited on the patched tree and add them "
+                      "to `ran`, grant them, or give the spec a pin_leg; never written for you"
+                      % (len(review), ", ".join(review[:6])))
+        self.say("· step 2 autofill: ok%s" % (" — %d hit(s) left for step 3's pin_leg" % len(review) if review else ""))
+
+    def step_pin(self) -> None:
+        repo, ref = self.target()
+        rc, sha = self.env.run("git", ["git", "-C", str(repo), "rev-parse", ref])
+        if rc != 0:
+            raise Red("3 pin", "cannot read %s of %s (%s)" % (ref, repo, sha.strip()[:120]))
+        self.main_sha = sha.strip()
+        if "BASE7" not in self.values:
+            self.values["BASE7"] = self.main_sha[:7]
+            self.copy.write_text(fill(self.copy.read_text(encoding="utf-8"), self.values), encoding="utf-8")
+        rc, out = self.env.run("apply-check", ["bash", "-c", APPLY_CHECK, "apply-check", str(repo), ref,
+                                               self.s["patch"], *self.s["base_patches"]])
+        if rc != 0:
+            raise Red("3 pin", "the patch does not apply at live %s %s%s — %s (re-cut on live main)"
+                      % (ref, self.main_sha[:8], " + %d base patch(es)" % len(self.s["base_patches"])
+                         if self.s["base_patches"] else "", out.strip()[-200:]))
+        review = self.autofill("3 pin")
+        if review:
+            leg = self.s.get("pin_leg")
+            if not leg:
+                raise Red("3 pin", "%d PIN hit(s) at live %s %s no leg ran: %s — run them unedited on live main + the "
+                          "patch and add them to `ran`, or give the spec a pin_leg" % (len(review), ref,
+                                                                                       self.main_sha[:8],
+                                                                                       ", ".join(review[:6])))
+            log = self.work / "legs" / "pin_leg.log"
+            rc, out = self.env.run("pin-leg", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(review))],
+                                   cwd=leg.get("cwd"), timeout=leg.get("timeout_s", 3600), log=log)
+            if rc != 0:
+                raise Red("3 pin", "pin_leg exit %d on %s — %s (log %s)" % (rc, ", ".join(review[:6]),
+                                                                            leg_summary(log), log))
+            with self.ran.open("a", encoding="utf-8") as f:
+                f.write("\n".join(review) + "\n")
+            self.s["ran_result"] = leg_summary(log) or "passed"
+            left = self.autofill("3 pin")
+            if left:
+                raise Red("3 pin", "PIN hit(s) still unnamed after the pin_leg: %s" % ", ".join(left[:6]))
+            self.say("· step 3 pin: pin_leg ran %d new hit(s) — %s" % (len(review), leg_summary(log)))
+        self.say("· step 3 pin: ok at live %s (patch applies; PIN refreshed)"
+                 % (ref if self.main_sha.startswith(ref) else "%s %s" % (ref, self.main_sha[:8])))
+
+    def stacked_check(self, step: str) -> None:
+        """A stacked base is `## Depends-on: <stem>`, never its patch path: prefire reads every named patch as this
+        route's, so the check runs before autofill's PIN judge too (SS1R 12-13 22:30: PIN ×4 + QOVL)."""
+        others = other_patch_paths(self.copy.read_text(encoding="utf-8"), self.s["patch"], self.env.is_file)
+        if others:
+            dirs = [self.orch / "queue", self.orch / "queue" / "done", Path(self.s["briefs_dir"])]
+            named = ["%s (%s)" % (p, ", ".join(stems_naming(p, dirs, self.s["brief"])) or "no queued brief names it")
+                     for p in others]
+            raise Red(step, "the brief names another route's patch by path: %s — a stacked base is written "
+                      "`## Depends-on: <stem>` (spec depends_on; spec base_patches for the apply check), never as a "
+                      "path; prefire reads every named patch as this route's" % "; ".join(named))
+
+    def step_draft(self) -> None:
+        self.stacked_check("4 draft")
+        text = self.copy.read_text(encoding="utf-8")
+        m = _DEPENDS.search(text)
+        if m and m.start() > HEADER_CHARS:
+            raise Red("4 draft", "the '## Depends-on:' line starts at char %d, past prefire's %d header characters"
+                      % (m.start(), HEADER_CHARS))
+        rc, out = self.py("draft", "prefire.py", "--draft", str(self.copy), log="draft.out")
+        head = (out.strip().splitlines() or [""])[0]
+        if rc != 0:
+            probs = [l.strip()[2:] for l in out.splitlines() if l.strip().startswith("• ")]
+            raise Red("4 draft", "%s — %s" % (head[:200], " | ".join(p[:160] for p in probs[:6])))
+        self.say("· step 4 draft: %s" % head[:200])
+
+    def quiet_mint_ready(self) -> None:
+        """Quiet window, then steps 3-4 at mint time; again when an enqueue / fire landed while they ran."""
+        gap, mx = self.s["min_gap_s"], self.s["max_wait_s"]
+        for _ in range(3):
+            wait_for(self.env, "5 mint", lambda: quiet_left(self.env, self.orch, gap), mx,
+                     "a quiet window (no enqueue / fire within %d s)" % gap)
+            self.step_pin()
+            self.step_draft()
+            if quiet_left(self.env, self.orch, gap) <= 0:
+                return
+            self.say("· step 5 mint: an enqueue / fire landed while steps 3–4 ran — again")
+        raise Red("5 mint", "no quiet window held through steps 3–4 three times — nothing minted")
+
+    def row_files(self) -> list:
+        """The spec's row files with the placeholders filled, under <work>/rows/; none left."""
+        out = []
+        for i, r in enumerate(self.s["rows"], 1):
+            t = fill(Path(r).read_text(encoding="utf-8"), {k: v for k, v in self.values.items()
+                                                           if not k.startswith("ROW")})
+            left = placeholders_left(t)
+            if left:
+                raise Red("5 mint", "row file %s keeps %s" % (r, ", ".join(left)))
+            p = self.work / "rows" / ("row-%d.txt" % i)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(t, encoding="utf-8")
+            out.append(p)
+        return out
+
+    def step_mint(self) -> list:
+        files = self.row_files()
+        if self.given_rows:
+            if len(self.given_rows) != len(files):
+                raise Red("5 mint", "--rows names %d row(s), the spec %d" % (len(self.given_rows), len(files)))
+            self.say("· step 5 mint: skipped — rows %s already minted (--rows), said" % ", ".join(self.given_rows))
+            return list(self.given_rows)
+        argv = ["mint", "--by", self.s["by"], "--lock-wait", "120"]
+        for f in files:
+            argv += ["--row-file", str(f)]
+        for attempt in range(1, 6):
+            rc, out = self.py("mint", "scripts/kanban_write.py", *argv, log="mint.out")
+            if rc != 2:
+                break
+            self.say("· step 5 mint: kanban_write exit 2 (lock busy or board unreadable; nothing written) — retry %d "
+                     "of 5 in 30 s, never forced" % attempt)
+            self.env.sleep(30)
+        got = _MINTED.search(out)
+        nums = [n.strip() for n in got.group(1).split(",") if n.strip()] if got else []
+        if rc != 0 or len(nums) != len(files):
+            raise Red("5 mint", "kanban_write exit %d — %s" % (rc, out.strip()[-300:]))
+        self.minted_at = self.env.now()
+        self.say("· step 5 mint: rows %s minted READY at %s" % (", ".join(nums),
+                                                                  time.strftime("%H:%M:%S",
+                                                                                time.localtime(self.minted_at))))
+        return nums
+
+    def final_text(self, nums: list) -> str:
+        text = self.copy.read_text(encoding="utf-8")
+        for i, n in enumerate(nums, 1):
+            text = re.sub(r"(?<!\d)%d(?!\d)" % (DUMMY_BASE + i), n, text)
+        left = placeholders_left(text) + [str(DUMMY_BASE + i) for i in range(1, len(nums) + 1)
+                                          if re.search(r"(?<!\d)%d(?!\d)" % (DUMMY_BASE + i), text)]
+        if left:
+            raise Red("7 enqueue", "the brief keeps %s after the mint — not enqueued" % ", ".join(left))
+        return text
+
+    def step_wait(self) -> None:
+        gap, kdir = self.s["min_gap_s"], self.kdir()
+        floor = getattr(self, "minted_at", 0.0)
+        wait_for(self.env, "6 wait", lambda: max(0.0, max(floor, self.env.newest_bump(kdir)) + gap - self.env.now()),
+                 self.s["max_wait_s"], "%d s after the newest Kanban bump" % gap)
+        self.say("· step 6 wait: >= %d s since the newest Kanban bump (rule #10)" % gap)
+
+    def step_enqueue(self, nums: list) -> None:
+        text = self.final_text(nums)
+        dest = Path(self.s["briefs_dir"]) / self.s["brief"]
+        if dest.exists() and dest.read_text(encoding="utf-8") != text:
+            raise Red("7 enqueue", "%s exists with other text — a re-cut gets its own name" % dest)
+        dest.write_text(text, encoding="utf-8")
+        rc, out = self.py("prefire-enqueue", "prefire.py", "--enqueue", str(dest), log="prefire.out")
+        if rc != 0:
+            bad = [l.strip()[2:] for l in out.splitlines() if l.strip().startswith("• ")]
+            raise Red("7 enqueue", "prefire --enqueue exit %d — %s (rows %s stay READY; fix, then re-run with --rows "
+                      "%s)" % (rc, " | ".join(b[:160] for b in bad[:6]), ", ".join(nums), ",".join(nums)))
+        rc, out = self.py("enqueue", "queue_daemon.py", "enqueue", str(dest), log="enqueue.out")
+        if rc != 0:
+            raise Red("7 enqueue", "queue_daemon enqueue exit %d — %s" % (rc, out.strip()[-200:]))
+        self.say("· step 7 enqueue: prefire --enqueue exit 0; enqueued %s (rows %s)" % (dest.name, ", ".join(nums)))
+
+    def run(self) -> int:
+        self.work.mkdir(parents=True, exist_ok=True)
+        try:
+            self.step_legs()
+            self.step_autofill()
+            if self.dry:
+                self.step_pin()
+                self.step_draft()
+                files = self.row_files()
+                self.say("DRY: would mint %d row(s) (%s), wait >= %d s after the newest Kanban bump, write %s, run "
+                         "prefire --enqueue and enqueue — nothing minted, written or enqueued"
+                         % (len(files), ", ".join(str(f) for f in files), self.s["min_gap_s"],
+                            Path(self.s["briefs_dir"]) / self.s["brief"]))
+                return 0
+            self.quiet_mint_ready()
+            nums = self.step_mint()
+            self.step_wait()
+            self.step_enqueue(nums)
+        except Red as e:
+            self.say(str(e))
+            return 1
+        self.say("FINISHED: %s" % self.s["brief"])
+        return 0
+
+
+def main(argv=None, env: Optional[Env] = None) -> int:
+    ap = argparse.ArgumentParser(prog="finish_route.py")
+    ap.add_argument("spec")
+    ap.add_argument("--dry", action="store_true", help="steps 1-4 only; nothing minted, written to briefs/ or enqueued")
+    ap.add_argument("--no-legs", action="store_true", help="skip step 1 (the legs ran already), said")
+    ap.add_argument("--rows", help="rows already minted, comma-separated (a re-run after a step-7 red)")
+    try:
+        a = ap.parse_args(argv)
+        spec = load_spec(Path(a.spec).expanduser())
+    except SystemExit:
+        return 2
+    except (OSError, ValueError) as e:
+        print("✗ spec: %s" % e)
+        return 2
+    rows = [r.strip() for r in a.rows.split(",") if r.strip()] if a.rows else None
+    return Finisher(spec, env or Env(), dry=a.dry, no_legs=a.no_legs, rows=rows).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
