@@ -2341,6 +2341,140 @@ def queue_order_key(filepath) -> tuple[int, str]:
     return queue_tier(filepath)[0], Path(filepath).name
 
 
+# ── STEMCLASS [QUEUE-STEM-CLASS-1] dream DR-2026-12-14-3 (L-765 broken again; RA-3) ────────────────────────────────
+# The queue fires by (tier rank, file name) and a brief without `tier=` takes its rank from its stem's leading zeros
+# (STEM_ZERO_RANK), so a wrong count of zeros reorders the queue silently: 12-13 `0000hb24-…` (a clinical harness
+# bundle at 4 zeros) sorted ahead of `000vm1-…` (S, 3 zeros), which waited 17:0x → 19:32 ("queue sort-order starvation
+# (Gemma's 4-zero mistake)"). config/repos.yaml `stem_classes` maps each class of brief, as the queue uses them, to its
+# zero prefix: {<class>: {zeros: "<0…>" or [..] (the first is the one printed), repos: [..], tiers?: [..] (a `tier=` on
+# the `#!queue` header that names the class), default?: true (the repo's class when nothing else is said), what?: ".."}}.
+# At --enqueue a brief's class is its `class=<C>` header, else the class its `tier=` names, else the class its zeros
+# match among its repo's classes. [QUEUE-STEM-CLASS-1] A stem whose zeros fit no class of its repo, or not the declared
+# class, is refused and the correct stem printed. [QUEUE-STEM-CLASS-NOTE-1] A stem matched only to a non-default class
+# by its zeros (6 zeros on clinical-mp: L / HRT or a Dr K fix) passes with one ⚠ note: say `class=` on the header.
+# [QUEUE-STEM-CLASS-CENSUS-1] `python3 prefire.py --stems [<dir> …]` prints the verdict for every brief in the dirs
+# (default queue/ and queue/done/), read-only. A repo with no class is not judged (said). A malformed table fails closed.
+# PREFIRE_STEM_CLASS=off skips it, said on every enqueue.
+STEMCLASS_ENV, STEMCLASS_RULE, STEMCLASS_KEY = "PREFIRE_STEM_CLASS", "QUEUE-STEM-CLASS", "stem_classes"
+STEMCLASS_RULING = ('dream DR-2026-12-14-3 (L-765; 12-13 0000hb24 before 000vm1, 2.5 h); RA-3 (George 2026-11-28 '
+                    '10:13 ET "yes on ra 1-8")')
+_STEM_ZEROS = re.compile(r'^0+$')
+
+
+def stem_class_off() -> bool:
+    return os.environ.get(STEMCLASS_ENV, "").strip().lower() == "off"
+
+
+def stem_class_table(raw=None) -> tuple[Optional[dict], Optional[str]]:
+    """(classes, error): {name: {zeros: [..], repos: [..], tiers: [..], default: bool, what: str}} from repos.yaml
+    `stem_classes` (or `raw`); (None, None) when absent; (None, why) when malformed."""
+    raw = _config_value(STEMCLASS_KEY) if raw is None else raw
+    if raw is None:
+        return None, None
+    if not (isinstance(raw, dict) and raw):
+        return None, "%s is not a mapping of classes (%r)" % (STEMCLASS_KEY, raw)
+    out = {}
+    for name, c in raw.items():
+        if not (isinstance(name, str) and name.strip() and isinstance(c, dict)):
+            return None, "class %r is not {zeros, repos}" % (name,)
+        zeros = c.get("zeros")
+        zeros = [zeros] if isinstance(zeros, str) else zeros
+        repos, tiers = c.get("repos"), c.get("tiers") or []
+        if not (isinstance(zeros, list) and zeros and all(isinstance(z, str) and _STEM_ZEROS.match(z) for z in zeros)
+                and isinstance(repos, list) and repos and all(isinstance(r, str) and r for r in repos)
+                and isinstance(tiers, list) and all(isinstance(t, str) and t for t in tiers)
+                and isinstance(c.get("default", False), bool)):
+            return None, "class %r is not {zeros: \"0…\" or [..], repos: [..], tiers?: [..], default?: bool}" % name
+        out[name] = {"zeros": zeros, "repos": repos, "tiers": [t.upper() for t in tiers],
+                     "default": c.get("default", False), "what": str(c.get("what") or name)}
+    for repo in {r for c in out.values() for r in c["repos"]}:
+        if sum(1 for c in out.values() if repo in c["repos"] and c["default"]) > 1:
+            return None, "repo %s has more than one default class" % repo
+    return out, None
+
+
+def stem_class_verdict(name: str, header: dict, classes: dict) -> tuple[str, str]:
+    """(verdict, line) for a brief file name and its `#!queue` header: verdict ok | note | refuse | skip."""
+    repo = header.get("repo") or ""
+    mine = {n: c for n, c in classes.items() if repo in c["repos"]}
+    if not mine:
+        return "skip", "— not judged: no stem class for repo %s" % (repo or "(none)")
+    body = name.lstrip("0")
+    zeros = name[:len(name) - len(body)]
+    default = next((n for n, c in mine.items() if c["default"]), None)
+
+    def stem(n: str) -> str:
+        return mine[n]["zeros"][0] + body
+
+    def others(skip: str) -> str:
+        alt = ["%s for %s (class=%s)" % (stem(n), c["what"], n) for n, c in mine.items() if n != skip]
+        return ("; or " + "; ".join(alt)) if alt else ""
+    declared = (header.get("class") or "").strip()
+    tier = (header.get("tier") or "").strip().upper()
+    why = None
+    if declared:
+        cls = next((n for n in mine if n.lower() == declared.lower()), None)
+        if cls is None:
+            return "refuse", ("STEMCLASS ❌ %s — `class=%s` on the `#!queue` header is not a stem class of repo %s (%s) "
+                              "(%s)" % (STEMCLASS_RULE, declared, repo, " | ".join(mine), STEMCLASS_RULING))
+        why = "class=%s" % cls
+    elif tier and any(tier in c["tiers"] for c in mine.values()):
+        cls = next(n for n, c in mine.items() if tier in c["tiers"])
+        why = "tier=%s" % tier
+    else:
+        hits = [n for n, c in mine.items() if zeros in c["zeros"]]
+        if not hits:
+            best = default or next(iter(mine))
+            return "refuse", ("STEMCLASS ❌ %s — %s has %d leading zero(s), which no %s stem class uses: the queue would "
+                              "rank it by its zeros (%s) and starve or jump other briefs. Correct stem: %s (%s)%s "
+                              "(%s; PREFIRE_STEM_CLASS=off skips it, said)"
+                              % (STEMCLASS_RULE, name, len(zeros), repo, "stem %d zero(s)" % len(zeros), stem(best),
+                                 mine[best]["what"], others(best), STEMCLASS_RULING))
+        if default in hits:
+            return "ok", "✅ %s — %s is %s (%s, %d zero(s))" % (STEMCLASS_RULE, name, default, mine[default]["what"],
+                                                               len(zeros))
+        cls = " / ".join(hits)
+        return "note", ("STEMCLASS ⚠ %s — %s sorts as %s (%s) by its %d zeros alone; say `class=%s` on the `#!queue` "
+                        "header so the order is declared, or use %s (%s) (QUEUE-STEM-CLASS-NOTE-1)"
+                        % (STEMCLASS_RULE, name, cls, " / ".join(mine[h]["what"] for h in hits), len(zeros),
+                           " or class=".join(hits),
+                           stem(default) if default else "the class's stem", mine[default]["what"] if default else ""))
+    if zeros in mine[cls]["zeros"]:
+        return "ok", "✅ %s — %s is %s (%s; %s, %d zero(s))" % (STEMCLASS_RULE, name, cls, why, mine[cls]["what"],
+                                                               len(zeros))
+    return "refuse", ("STEMCLASS ❌ %s — %s is %s (%s), whose stems carry %s; it has %d zero(s). Correct stem: %s "
+                      "(%s; PREFIRE_STEM_CLASS=off skips it, said)"
+                      % (STEMCLASS_RULE, name, cls, why, " or ".join("%d zeros" % len(z) for z in mine[cls]["zeros"]),
+                         len(zeros), stem(cls), STEMCLASS_RULING))
+
+
+def stem_class_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
+    """STEMCLASS at --enqueue. (problems, said): a refusal line, or a ✅ / ⚠ / not-judged line."""
+    if stem_class_off():
+        return [], None
+    classes, err = stem_class_table()
+    if err:
+        return ["STEMCLASS ❌ %s — repos.yaml %s (fails closed; %s=off skips it, said)"
+                % (STEMCLASS_RULE, err, STEMCLASS_ENV)], None
+    if classes is None:
+        return [], "— not judged: repos.yaml has no %s" % STEMCLASS_KEY
+    verdict, line = stem_class_verdict(Path(filepath).name, queue_header(Path(filepath)), classes)
+    return ([line], None) if verdict == "refuse" else ([], line)
+
+
+def stem_census(dirs: list) -> list[str]:
+    """[QUEUE-STEM-CLASS-CENSUS-1] one verdict line per brief in `dirs` (file-name order), read-only."""
+    classes, err = stem_class_table()
+    if err or classes is None:
+        return ["STEMCLASS — %s" % (err or "repos.yaml has no %s" % STEMCLASS_KEY)]
+    out = []
+    for d in dirs:
+        for f in sorted(Path(d).glob("*.md")):
+            verdict, line = stem_class_verdict(f.name, queue_header(f), classes)
+            out.append("%-6s %s/%s  %s" % (verdict, Path(d).name, f.name, line if verdict != "ok" else ""))
+    return out
+
+
 # [QUEUE-WAIT-1] S7-CORE-83 Lane B (RA-3: only adds a check — notes and lines, never a refusal, a rename or a reorder).
 # 2026-12-13 `000vm1-…` (S tier) was enqueued ~17:0x and fired 19:32: higher-tier stems enqueued after it kept sorting
 # ahead (Lane A log 18:46 "0000hb24 still sorts BEFORE 000vm1"), and nothing said how long it had waited. Priority
@@ -4433,6 +4567,7 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
         failures += selection_replay_judge(filepath)[0]                 # SELECT [ORCH-SELECTION-REPLAY-LITE-1] at enqueue only
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
         failures += queue_overlap_judge(filepath)[0]                    # QOVL [QUEUE-OVERLAP-1] at enqueue only
+        failures += stem_class_judge(filepath)[0]                       # STEMCLASS [QUEUE-STEM-CLASS-1] at enqueue only
 
     return failures
 
@@ -4732,6 +4867,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if enqueue and qovl_off():                                         # [QUEUE-OVERLAP-1]
         print("  ⚠⚠ %s=off — QOVL (%s: a queued brief changing a path this patch changes is named) SKIPPED for %s. "
               "Unset it to turn it back on." % (QOVL_ENV, QOVL_RULE, filepath.name))
+    if enqueue and stem_class_off():                                    # [QUEUE-STEM-CLASS-1]
+        print("  ⚠⚠ %s=off — STEMCLASS (%s: the stem's zeros match its class) SKIPPED for %s. Unset it to turn it "
+              "back on." % (STEMCLASS_ENV, STEMCLASS_RULE, filepath.name))
     if enqueue and os.environ.get(FLOOR_ENV, "").strip().lower() == "off":   # [PREFIRE-SIT-STRING-GREP-1 …]
         print("  ⚠⚠ %s=off — FLOOR (%s: SIT strings, scan literals, mount-read pins) SKIPPED for %s. Unset it to "
               "turn it back on." % (FLOOR_ENV, FLOOR_RULING, filepath.name))
@@ -4796,6 +4934,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
                 print("  QOVL %s" % qovl)
             for line in queue_wait_jump_lines(filepath):                # [QUEUE-WAIT-JUMP-1] a note only
                 print("  %s" % line)
+            stem = stem_class_judge(filepath)[1]                        # [QUEUE-STEM-CLASS-1] ✅ / ⚠ note
+            if stem:
+                print("  %s" % (stem if stem.startswith("STEMCLASS") else "STEMCLASS %s" % stem))
         return True
 
     print("\n%s" % bar)
@@ -4846,6 +4987,14 @@ if __name__ == "__main__":
                 print("  · expected before mint: %s" % line)
             ok = ok and not problems
         raise SystemExit(0 if ok else 1)
+    if sys.argv[1:2] == ["--stems"]:                                    # [QUEUE-STEM-CLASS-CENSUS-1] read-only
+        lines = stem_census([Path(a) for a in sys.argv[2:]] or [QUEUE_DIR, QUEUE_DIR / "done"])
+        for line in lines:
+            print(line)
+        refused = sum(1 for line in lines if line.startswith("refuse"))
+        print("STEMCLASS census: %d brief(s), %d refused, %d note(s)" % (
+            len(lines), refused, sum(1 for line in lines if line.startswith("note"))))
+        raise SystemExit(0)
     if sys.argv[1:2] == ["--queue-overlap"]:                            # [QUEUE-OVERLAP-REPORT-1] read-only
         raise SystemExit(queue_overlap_main(Path(sys.argv[2]) if len(sys.argv) > 2 else None))
     enqueue = "--enqueue" in sys.argv[1:]                               # [A11-QUEUED-ENQUEUE-1]

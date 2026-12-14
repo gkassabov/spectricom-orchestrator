@@ -498,3 +498,17 @@ repos:
     briefs_subdir: briefs
     test_cmd: ". venv/bin/activate && PYTHONPATH=. pytest"
     build_gate_cmd: ". venv/bin/activate && PYTHONPATH=. pytest -q"
+
+# QUEUE-STEM-CLASS-1 (dream DR-2026-12-14-3; L-765; RA-3): each class of brief, as the queue uses them, and its stem's
+# zero prefix (the first is the one prefire prints). Taken from the queue history of 12-12 → 12-14 (queue/done): L / HRT
+# and Dr K fixes 000000… (000000k2, k3, k4r, k6, lv1), ORCH 00000… (Lane B since 00000df2, 12-13 15:18), clinical 00…
+# (Gemma 12-13 19:32: 00hb25, 00mr1-6, 00tz1, 00fd1, 00cl1, 00hb26), Yorsie 00… (00yf2), SAFETY 0000000… (the 7-zero
+# stop-on-failure, D-S7CORE54-74). At --enqueue a stem whose zeros fit no class of its repo (or not its `class=` /
+# `tier=` class) is refused and the correct stem printed. PREFIRE_STEM_CLASS=off skips it.
+stem_classes:
+  SAFETY: {zeros: "0000000", repos: [clinical-mp, orchestrator], tiers: [SAFETY], what: "SAFETY (stops the queue on a red)"}
+  L: {zeros: "000000", repos: [clinical-mp], tiers: [L, HRT], what: "L / HRT"}
+  DRK: {zeros: "000000", repos: [clinical-mp], what: "a Dr K fix (never jumped, E-5 D-S7CORE80-08)"}
+  ORCH: {zeros: "00000", repos: [orchestrator], tiers: [ORCH], default: true, what: "ORCH"}
+  CLINICAL: {zeros: "00", repos: [clinical-mp], default: true, what: "clinical"}
+  YORSIE: {zeros: "00", repos: [yorsie], default: true, what: "Yorsie"}
