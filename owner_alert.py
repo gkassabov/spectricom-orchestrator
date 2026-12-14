@@ -11,7 +11,9 @@ one waits) and one Windows desktop toast (powershell.exe through WSL interop; th
 
   push(kind, text, key=None, orch_dir=None) -> str     one event = one record + one toast; never batched, never raises.
         The same `key` again is not pushed twice (one stop, one alert). Kinds: owner-stop (a pause only George lifts:
-        two product reds, a SAFETY-tier red, executor-auth), refused-resume, executor-auth (the 1412 watch), refire-cap.
+        two product reds, a SAFETY-tier red, executor-auth), refused-resume, executor-auth (the 1412 watch), refire-cap,
+        gemma-step ([CAP-STALL-ALERT-1] a queue held by the consecutive cap: Gemma's step, so the record only — no
+        desktop toast; Gemma's tick reads it with `pending`).
 
   python3 owner_alert.py pending [--json]       Gemma's tick: the alerts not yet acknowledged; exit 1 when any, 0 none
   python3 owner_alert.py ack (ID … | --all) --by <who>   moves each into state/owner-alerts/acked/ (said; exit 0)
@@ -43,7 +45,12 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "refused-resume": "Spectricom: a resume of your stop was refused",
          "executor-auth": "Spectricom: executor login failed",
          "refire-cap": "Spectricom: a third fire needs your go",
+         "gemma-step": "Spectricom: queue held by the consecutive cap (Gemma's step)",
          "test": "Spectricom: owner alert test"}
+# [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
+# George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
+RECORD_ONLY_KINDS = frozenset({"gemma-step"})
+RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
 EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2
 TEXT_MAX = 2000
 _CTRL = re.compile(r"[\x00-\x1f\x7f]+")
@@ -141,7 +148,8 @@ def push(kind: str, text: str, key: Optional[str] = None, orch_dir=None, toast: 
                "text": str(text)[:TEXT_MAX], "key": key, "at": at.isoformat(timespec="seconds"), "pid": os.getpid(),
                "state": "pending", "toast": None, "rule": RULE}
         _write(p, rec)
-        rec["toast"] = (toast or show_toast)(rec["title"], rec["text"])
+        rec["toast"] = (RECORD_ONLY_TOAST if kind in RECORD_ONLY_KINDS
+                        else (toast or show_toast)(rec["title"], rec["text"]))
         _write(p, rec)
         return "owner alert %s (%s) — %s" % (rec["id"], p.parent, rec["toast"])
     except Exception as e:                     # never takes a caller down

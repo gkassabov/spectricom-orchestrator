@@ -348,6 +348,52 @@ def refused_resume_text(reason, at, form: str) -> str:
             f"you lift. It waits for you: {owner_resume_command(str(reason))}")
 
 
+# [CAP-STALL-ALERT-1] S7-CORE-83 Lane B (RA-3: only adds a check). 2026-12-14 01:06:41 Gemma's rule #12 restart
+# started a daemon that loaded consecutive_count 100 from queue-state.json; it paused start:queue-non-empty and the
+# restart script's bare `resume` was refused ("max-consecutive:100 still reached") — the queue sat 01:06 -> 01:25 with
+# two briefs queued and nobody told (~/_eos/s7core83/restart-daemon.out; session log 01:25). S7-CORE-19: 104 sat behind
+# `max-consecutive:10` the same way (ORCH-LANE-1 above). A queue the count holds is a GEMMA step (rule #6: the
+# max-consecutive reset is Gemma's), not George's: one record-only owner alert of kind "gemma-step" (state/owner-alerts/,
+# Gemma's tick: `owner_alert.py pending`; no desktop toast), keyed on the pause, so one stall is one alert. Three
+# moments push it: a start that pauses with the count at the cap (CAP-STALL-START-1), a bare `resume` refused at the
+# cap (CAP-STALL-REFUSED-1), and a max-consecutive: pause at its notice (CAP-STALL-REFUSED-1). `status` line 1 names the
+# cap while it holds a pause of another name (CAP-STALL-STATUS-1). Nothing here resets the count, resumes or fires.
+# Not a "queue empty" alert: it is pushed only for a pause, never for an empty queue. ORCH_CAP_ALERT=off => no push
+# (the lines and the status segment stay).
+CAP_ALERT_VAR = "ORCH_CAP_ALERT"
+
+
+def cap_reset_command() -> str:
+    """[CAP-STALL-ALERT-1] the command that lifts a pause the count holds — Gemma's (rule #6)."""
+    return f"cd {shlex.quote(str(ORCH_DIR))} && python3 queue_daemon.py resume --reset-consecutive"
+
+
+def cap_stall_text(reason, at, count, cap, trigger: str) -> str:
+    """[CAP-STALL-ALERT-1] one alert: the pause, the count against the cap, what happened, the command."""
+    return (f"Queue held since {at or '-'} (pause {reason or '-'}): the consecutive count is {count}, at the cap "
+            f"{cap}, so a bare resume is refused — {trigger}. Gemma's step (rule #6), not George's: "
+            f"{cap_reset_command()}")
+
+
+def cap_stall_push(reason, at, count, cap, trigger: str) -> str:
+    """[CAP-STALL-ALERT-1] push the gemma-step alert once per pause (key: the pause and when it began); never raises."""
+    if "".join(os.environ.get(CAP_ALERT_VAR, "").split()).lower() == "off":
+        return f"cap alert off ({CAP_ALERT_VAR}=off) — not pushed"
+    return owner_push("gemma-step", cap_stall_text(reason, at, count, cap, trigger), key=f"cap-stall:{reason}:{at}")
+
+
+def cap_stall_line(st: dict) -> str:
+    """[CAP-STALL-STATUS-1] the status segment while the count holds a pause whose name does not say so; '' otherwise."""
+    try:
+        count, cap = int(st.get("consecutive_count") or 0), int((st.get("config") or {}).get("max_consecutive"))
+    except (TypeError, ValueError):
+        return ""
+    reason = str(st.get("paused_reason") or "")
+    if st.get("daemon_status") != "paused" or count < cap or reason.startswith("max-consecutive:"):
+        return ""
+    return f"⚠ consecutive {count}/{cap}: a bare resume is refused — Gemma: {cap_reset_command()}"
+
+
 def _write_json_atomic(path, data) -> None:
     """Write JSON so no reader ever sees it half-written: a temp file beside it (per process and thread),
     then os.replace. queue-state.json was written in place, and a reader that caught it mid-write read
@@ -2187,6 +2233,24 @@ class QueueDaemon:
             print(f"[QUEUE] could not write {pause_notice_file()}: {e}")
         self._pending_notice = notice
 
+    def _cap_at_start(self) -> Optional[str]:
+        """[CAP-STALL-START-1] a start whose count (read from queue-state.json) is at the cap: one line, and — when the
+        start paused — the gemma-step alert. None below the cap. Never resets, resumes or fires anything."""
+        cap = self.config.get("max_consecutive")
+        try:
+            at_cap = int(self.consecutive_count) >= int(cap)
+        except (TypeError, ValueError):
+            return None
+        if not at_cap:
+            return None
+        if self.status != "paused":
+            return (f"[QUEUE] ⚠ consecutive count {self.consecutive_count} carried from {QUEUE_STATE.name} is at the cap "
+                    f"{cap}: the loop pauses max-consecutive:{cap} at once — Gemma: {cap_reset_command()}")
+        said = cap_stall_push(self.paused_reason, self.paused_at, self.consecutive_count, cap,
+                              f"the start read count {self.consecutive_count} from {QUEUE_STATE.name}")
+        return (f"[QUEUE] ⚠ consecutive count {self.consecutive_count} carried from {QUEUE_STATE.name} is at the cap "
+                f"{cap}: a bare resume will be refused — Gemma: {cap_reset_command()} · gemma-step alert — {said}")
+
     def _send_pause_notice(self):
         """[ORCH-LANE-1] O2: send the notice _write_pause_notice left, outside the lock — a Slack call can
         take its whole timeout — and record what happened in the notice while that pause still stands."""
@@ -2205,6 +2269,10 @@ class QueueDaemon:
             said = owner_push("owner-stop", owner_stop_alert_text(notice, why),
                               key=f"owner-stop:{notice.get('reason')}:{notice.get('at')}")
             print(f"[QUEUE] 🚨 owner alert (a stop only George lifts) — {said}")
+        elif str(notice.get("reason") or "").startswith("max-consecutive:"):   # [CAP-STALL-REFUSED-1]
+            said = cap_stall_push(notice.get("reason"), notice.get("at"), self.consecutive_count,
+                                  self.config.get("max_consecutive"), "the daemon paused at the cap")
+            print(f"[QUEUE] 🔔 gemma-step alert (the consecutive cap) — {said}")
 
     def _clear_pause_notice(self):
         """[ORCH-LANE-1] O2: leaving the pause removes its notice, and an unsent one is not sent."""
@@ -2627,6 +2695,9 @@ class QueueDaemon:
             result = expired
         elif action == "resume" and not reset and self.status == "paused" and self.consecutive_count >= cap:
             result = f"resume refused — max-consecutive:{cap} still reached; use `resume --reset-consecutive`"
+            said = cap_stall_push(self.paused_reason, self.paused_at, self.consecutive_count, cap,   # [CAP-STALL-REFUSED-1]
+                                  f"a bare resume (request {rid}) was refused")
+            print(f"[QUEUE] 🔔 gemma-step alert (the consecutive cap) — {said}")
         elif action == "resume":
             (self.reset_consecutive if reset else self.resume)()
             result = f"resume{' --reset-consecutive' if reset else ''} → {self.status}"
@@ -2938,6 +3009,9 @@ class QueueDaemon:
         self._save_state()
 
         print(f"[QUEUE] Daemon started. Watching {QUEUE_DIR}")
+        cap_line = self._cap_at_start()                     # [CAP-STALL-START-1]
+        if cap_line:
+            print(cap_line)
         print(f"[QUEUE] Config: max={self.config['max_consecutive']}, "
               f"cooldown={self.config['cooldown_seconds']}s, "
               f"stop_on_fail={self.config['stop_on_failure']}")
@@ -3922,12 +3996,14 @@ def main(argv: list) -> int:
         alert = auth_alert()                       # [EXECUTOR-AUTH-WATCH-1]
         apin = agentic_pin_last()                  # [AGENTIC-PIN-STATUS-1]
         apin_seg = agentic_pin_line(apin)
+        cap_seg = cap_stall_line(st)               # [CAP-STALL-STATUS-1]
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
                   + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
                   + (f" | {auth_alert_line(alert)}" if alert else "")
-                  + (f" | {apin_seg}" if apin_seg else ""))
+                  + (f" | {apin_seg}" if apin_seg else "")
+                  + (f" | {cap_seg}" if cap_seg else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
@@ -3937,6 +4013,7 @@ def main(argv: list) -> int:
         r["executor_auth_alert"] = alert   # [EXECUTOR-AUTH-WATCH-1] None when none
         r["agentic_pin"] = apin   # [AGENTIC-PIN-STATUS-1] the last after-merge check (stale: redeployed since); None when none
         r["queue_depth"] = queue_depth(st)   # [QUEUE-DEPTH-2] queued briefs not firing, and whether below the floor
+        r["cap_stall"] = cap_seg or None     # [CAP-STALL-STATUS-1] the cap holding a pause of another name; None otherwise
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])
