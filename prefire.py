@@ -3976,8 +3976,166 @@ def check(filepath: Path, enqueue: bool = False) -> list[str]:
         failures += dry_floor_judge(filepath)[0]                        # FLOOR [PREFIRE-SIT-STRING-GREP-1 …] at enqueue only
         failures += selection_replay_judge(filepath)[0]                 # SELECT [ORCH-SELECTION-REPLAY-LITE-1] at enqueue only
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
+        failures += queue_overlap_judge(filepath)[0]                    # QOVL [QUEUE-OVERLAP-1] at enqueue only
 
     return failures
+
+
+# ── [QUEUE-OVERLAP-1 / QUEUE-STACK-APPLY-1 / QUEUE-OVERLAP-REPORT-1] two queued briefs that change one file ────────────
+# S7-CORE-83 Lane B 2026-12-13 (RA-3: only adds a check). Two lanes' bundles sat in queue/ changing the same file with no
+# word of each other: 00phcc1 (copies an order's hold onto its result report) and 00ss1 (results a draw as several
+# reports) both edit src/lib/clinical/labs/synth-result-generator.ts; ss1's patch no longer applies once phcc1 lands and
+# its brief never names phcc1 — found by hand (Lane B run 8, 21:3x ET), not by any check. At enqueue (`prefire.py
+# --enqueue`; a queued brief is never set aside by it) prefire reads the patch(es) this brief names and those of every
+# brief of the same repo in queue/ (top level only: held, parked, done and failed are not queued work), and refuses for
+# each queued brief that changes a path this one changes until that brief's stem is named on a line under
+# '## Queue overlap' with what was checked (>= 3 words besides the stem), or on the '## Depends-on:' line
+# (QUEUE-OVERLAP-1). For an overlap, the refusal and the ✅ line say whether this brief's patch still applies on the
+# repo's merge target with every queued patch of the repo that sorts before it applied first, in filename order — the
+# order the daemon fires them (QUEUE-STACK-APPLY-1; `git apply --check` on a `git archive` copy, done by
+# scripts/queue_stack.py; a note, never a refusal on its own: the executor builds from the brief). `prefire.py --queue-overlap [<queue dir>]` prints the same for every
+# queued brief, read-only (QUEUE-OVERLAP-REPORT-1). No readable patch: not judged, said. PREFIRE_QUEUE_OVERLAP=off skips
+# it, said on every enqueue.
+QOVL_ENV = "PREFIRE_QUEUE_OVERLAP"
+QOVL_RULE = "QUEUE-OVERLAP"
+QOVL_HEADING = re.compile(r'^##[ \t]*Queue overlap\b[^\n]*$', re.MULTILINE | re.IGNORECASE)
+QOVL_WORD = re.compile(r"[A-Za-z][A-Za-z'-]+")
+QOVL_SHOWN = 5                                  # shared paths named per overlap before "(+N more)"
+QOVL_STACK_TIMEOUT = 300                        # seconds per git step of one stack
+
+
+def qovl_off() -> bool:
+    return os.environ.get(QOVL_ENV, "").strip().lower() == "off"
+
+
+def brief_patch_paths(filepath: Path) -> set:
+    """Every path the brief's readable patch(es) touch (both sides of a rename)."""
+    out: set = set()
+    for text in _pin_patch_texts(filepath):
+        out.update(p for p, _ in patch_files(text)[0])
+    return out
+
+
+def queue_overlap_section(filepath: Path) -> str:
+    """The text under '## Queue overlap', up to the next '## ' heading; '' when the brief has none."""
+    text = _read(filepath)
+    m = QOVL_HEADING.search(text)
+    if not m:
+        return ""
+    rest = text[m.end():]
+    nxt = re.search(r'^##[ \t]', rest, re.MULTILINE)
+    return rest[:nxt.start()] if nxt else rest
+
+
+def qovl_named(section: str, stem: str) -> bool:
+    """A line of the section names `stem` (as queued, `.md` optional) with >= 3 words of what was checked."""
+    for line in section.splitlines():
+        if stem in line:
+            rest = line.replace(stem + ".md", " ").replace(stem, " ")
+            if len(QOVL_WORD.findall(rest)) >= 3:
+                return True
+    return False
+
+
+def _queued_of_repo(repo: Optional[str], queue_dir: Path, own: str) -> list:
+    """The briefs of `repo` in queue/ (top level), fire order, without the brief named `own`."""
+    return [f for f in sorted(Path(queue_dir).glob("*.md"))
+            if f.is_file() and f.name != own and queue_header(f).get("repo") == repo]
+
+
+def queue_overlaps(filepath: Path, queue_dir: Optional[Path] = None) -> tuple[list, Optional[str]]:
+    """([(queued name, [shared paths], 'before' | 'after')], None) for every brief of this brief's repo in queue/ whose
+    patch changes a path this brief's patch changes; ([], why) when not judged."""
+    mine = brief_patch_paths(filepath)
+    if not mine:
+        return [], "the brief names no readable patch (`~/_eos/….patch` or '## Apply patch:')"
+    own = Path(filepath).name
+    out = []
+    for f in _queued_of_repo(queue_header(filepath).get("repo"), Path(queue_dir or QUEUE_DIR), own):
+        shared = sorted(mine & brief_patch_paths(f))
+        if shared:
+            out.append((f.name, shared, "before" if f.name < own else "after"))
+    return out, None
+
+
+QSTACK_SCRIPT = Path(__file__).resolve().parent / "scripts" / "queue_stack.py"   # tests patch it
+
+
+def _qstack_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("queue_stack", QSTACK_SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def queue_stack_apply(filepath: Path, queue_dir: Optional[Path] = None) -> str:
+    """QUEUE-STACK-APPLY-1. One phrase: does this brief's patch apply on the repo's merge target with every queued patch
+    of the repo that sorts before it applied first (filename order = fire order)? The git work is scripts/queue_stack.py's
+    (prefire runs no process of its own). Never raises."""
+    repo = queue_header(filepath).get("repo")
+    q = queue_repo(repo) if repo else None
+    if q is None:
+        return "stack not judged: repo %s is not in repos.yaml `repos:`" % (repo or "(none)")
+    own = Path(filepath).name
+    ahead = [(f.name, _pin_patch_texts(f)) for f in _queued_of_repo(repo, Path(queue_dir or QUEUE_DIR), own)
+             if f.name < own]
+    try:
+        return _qstack_module().stack_apply(str(q.path), q.merge_target, ahead, _pin_patch_texts(filepath),
+                                            QOVL_STACK_TIMEOUT)
+    except Exception as e:   # noqa: BLE001 — a note, never a refusal: said
+        return "stack not judged: %s: %s" % (type(e).__name__, str(e)[:120])
+
+
+def queue_overlap_judge(filepath: Path, queue_dir: Optional[Path] = None) -> tuple[list[str], Optional[str]]:
+    """QOVL. (problems, summary): problems are 'QOVL ❌ QUEUE-OVERLAP — …' lines; summary '✅ …' or '— not judged: …',
+    None when off."""
+    if qovl_off():
+        return [], None
+    overlaps, why = queue_overlaps(filepath, queue_dir)
+    if why:
+        return [], "— not judged: %s" % why
+    if not overlaps:
+        return [], "✅ %s — no queued brief of this repo changes a path this patch changes" % QOVL_RULE
+    stack = queue_stack_apply(filepath, queue_dir)
+    section = queue_overlap_section(filepath)
+    deps = {s for s, _ in parse_depends_on(filepath)[0]}
+    problems, named = [], []
+    for name, shared, when in overlaps:
+        stem = name[:-3]
+        files = ", ".join(shared[:QOVL_SHOWN]) + (" (+%d more)" % (len(shared) - QOVL_SHOWN)
+                                                 if len(shared) > QOVL_SHOWN else "")
+        if stem in deps or qovl_named(section, stem):
+            named.append("%s (%s%s)" % (stem, files, "; Depends-on" if stem in deps else ""))
+        else:
+            problems.append("QOVL ❌ %s — %s also changed by queued %s, which fires %s this one; stack: %s. Name %s "
+                            "on a line under '## Queue overlap' with what you checked (>= 3 words), or on "
+                            "'## Depends-on:' (%s=off skips it, said)" % (QOVL_RULE, files, name, when, stack, stem,
+                                                                         QOVL_ENV))
+    if problems:
+        return problems, None
+    return [], "✅ %s — %d overlap(s) named: %s; stack: %s" % (QOVL_RULE, len(named), "; ".join(named), stack)
+
+
+def queue_overlap_report(queue_dir: Optional[Path] = None) -> tuple[list[str], bool]:
+    """QUEUE-OVERLAP-REPORT-1 (`prefire.py --queue-overlap [<queue dir>]`, read-only): one line per queued brief, in
+    fire order — its overlaps with the queued briefs of its repo and its stack. (lines, clean): clean is False when a
+    brief's patch does not apply on its stack."""
+    qd = Path(queue_dir or QUEUE_DIR)
+    lines, clean = [], True
+    for f in sorted(qd.glob("*.md")):
+        if not f.is_file():
+            continue
+        overlaps, why = queue_overlaps(f, qd)
+        repo = queue_header(f).get("repo") or "?"
+        if why:
+            lines.append("%s [%s] — not judged: %s" % (f.name, repo, why))
+            continue
+        stack = queue_stack_apply(f, qd)
+        clean = clean and not stack.startswith("does NOT")
+        ov = "; ".join("%s %s (%s)" % (when, n, ", ".join(s[:QOVL_SHOWN])) for n, s, when in overlaps) or "no overlap"
+        lines.append("%s [%s] — %s; stack: %s" % (f.name, repo, ov, stack))
+    return lines, clean
 
 
 # [PREFIRE-NPM-HOOK-NOTE-1] (Kanban 886) — the executor's npm hook (executor/hooks/npm_frozen.py, ORCH-NPM-FROZEN-1)
@@ -4062,6 +4220,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if enqueue and pin_off():                                           # [PREFIRE-PIN-GREP-1]
         print("  ⚠⚠ %s=off — PIN (%s: every test file the patch's changes reach is named under RULE #8) SKIPPED "
               "for %s. Unset it to turn it back on." % (PIN_ENV, PIN_RULE, filepath.name))
+    if enqueue and qovl_off():                                         # [QUEUE-OVERLAP-1]
+        print("  ⚠⚠ %s=off — QOVL (%s: a queued brief changing a path this patch changes is named) SKIPPED for %s. "
+              "Unset it to turn it back on." % (QOVL_ENV, QOVL_RULE, filepath.name))
     if enqueue and os.environ.get(FLOOR_ENV, "").strip().lower() == "off":   # [PREFIRE-SIT-STRING-GREP-1 …]
         print("  ⚠⚠ %s=off — FLOOR (%s: SIT strings, scan literals, mount-read pins) SKIPPED for %s. Unset it to "
               "turn it back on." % (FLOOR_ENV, FLOOR_RULING, filepath.name))
@@ -4121,6 +4282,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
                 print("  SELECT %s" % sel)
             for said in dry_floor_judge(filepath)[1]:                   # [PREFIRE-SIT-STRING-GREP-1 …] FLOOR
                 print("  %s" % said)
+            qovl = queue_overlap_judge(filepath)[1]                     # [QUEUE-OVERLAP-1]
+            if qovl:
+                print("  QOVL %s" % qovl)
         return True
 
     print("\n%s" % bar)
@@ -4161,6 +4325,12 @@ if __name__ == "__main__":
                 print("  %s" % line)
             ok = ok and not problems and not floor
         raise SystemExit(0 if ok else 1)
+    if sys.argv[1:2] == ["--queue-overlap"]:                            # [QUEUE-OVERLAP-REPORT-1] read-only
+        lines, clean = queue_overlap_report(Path(sys.argv[2]) if len(sys.argv) > 2 else None)
+        print("=== queue overlap: %d queued brief(s)" % len(lines))
+        for line in lines:
+            print("  %s" % line)
+        raise SystemExit(0 if clean else 1)
     enqueue = "--enqueue" in sys.argv[1:]                               # [A11-QUEUED-ENQUEUE-1]
     for arg in [a for a in sys.argv[1:] if a != "--enqueue"]:
         p = Path(arg)
