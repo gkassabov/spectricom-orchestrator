@@ -27,6 +27,8 @@ Commands (exit 0 ok · 1 failed · 2 usage / precheck · 3 a guard said no · 4 
   rollback                                 back to the build the last switch replaced
   health                                   the health check of the pilot as it stands (read-only)
   status   [--json]                        the pilot's build, last refresh and result in words
+  precondition list|open NAME --why W [--owner O]|close NAME   owner preconditions (PILOT-REFRESH-OWNER-PRECOND-1):
+                                           while one is open no refresh starts — scheduled or on demand
 --scheduled = the daemon's every-other-day call: it also needs today's 02:30 nightly full gate PASS and the
 cadence; its target is the sha that nightly passed. On demand the target is clinical-mp main (or --sha).
 """
@@ -108,6 +110,36 @@ def running_path() -> Path:
 
 def work_dir() -> Path:
     return state_dir() / "pilot-refresh"
+
+
+# ── owner preconditions (PILOT-REFRESH-OWNER-PRECOND-1, L-821) ──────────────────────────────────────────────
+# The 12-14 03:45 scheduled refresh ran ahead of two owner steps (the pilot backfill check, practice-agents-on),
+# failed T1 at booking and rolled back unseen. An open precondition is a named owner step the next build needs:
+# while one is open, blockers() refuses every refresh. Opened and closed by hand; nothing opens or closes one itself.
+
+def preconditions_path() -> Path:
+    return state_dir() / "pilot-owner-preconditions.json"
+
+
+def open_preconditions() -> tuple:
+    """(items, problem): the open owner preconditions, and a reason when the file exists but cannot be read
+    (fail closed — an unreadable file is a blocker, never "none open")."""
+    p = preconditions_path()
+    if not p.exists():
+        return [], None
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+        items = d.get("open") if isinstance(d, dict) else None
+        if not isinstance(items, list) or not all(isinstance(i, dict) and i.get("name") for i in items):
+            raise ValueError("no 'open' list of named items")
+        return items, None
+    except (OSError, ValueError) as e:
+        return [], f"owner preconditions file {p.name} unreadable ({e}) — fix or remove it"
+
+
+def precondition_words(item: dict) -> str:
+    return (f"owner precondition open: {item['name']} — {item.get('why') or '?'} (owner {item.get('owner') or '?'}, "
+            f"since {item.get('since') or '?'}); close it with `pilot_refresh.py precondition close {item['name']}`")
 
 
 def read_json(p: Path) -> dict:
@@ -276,6 +308,10 @@ def blockers(cfg: dict, host: Host, scheduled: bool = False, me: Optional[int] =
     for m in cfg["freeze_markers"]:
         if Path(m).exists():
             out.append(f"tester FREEZE marker {m} present — the pilot is frozen while the owner tests")
+    items, problem = open_preconditions()
+    if problem:
+        out.append(problem)
+    out += [precondition_words(i) for i in items]
     q = read_json(ORCH_DIR / "queue-state.json")
     if q.get("full_gate_running"):
         out.append(f"a full gate is running ({(q['full_gate_running'] or {}).get('repo', '?')})")
@@ -760,7 +796,8 @@ def status_words(cfg: dict, host: Host) -> dict:
     last = st.get("last") or {}
     return {"pilot_sha": current_sha(cfg), "last": last, "last_scheduled_day": st.get("last_scheduled_day"),
             "running": run if run.get("pid") and pid_alive(run["pid"]) else None,
-            "last_rollback": st.get("last_rollback"), "previous_sha": st.get("previous_sha")}
+            "last_rollback": st.get("last_rollback"), "previous_sha": st.get("previous_sha"),
+            "preconditions": open_preconditions()[0]}
 
 
 def cmd_status(cfg: dict, host: Host, args, log: Log) -> int:
@@ -774,6 +811,44 @@ def cmd_status(cfg: dict, host: Host, args, log: Log) -> int:
     if s["running"]:
         print(f"refresh running now: pid {s['running']['pid']} since {s['running'].get('started_at')} "
               f"({s['running'].get('phase')})")
+    for i in s["preconditions"]:
+        print(precondition_words(i))
+    return EXIT_OK
+
+
+def cmd_precondition(cfg: dict, host: Host, args, log: Log) -> int:
+    items, problem = open_preconditions()
+    if args.action == "list":
+        if problem:
+            print(problem)
+            return EXIT_FAIL
+        for i in items:
+            print(precondition_words(i))
+        if not items:
+            print("no owner precondition open")
+        return EXIT_OK
+    if problem:
+        log(f"precondition: {problem} — nothing changed")
+        return EXIT_FAIL
+    if not args.name:
+        log(f"precondition {args.action}: a NAME is required")
+        return EXIT_USAGE
+    names = [i["name"] for i in items]
+    if args.action == "open":
+        if not (args.why or "").strip():
+            log("precondition open: --why is required (what the owner step is and why the build needs it)")
+            return EXIT_USAGE
+        item = {"name": args.name, "why": args.why.strip(), "owner": args.owner or "George",
+                "since": host.now().isoformat(timespec="minutes")}
+        items = [i for i in items if i["name"] != args.name] + [item]
+        write_json(preconditions_path(), {"open": items})
+        log(f"precondition opened: {args.name} — no refresh starts until it is closed")
+        return EXIT_OK
+    if args.name not in names:
+        log(f"precondition close: {args.name} is not open (open: {', '.join(names) or 'none'})")
+        return EXIT_USAGE
+    write_json(preconditions_path(), {"open": [i for i in items if i["name"] != args.name]})
+    log(f"precondition closed: {args.name}" + ("" if len(items) > 1 else " — none open now"))
     return EXIT_OK
 
 
@@ -806,6 +881,11 @@ def parse(argv: list):
     sub.add_parser("rollback")
     sub.add_parser("health")
     sub.add_parser("status").add_argument("--json", action="store_true")
+    pc = sub.add_parser("precondition")
+    pc.add_argument("action", choices=["list", "open", "close"])
+    pc.add_argument("name", nargs="?")
+    pc.add_argument("--why")
+    pc.add_argument("--owner")
     return p.parse_args(argv)
 
 
@@ -821,6 +901,8 @@ def main(argv: list, host: Optional[Host] = None, cfg: Optional[dict] = None) ->
         return cmd_plan(cfg, host, args, log)
     if args.cmd == "status":
         return cmd_status(cfg, host, args, log)
+    if args.cmd == "precondition":
+        return cmd_precondition(cfg, host, args, log)
     if args.cmd == "health":
         cur = current_sha(cfg)
         return EXIT_OK if cur and health(cfg, host, cur, log)[0] else EXIT_FAIL
