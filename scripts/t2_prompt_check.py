@@ -20,7 +20,11 @@ The prompt carries a `## BUILD CHECK` section (outside the block George copies) 
   - fact: Patient/1308c5e1-… contains "sulfa"    … and its JSON contains the text (case-insensitive)
   - fact: Patient/1308c5e1-… name.0.family = "Hartwell"   … and the value at the dotted path equals it
   - count: MedicationRequest?subject=Patient/1308c5e1-…&status=active == 0     a search's total (==, >=, <=, >, <)
-  - login: sit-chen-park@spectricom.local        a Practitioner with that email exists (dev store)
+  - login: sit-chen-park@spectricom.local        a Practitioner with that email exists (dev store), or the build's
+                                                  synth login with that email (src/lib/synth/seed-script.ts at the
+                                                  build's commit) names a practitionerIdentifier a dev-store
+                                                  Practitioner carries — the login's email lives on the User, which
+                                                  the dev client cannot read (403)
   - typed: "Starting menopausal hormone …"       words the agent types: nothing to find, listed so it is covered
   - driver-waiver: "Begin visit" — <why, 3+ words>   [T2-PROMPT-CHOICES-1] a choice the T1 driver does not make, declared
 Coverage — the script also reads the prompt itself (outside BUILD CHECK) and refuses anything named there that no
@@ -53,6 +57,12 @@ a line naming build-info.json and the sha's first 7 — in which the agent types
 and stops on another sha; and the prompt never tells the agent to open, close or switch a tab (George 2026-12-12: "the
 prompts resets the tab and kills everything" — the agent runs inside a tab). --ref given ⇒ the stamp is not judged,
 said; T2_PROMPT_STAMP=off ⇒ not judged, said.
+[T2-PROMPT-LOGIN-EMAIL-1] George 2026-12-14 14:22 ET (S7-CORE-84): every T2 / pre-T3 prompt names the provider's
+login email in its sign-in rule ("make sure u add these instructions to the synth prompts going forward … don't
+make me remind u over and over"). So a prompt whose text (outside BUILD CHECK) has a sign-in line (sign in / signed
+in / log in / /signin) is refused unless one such line names an email, and every email on a sign-in line has its
+own `- login:` entry. Only the email and the practitionerIdentifier are read from the synth accounts; nothing else
+in an entry is kept or printed. T2_PROMPT_LOGIN=off ⇒ the sign-in rule is not judged (said).
 Exit: 0 every entry found and everything named covered — say "ready" · 1 something missing or uncovered — NOT ready ·
 2 not judged (usage, no BUILD CHECK section, the source / ref / build-info / store / login / project unusable).
 """
@@ -86,6 +96,9 @@ STAMP = "build"                                   # [T2-PROMPT-BUILD-STAMP-1] th
 KINDS = SOURCE_KINDS + STORE_KINDS + ("typed", WAIVER, STAMP)
 STAMP_VAR = "T2_PROMPT_STAMP"
 STAMP_RULE = "dream DR-2026-12-13-4 (George 2026-12-13 06:34 ET), T2-PROMPT-BUILD-STAMP-1; L-683"
+LOGIN_VAR = "T2_PROMPT_LOGIN"
+LOGIN_RULE = "George 2026-12-14 14:22 ET (S7-CORE-84), T2-PROMPT-LOGIN-EMAIL-1"
+SYNTH_ACCOUNTS_FILE = "src/lib/synth/seed-script.ts"     # SYNTH_ACCOUNTS: email → practitionerIdentifier
 _SHA = re.compile(r"^[0-9a-f]{7,40}$")
 _TAB = re.compile(r"\b(?:open|opens|opening|close|closes|closing|switch(?:es|ing)?\s+to|reload|refresh)\s+"
                   r"(?:(?:a|the|this|that|another|new|its|your)\s+){0,2}tabs?\b|\bnew\s+tab\b|\bctrl\s*\+\s*[tw]\b",
@@ -109,6 +122,10 @@ _COUNT = re.compile(r"^(?P<query>[A-Z][A-Za-z]+\?\S*)\s*(?P<op>==|>=|<=|>|<)\s*(
 _DOSE_STOP = {"patch", "tablet", "tablets", "capsule", "capsules", "cream", "daily", "night", "nights", "bedtime",
               "at", "and", "the", "her", "his", "takes", "take", "some", "with", "every", "once", "twice", "dose"}
 _ELLIPSIS = re.compile(r"\s*(?:…|\.\.\.)\s*")
+_SIGNIN = re.compile(r"\bsign(?:s|ed|ing)?\s+(?:yourself\s+)?in\b|/signin\b|\blog(?:s|ged|ging)?\s*in\b",
+                     re.IGNORECASE)
+_ACCOUNT = re.compile(r"email:\s*['\"](?P<email>[^'\"\s]+)['\"][^{}]*?practitionerIdentifier:\s*['\"]"
+                      r"(?P<ident>[^'\"\s]+)['\"]")
 
 
 def norm(s: str) -> str:
@@ -170,6 +187,12 @@ class Source:
                            capture_output=True, text=True)
         return None if r.returncode == 0 else "%s is not a commit in %s" % (self.ref, self.path)
 
+    def show(self, rel: str) -> Optional[str]:
+        """One file's text at the ref (never the working tree), or None."""
+        r = subprocess.run(["git", "-C", str(self.path), "show", "%s:%s" % (self.ref, rel)],
+                           capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else None
+
     def files_with(self, fragment: str) -> dict[str, str]:
         """{path: first matching line} for each source file (src/, server/; no tests) holding `fragment`."""
         r = subprocess.run(["git", "-C", str(self.path), "grep", "-n", "-i", "-F", "-e", fragment, self.ref, "--",
@@ -194,6 +217,16 @@ def find_in_source(src: Source, value: str) -> Optional[str]:
         if not hits:
             return None
     return sorted(hits.values())[0]
+
+
+def synth_login_identifier(source: Optional[Source], email: str) -> Optional[str]:
+    """[T2-PROMPT-LOGIN-EMAIL-1] The practitionerIdentifier the build's synth accounts give this login email, or
+    None. Only the email and the identifier are matched; no other field of an entry is kept or returned."""
+    text = source.show(SYNTH_ACCOUNTS_FILE) if source is not None else None
+    for m in _ACCOUNT.finditer(text or ""):
+        if m.group("email").lower() == email.lower():
+            return m.group("ident")
+    return None
 
 
 # ── the dev store, GET only ────────────────────────────────────────────────────────────────────────────────────────
@@ -273,7 +306,7 @@ def _total(store, query: str) -> Optional[int]:
     return b.get("total") if isinstance(b, dict) and isinstance(b.get("total"), int) else None
 
 
-def judge_store(e: dict, store) -> tuple[bool, str]:
+def judge_store(e: dict, store, source: Optional[Source] = None) -> tuple[bool, str]:
     kind, v = e["kind"], e["values"][0]
     if kind == "plan":
         b = store.get("PlanDefinition?" + urllib.parse.urlencode({"title:contains": v, "status": "active",
@@ -283,7 +316,14 @@ def judge_store(e: dict, store) -> tuple[bool, str]:
                 else "no active PlanDefinition title contains %r" % v)
     if kind == "login":
         n = _total(store, "Practitioner?" + urllib.parse.urlencode({"email": v}))
-        return (bool(n), "%s Practitioner(s) with that email" % n if n is not None else "no total for the search")
+        if n:
+            return True, "%s Practitioner(s) with that email" % n
+        ident = synth_login_identifier(source, v)       # [T2-PROMPT-LOGIN-EMAIL-1]
+        if ident is None:
+            return False, ("no Practitioner with that email, and the build's synth accounts (%s) name no login %s"
+                           % (SYNTH_ACCOUNTS_FILE, v))
+        m = _total(store, "Practitioner?" + urllib.parse.urlencode({"identifier": ident}))
+        return (bool(m), "synth login → Practitioner identifier %s: %s in the dev store" % (ident, m))
     if kind == "count":
         m = _COUNT.match(v)
         if not m:
@@ -472,8 +512,27 @@ def judge_stamp(rest: str, entries: list[dict], served: Optional[str]) -> tuple[
     return lines, bad, 0
 
 
+def judge_signin(rest: str, entries: list[dict]) -> tuple[list[str], int]:
+    """[T2-PROMPT-LOGIN-EMAIL-1] (report lines, refusals): a sign-in rule names the login email, and each email on a
+    sign-in line has a `- login:` entry. A prompt with no sign-in line is not judged here."""
+    sign = [ln for ln in rest.splitlines() if _SIGNIN.search(ln)]
+    if not sign:
+        return [], 0
+    emails = sorted({em.lower() for ln in sign for em in _EMAIL.findall(ln)})
+    if not emails:
+        return ["❌ SIGNIN the prompt has a sign-in rule but names no login email — FIX: write the provider's login "
+                "email into the sign-in rule (e.g. 'Click the email box, type sit-chen-park@spectricom.local, …') and "
+                "add `- login: <that email>` to BUILD CHECK (%s)" % LOGIN_RULE], 1
+    logins = {x.lower() for e in entries if e["kind"] == "login" for x in e["values"]}
+    missing = [em for em in emails if em not in logins]
+    if missing:
+        return ["❌ SIGNIN the sign-in rule names %s but no `- login:` entry checks it — FIX: add `- login: %s` to "
+                "BUILD CHECK (%s)" % (em, em, LOGIN_RULE) for em in missing], len(missing)
+    return ["✅ SIGNIN the sign-in rule names the login email %s, checked by its login entry" % ", ".join(emails)], 0
+
+
 def check(text: str, source: Optional[Source], store, driver: Optional[Driver] = None,
-          stamp: Optional[dict] = None) -> tuple[int, list[str]]:
+          stamp: Optional[dict] = None, login_rule: bool = True) -> tuple[int, list[str]]:
     """(exit code, report lines). `store` None ⇒ store entries are not judged (exit 2 if any). `driver` None ⇒ the
     choices are not judged ([T2-PROMPT-CHOICES-1]: main always passes the T1 driver, unless T2_PROMPT_CHOICES=off).
     `stamp` None ⇒ the build stamp is not judged; {"served": <sha or None>} ⇒ judged ([T2-PROMPT-BUILD-STAMP-1])."""
@@ -511,7 +570,7 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
             lines.append("? %s %s — no store (--no-store)" % (kind, e["values"][0]))
             continue
         try:
-            ok, why = judge_store(e, store)
+            ok, why = judge_store(e, store, source)
         except StoreError as err:
             unjudged += 1
             lines.append("? %s %s — %s" % (kind, e["values"][0], err))
@@ -521,6 +580,10 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
     for u in uncovered(rest, entries):
         bad += 1
         lines.append("❌ named in the prompt, no BUILD CHECK entry covers it: %s" % u)
+    if login_rule:                                     # [T2-PROMPT-LOGIN-EMAIL-1]
+        more, refused = judge_signin(rest, entries)
+        lines += more
+        bad += refused
     if driver is not None:                             # [T2-PROMPT-CHOICES-1]
         more, refused = judge_choices(rest, entries, driver)
         lines += more
@@ -605,6 +668,9 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
             print("✗ %s — the choices cannot be judged; NOT JUDGED (%s=off skips them)" % (why, CHOICES_VAR))
             return EXIT_NOT_JUDGED
         head.append("T1 driver choices: %d (%s / %s)" % (len(driver.choices), DRIVER_PY.name, DRIVER_MJS.name))
+    login_rule = "".join(os.environ.get(LOGIN_VAR, "").split()).lower() != "off"   # [T2-PROMPT-LOGIN-EMAIL-1]
+    if not login_rule:
+        head.append("· sign-in login email not judged (%s=off)" % LOGIN_VAR)
     stamp = None                                        # [T2-PROMPT-BUILD-STAMP-1]
     if "".join(os.environ.get(STAMP_VAR, "").split()).lower() == "off":
         head.append("· build stamp not judged (%s=off)" % STAMP_VAR)
@@ -628,7 +694,7 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
                   "pilot's or Dr K's) — NOT JUDGED" % (proj, a.project))
             return EXIT_NOT_JUDGED
         head.append("dev store %s, project %s (GET only)" % (a.store, proj))
-    code, lines = check(text, source, store, driver, stamp)
+    code, lines = check(text, source, store, driver, stamp, login_rule)
     if a.json:
         print(json.dumps({"exit": code, "context": head, "lines": lines}, indent=2, ensure_ascii=False))
     else:
