@@ -50,6 +50,15 @@ An arrow may carry a severity before its state (`→ P4, DEFERRED`), and an arro
 first (`→ their routes Kanban 962 / 963 are MERGED`).
 A bare list separator (`A and B (3) — George's`) gives A both B's state and B's words. The Kanban file's name joins the
 cache key, so a board bump re-runs the census.
+[BUG-CENSUS-CLOSED-READS-1] (S7-CORE-84 Lane B; the live census listed SCA-T2B-R5-CRITICAL-ACK-CONTACT-TASK-1, closed by
+design, as waiting on Dr K, and SCA-FLAKY-SIG-DOSE-TRUTH-1, whose file HB-9 `7588260b` fixed, as buildable):
+  - `<ID> stays <STATE>` / `<ID> remains <STATE>` at the start of the ID's own text is that state (`… stays CLOSED by
+    design`);
+  - in a Status / Now column, what follows `was:` is the cell's history, not its state (`**CLOSED — BY DESIGN** (…) ·
+    was: OPEN — needs a ruling` is CLOSED, and its waiting words are read before `was:` only);
+  - an open SCA-FLAKY-… row whose own text names its test file (`…/x.test.tsx`) is "fix landed — re-check and close"
+    when a commit on a configured repo's merge target changed that file after the day of the block that wrote the row
+    (its `## v1-N — … (YYYY-MM-DD …` head); the words name the commit. --no-git-check skips it (no git read).
 """
 import argparse
 import json
@@ -86,7 +95,8 @@ _ARROW = re.compile(r"→\s*\**\s*(?:still\s+)?(?:(?:P[0-4],?\s+)?(%s)\b(?!\s+[A
                     % _WORDS)
 _HEAD_END = re.compile(r":\*\*|\*\*:|(?<=[\w).])\*\*")      # where the bold head closes (after a word, not before one)
 _FIRST_PAREN = re.compile(r"^\W{0,4}\(([^()]*)\)")
-_AFTER = re.compile(r"^(?:/-?\d+)*\**\s*(%s)\b(?!\s+(?!NOT\b)[A-Z]{3,})" % "|".join(CLASS_OF))
+_AFTER = re.compile(r"^(?:/-?\d+)*\**\s*(?:(?:stays|remains)\s+\**)?(%s)\b(?!\s+(?!NOT\b)[A-Z]{3,})"  # CLOSED-READS-1
+                    % "|".join(CLASS_OF))
 _LABEL = re.compile(r"^\s*(?:[-*]\s*)?\*\*([^*]{2,60}?)\*\*")
 _BEFORE = re.compile(r"(?:^|[\s*(])(NEW|CLOSED|FIXED|STATUS)\s*\**\s*$")
 _CELL_STATE = re.compile(r"\b(%s)\b" % _WORDS)
@@ -109,6 +119,11 @@ _WAITING = re.compile(r"\bGeorge's\b|\bDr\.? K\b|\bpending\b|\bwaits? (?:for|on)
                       r"\bpre-patient\b|→\s*after\b|\bby ruling\b|\bnot a product defect\b",
                       re.IGNORECASE)
 _KROW = re.compile(r"^\| (\d{3,5}) \|")
+# [BUG-CENSUS-CLOSED-READS-1]
+_WAS = re.compile(r"\bwas:", re.IGNORECASE)
+_BLOCK_DATE = re.compile(r"^##\s.*?\((?:[^()]*?\b)?(\d{4}-\d{2}-\d{2})\b")
+_TEST_PATH = re.compile(r"(?<![\w./-])((?:src|server|sit|scripts)/[\w./-]+?\.test\.tsx?)\b")
+FLAKY_PREFIX = "SCA-FLAKY-"
 GROUPS = ("buildable", "named", "board", "verify", "waiting")
 
 
@@ -218,7 +233,11 @@ def parse(text: str) -> dict:
     recs: dict = {}
     header = None
     prev_table = False
+    block_date = None
     for n, line in enumerate(text.split("\n"), 1):
+        d = _BLOCK_DATE.match(line)
+        if d:
+            block_date = d.group(1)
         is_table = line.lstrip().startswith("|")
         if is_table and not prev_table:
             header = [c.lower() for c in _cells(line)]
@@ -229,11 +248,12 @@ def parse(text: str) -> dict:
             col = next(i for i, h in enumerate(header) if h in _STATUS_COLS)
             ids = _ID.findall(" ".join(c[:2]))
             if ids and col < len(c):
-                words = _CELL_STATE.findall(c[col])
+                now = _WAS.split(c[col], 1)[0]            # [BUG-CENSUS-CLOSED-READS-1] after "was:" is history
+                words = _CELL_STATE.findall(now)
                 sev_col = next((i for i, h in enumerate(header) if h == "severity"), None)
                 sev = _SEV.search(c[sev_col]) if sev_col is not None and sev_col < len(c) else None
                 found.append((ids[0], words[-1] if words else None, " | ".join(c[1:3]),
-                              sev.group(1) if sev else None, c[col]))
+                              sev.group(1) if sev else None, now))
         else:
             for i, state, seg, wseg in _occurrences(line):
                 s = _SEV.search(seg)
@@ -245,9 +265,11 @@ def parse(text: str) -> dict:
                 r["sev"] = int(sev)
             if r["state"] is None and state:
                 w = _wait(wseg) if CLASS_OF.get(state) == "open" else None
+                tp = _TEST_PATH.search(seg) if i.startswith(FLAKY_PREFIX) else None
                 r.update(state=state, cls=CLASS_OF.get(state, "none"), line=n,
                          text=re.sub(r"[*`]", "", seg).strip(" .:;—-")[:160],
-                         wait_kind=w[0] if w else None, wait=w[1] if w else None)
+                         wait_kind=w[0] if w else None, wait=w[1] if w else None,
+                         path=tp.group(1) if tp else None, date=block_date)
                 r["_seek"] = r["cls"] == "open" and not w
             elif r.get("_seek"):                  # a bare sweep line: the newest older open line gives the words
                 if state and CLASS_OF.get(state) != "open":
@@ -260,6 +282,8 @@ def parse(text: str) -> dict:
                     r["sev"] = int(sev)
     for r in recs.values():
         r.pop("_seek", None)
+        r.setdefault("path", None)
+        r.setdefault("date", None)
     return recs
 
 
@@ -293,6 +317,36 @@ def commit_names(config: Path, ids: list) -> dict:
     return out
 
 
+def file_changes(config: Path, recs: list) -> dict:
+    """[BUG-CENSUS-CLOSED-READS-1] {id: "<repo> <sha8> (<subject>)"} for each open SCA-FLAKY-… record whose test file a
+    commit on a configured repo's merge target changed after the day its row was written (newest such commit). Read-only."""
+    want = [r for r in recs if r.get("path") and r.get("date") and r["id"].startswith(FLAKY_PREFIX)]
+    if not want:
+        return {}
+    try:
+        repos = (yaml.safe_load(Path(config).read_text(encoding="utf-8")) or {}).get("repos") or {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    out: dict = {}
+    for name, rr in sorted(repos.items()):
+        d, tgt = (rr or {}).get("project_dir"), (rr or {}).get("merge_target", "main")
+        if not d or not Path(d).is_dir():
+            continue
+        for r in want:
+            if r["id"] in out:
+                continue
+            try:
+                p = subprocess.run(["git", "-C", str(d), "log", "-1", "--format=%h%x1f%s",
+                                    f"--since={r['date']}T23:59:59", tgt, "--", r["path"]],
+                                   capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if p.returncode == 0 and "\x1f" in p.stdout:
+                sha, subj = p.stdout.strip().split("\x1f", 1)
+                out[r["id"]] = f"{name} {sha[:8]} ({subj[:60]})"
+    return out
+
+
 def board_rows(lines: list) -> dict:
     """[BUG-CENSUS-WAITING-1] {bug id: ["<row> <State's first word>", …]} for every numbered Kanban row whose Item
     cell names the ID. Read-only."""
@@ -320,10 +374,13 @@ def census(registries: list, config: Optional[Path] = None, board: Optional[dict
             allr.append(r)
     opened = [r for r in allr if r["cls"] == "open"]
     named = commit_names(config, [r["id"] for r in opened]) if config else {}
+    changed = file_changes(config, opened) if config else {}      # [BUG-CENSUS-CLOSED-READS-1]
     key = lambda r: (r["sev"] if r["sev"] is not None else 9, r["line"])  # noqa: E731
     for r in opened:
         r["named"] = named.get(r["id"])
         r["board"] = (board or {}).get(r["id"])
+        if changed.get(r["id"]) and r.get("wait_kind") != "waiting":
+            r["wait_kind"], r["wait"] = "verify", f"its test file changed at {changed[r['id']]}"
         r["group"] = ("named" if r["named"] else "board" if r["board"] else r.get("wait_kind") or "buildable")
     groups = {g: sorted((r for r in opened if r["group"] == g), key=key) for g in GROUPS}
     counts = {c: sum(1 for r in allr if r["cls"] == c) for c in CLASSES}
