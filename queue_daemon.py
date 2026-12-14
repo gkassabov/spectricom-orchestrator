@@ -793,6 +793,31 @@ def status_line(st: dict) -> str:
             f"paused_at={st.get('paused_at') or '-'} | {who} | updated_at={st.get('updated_at') or '-'}{waiting}")
 
 
+# [QUEUE-WAIT-RECORD-1] S7-CORE-83 Lane B (prefire QUEUE-WAIT-1 says why): `enqueue` notes when each brief entered
+# queue/ in state/queue-enqueued.json (names no longer queued are dropped), and `status` names the briefs queued
+# past the floor. Never raises; a failure is one line and the enqueue stands.
+def record_enqueued(name: str, now: Optional[datetime] = None) -> Optional[str]:
+    """[QUEUE-WAIT-RECORD-1] None when recorded; else why not (the enqueue is unaffected)."""
+    try:
+        f = prefire.queue_enqueued_file(QUEUE_DIR)
+        live = {p.name for p in QUEUE_DIR.glob("*.md")} if QUEUE_DIR.is_dir() else set()
+        rec = {k: v for k, v in prefire.queue_enqueued(QUEUE_DIR).items() if k in live}
+        rec[name] = (now or datetime.now()).isoformat(timespec="seconds")
+        f.parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(f, rec)
+        return None
+    except Exception as e:
+        return f"enqueue time not recorded ({e})"
+
+
+def queue_wait_line(waits: list) -> str:
+    """[QUEUE-WAIT-RECORD-1] the status segment for briefs queued past the floor; '' when none."""
+    if not waits:
+        return ""
+    return (f"⏳ queued >= {prefire.queue_wait_min()} min: "
+            + ", ".join(f"{w['file']} {w['waited_min']} min" for w in waits))
+
+
 # [QUEUE-DEPTH-2] retro S7-CORE-78 fix 4 / What did not work 4 (George 2026-12-10 15:55 ET "G1-5 Aligned", G-1;
 # first slice): authoring lanes were spawned when the queue was EMPTY, so the next bundle landed after the queue had
 # drained (12-09: 252 min over 10 gaps of > 10 min, 08:57 → 23:10). The signal the spawner reads instead: the queue's
@@ -2199,6 +2224,9 @@ class QueueDaemon:
         self._ensure_dirs()
         dst = QUEUE_DIR / src.name
         shutil.copy2(str(src), str(dst))
+        said = record_enqueued(dst.name)                  # [QUEUE-WAIT-RECORD-1]
+        if said:
+            print(f"[QUEUE] {said}")
         self._save_state()
         return {"ok": True, "queued": src.name, "queue_count": len(self._scan_queue())}
 
@@ -3165,6 +3193,9 @@ class QueueDaemon:
             wall = admission.route_wall(next_batch, b_repo, config_path=REPOS_CONFIG)
 
             print(f"[QUEUE] Firing: {batch_name}")
+            for w in prefire.queue_waits(QUEUE_DIR, skip=(batch_name,)):   # [QUEUE-WAIT-FIRE-1] said, nothing changed
+                print(f"[QUEUE] ⏳ still queued behind {batch_name}: {w['file']} ({w['tier']}) — "
+                      f"{w['waited_min']} min since enqueue")
 
             cmd = route_command(next_batch, b_repo, b_model, b_effort, claim, auth_checked)
             print(f"[QUEUE] repo={b_repo} model={b_model} effort={b_effort}")
@@ -3997,13 +4028,17 @@ def main(argv: list) -> int:
         apin = agentic_pin_last()                  # [AGENTIC-PIN-STATUS-1]
         apin_seg = agentic_pin_line(apin)
         cap_seg = cap_stall_line(st)               # [CAP-STALL-STATUS-1]
+        cb = st.get("current_batch") if isinstance(st.get("current_batch"), dict) else {}
+        qwait = prefire.queue_waits(QUEUE_DIR, skip=(cb.get("file"),))   # [QUEUE-WAIT-RECORD-1]
+        qwait_seg = queue_wait_line(qwait)
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
                   + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
                   + (f" | {auth_alert_line(alert)}" if alert else "")
                   + (f" | {apin_seg}" if apin_seg else "")
-                  + (f" | {cap_seg}" if cap_seg else ""))
+                  + (f" | {cap_seg}" if cap_seg else "")
+                  + (f" | {qwait_seg}" if qwait_seg else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
@@ -4014,6 +4049,7 @@ def main(argv: list) -> int:
         r["agentic_pin"] = apin   # [AGENTIC-PIN-STATUS-1] the last after-merge check (stale: redeployed since); None when none
         r["queue_depth"] = queue_depth(st)   # [QUEUE-DEPTH-2] queued briefs not firing, and whether below the floor
         r["cap_stall"] = cap_seg or None     # [CAP-STALL-STATUS-1] the cap holding a pause of another name; None otherwise
+        r["queue_wait"] = qwait               # [QUEUE-WAIT-RECORD-1] queued briefs past the floor ([] when none)
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])

@@ -135,6 +135,7 @@ import os
 import posixpath
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -2340,6 +2341,83 @@ def queue_order_key(filepath) -> tuple[int, str]:
     return queue_tier(filepath)[0], Path(filepath).name
 
 
+# [QUEUE-WAIT-1] S7-CORE-83 Lane B (RA-3: only adds a check — notes and lines, never a refusal, a rename or a reorder).
+# 2026-12-13 `000vm1-…` (S tier) was enqueued ~17:0x and fired 19:32: higher-tier stems enqueued after it kept sorting
+# ahead (Lane A log 18:46 "0000hb24 still sorts BEFORE 000vm1"), and nothing said how long it had waited. Priority
+# orders the queue (rule #11), so a jump is allowed — but a wait past the floor is now said: the daemon records when each
+# brief entered queue/ (state/queue-enqueued.json, QUEUE-WAIT-RECORD-1; `enqueue` keeps the author's mtime through
+# copy2, so mtime is not the enqueue time); prefire --enqueue notes each queued brief the new one would fire before that
+# has waited >= the floor (QUEUE-WAIT-JUMP-1); the daemon says at each fire which briefs still wait behind it past the
+# floor (QUEUE-WAIT-FIRE-1); `status` names them (QUEUE-WAIT-RECORD-1). Floor ORCH_QUEUE_WAIT_MIN (default 60 min);
+# PREFIRE_QUEUE_WAIT=off drops the prefire note. A brief with no record (queued before this) is not judged.
+QUEUE_WAIT_ENV, QUEUE_WAIT_MIN_ENV = "PREFIRE_QUEUE_WAIT", "ORCH_QUEUE_WAIT_MIN"
+QUEUE_WAIT_MIN = 60
+QUEUE_ENQUEUED_NAME = "queue-enqueued.json"
+
+
+def queue_wait_min() -> int:
+    """[QUEUE-WAIT-1] the floor in minutes: ORCH_QUEUE_WAIT_MIN when a whole number > 0, else 60."""
+    raw = os.environ.get(QUEUE_WAIT_MIN_ENV, "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else QUEUE_WAIT_MIN
+
+
+def queue_enqueued_file(queue_dir=None) -> Path:
+    """[QUEUE-WAIT-RECORD-1] <queue dir>/../state/queue-enqueued.json — follows whichever queue dir is in use."""
+    return Path(queue_dir or QUEUE_DIR).parent / "state" / QUEUE_ENQUEUED_NAME
+
+
+def queue_enqueued(queue_dir=None) -> dict:
+    """[QUEUE-WAIT-RECORD-1] {brief file name: ISO time it entered queue/}; {} when absent or unreadable."""
+    try:
+        data = json.loads(queue_enqueued_file(queue_dir).read_text())
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(data, dict) else {}
+
+
+def queue_waits(queue_dir=None, now: Optional[datetime] = None, min_wait: Optional[int] = None,
+                skip=()) -> list[dict]:
+    """[QUEUE-WAIT-1] the queued briefs, in fire order, that entered queue/ >= `min_wait` (default the floor) minutes
+    before `now`, by the record: {file, enqueued_at, waited_min, tier}. `skip`: names left out (the one firing). A brief
+    with no record is not judged. Never raises."""
+    try:
+        qd = Path(queue_dir or QUEUE_DIR)
+        if not qd.is_dir():
+            return []
+        rec, now = queue_enqueued(qd), now or datetime.now()
+        floor = queue_wait_min() if min_wait is None else min_wait
+        out = []
+        for f in sorted((p for p in qd.glob("*.md") if p.is_file()), key=queue_order_key):
+            if f.name in skip or f.name not in rec:
+                continue
+            try:
+                at = datetime.fromisoformat(rec[f.name])
+            except ValueError:
+                continue
+            mins = int((now - at).total_seconds() // 60)
+            if mins >= floor:
+                out.append({"file": f.name, "enqueued_at": rec[f.name], "waited_min": mins, "tier": queue_tier(f)[1]})
+        return out
+    except Exception:
+        return []
+
+
+def queue_wait_jump_lines(filepath, queue_dir=None, now: Optional[datetime] = None) -> list[str]:
+    """[QUEUE-WAIT-JUMP-1] at --enqueue: one QWAIT note per queued brief this one would fire before that has waited >=
+    the floor. A note only — never a refusal. PREFIRE_QUEUE_WAIT=off => none."""
+    if os.environ.get(QUEUE_WAIT_ENV, "").strip().lower() == "off":
+        return []
+    try:
+        qd, name = Path(queue_dir or QUEUE_DIR), Path(filepath).name
+        key = queue_order_key(filepath)
+        return [f"QWAIT ⚠ {name} fires before {w['file']} ({w['tier']}), queued {w['waited_min']} min ago (floor "
+                f"{queue_wait_min()} min) — a tier jump is allowed; say it to Gemma so a lower tier is not starved "
+                f"silently (QUEUE-WAIT-JUMP-1)"
+                for w in queue_waits(qd, now, skip=(name,)) if key < queue_order_key(qd / w["file"])]
+    except Exception:
+        return []
+
+
 def queue_tier_problems(filepath: Path) -> list[str]:
     """QHDR tier. [] when the header names no `tier=`, or a queue tier the stem agrees with on SAFETY."""
     raw = queue_header(filepath).get("tier")
@@ -4389,6 +4467,8 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
             qovl = queue_overlap_judge(filepath)[1]                     # [QUEUE-OVERLAP-1]
             if qovl:
                 print("  QOVL %s" % qovl)
+            for line in queue_wait_jump_lines(filepath):                # [QUEUE-WAIT-JUMP-1] a note only
+                print("  %s" % line)
         return True
 
     print("\n%s" % bar)
