@@ -4121,21 +4121,74 @@ def queue_overlap_report(queue_dir: Optional[Path] = None) -> tuple[list[str], b
     """QUEUE-OVERLAP-REPORT-1 (`prefire.py --queue-overlap [<queue dir>]`, read-only): one line per queued brief, in
     fire order — its overlaps with the queued briefs of its repo and its stack. (lines, clean): clean is False when a
     brief's patch does not apply on its stack."""
+    return queue_overlap_lines(queue_overlap_rows(queue_dir))
+
+
+def qovl_names(filepath: Path, stem: str) -> bool:
+    """[QUEUE-OVERLAP-REPORT-NAMED-1] `filepath` names `stem` — on '## Depends-on:' or on a '## Queue overlap' line with
+    >= 3 words (the enqueue check's own test). Never raises: an unreadable brief names nothing."""
+    try:
+        return (stem in {s for s, _ in parse_depends_on(filepath)[0]}
+                or qovl_named(queue_overlap_section(filepath), stem))
+    except Exception:
+        return False
+
+
+def queue_overlap_rows(queue_dir: Optional[Path] = None) -> list:
+    """The report's rows, fire order: {name, repo, why, overlaps: [(other, shared, when, named)], stack}. `when` is the
+    OTHER brief's fire position against this one; `named` = either brief names the other (QUEUE-OVERLAP-REPORT-NAMED-1),
+    so both lines of a pair agree."""
     qd = Path(queue_dir or QUEUE_DIR)
-    lines, clean = [], True
+    rows = []
     for f in sorted(qd.glob("*.md")):
         if not f.is_file():
             continue
         overlaps, why = queue_overlaps(f, qd)
-        repo = queue_header(f).get("repo") or "?"
-        if why:
-            lines.append("%s [%s] — not judged: %s" % (f.name, repo, why))
+        row = {"name": f.name, "repo": queue_header(f).get("repo") or "?", "why": why, "overlaps": [], "stack": None}
+        if not why:
+            row["stack"] = queue_stack_apply(f, qd)
+            row["overlaps"] = [(n, s, when, qovl_names(f, n[:-3]) or qovl_names(qd / n, f.name[:-3]))
+                               for n, s, when in overlaps]
+        rows.append(row)
+    return rows
+
+
+def queue_overlap_lines(rows: list) -> tuple[list[str], bool]:
+    """(lines, clean) of queue_overlap_rows. [QUEUE-OVERLAP-REPORT-WORDING-1] each overlap reads from this brief's side:
+    '<other> fires before|after it (<paths>; named|not named)'. clean is False when a stack does not apply."""
+    lines, clean = [], True
+    for r in rows:
+        if r["why"]:
+            lines.append("%s [%s] — not judged: %s" % (r["name"], r["repo"], r["why"]))
             continue
-        stack = queue_stack_apply(f, qd)
-        clean = clean and not stack.startswith("does NOT")
-        ov = "; ".join("%s %s (%s)" % (when, n, ", ".join(s[:QOVL_SHOWN])) for n, s, when in overlaps) or "no overlap"
-        lines.append("%s [%s] — %s; stack: %s" % (f.name, repo, ov, stack))
+        clean = clean and not r["stack"].startswith("does NOT")
+        ov = "; ".join("%s fires %s it (%s; %s)" % (n, when, ", ".join(s[:QOVL_SHOWN]),
+                                                    "named" if named else "not named")
+                       for n, s, when, named in r["overlaps"]) or "no overlap"
+        lines.append("%s [%s] — %s; stack: %s" % (r["name"], r["repo"], ov, r["stack"]))
     return lines, clean
+
+
+def queue_overlap_summary(rows: list) -> str:
+    """[QUEUE-OVERLAP-REPORT-SUMMARY-1] '<P> overlap pair(s), <U> not named; <S> stack(s) do NOT apply' — each pair once."""
+    pairs = {}
+    for r in rows:
+        for n, _shared, _when, named in r["overlaps"]:
+            pairs[frozenset((r["name"], n))] = named
+    bad = sum(1 for r in rows if (r["stack"] or "").startswith("does NOT"))
+    return "%d overlap pair(s), %d not named; %d stack(s) do NOT apply" % (
+        len(pairs), sum(1 for v in pairs.values() if not v), bad)
+
+
+def queue_overlap_main(queue_dir: Optional[Path] = None) -> int:
+    """`prefire.py --queue-overlap [<queue dir>]`: the lines, then the summary line; 0 only when every stack applies."""
+    rows = queue_overlap_rows(queue_dir)
+    lines, clean = queue_overlap_lines(rows)
+    print("=== queue overlap: %d queued brief(s)" % len(lines))
+    for line in lines:
+        print("  %s" % line)
+    print("=== %s" % queue_overlap_summary(rows))
+    return 0 if clean else 1
 
 
 # [PREFIRE-NPM-HOOK-NOTE-1] (Kanban 886) — the executor's npm hook (executor/hooks/npm_frozen.py, ORCH-NPM-FROZEN-1)
@@ -4326,11 +4379,7 @@ if __name__ == "__main__":
             ok = ok and not problems and not floor
         raise SystemExit(0 if ok else 1)
     if sys.argv[1:2] == ["--queue-overlap"]:                            # [QUEUE-OVERLAP-REPORT-1] read-only
-        lines, clean = queue_overlap_report(Path(sys.argv[2]) if len(sys.argv) > 2 else None)
-        print("=== queue overlap: %d queued brief(s)" % len(lines))
-        for line in lines:
-            print("  %s" % line)
-        raise SystemExit(0 if clean else 1)
+        raise SystemExit(queue_overlap_main(Path(sys.argv[2]) if len(sys.argv) > 2 else None))
     enqueue = "--enqueue" in sys.argv[1:]                               # [A11-QUEUED-ENQUEUE-1]
     for arg in [a for a in sys.argv[1:] if a != "--enqueue"]:
         p = Path(arg)

@@ -169,8 +169,8 @@ def test_qr1_report_fire_order_and_clean(q):
     q("00mm-second.md", edit("src/a.ts", 2, "TWO"), where=q.qd)
     lines, clean = prefire.queue_overlap_report()
     assert [ln.split(" ")[0] for ln in lines] == ["00aa-first.md", "00mm-second.md"]
-    assert lines[0] == "00aa-first.md [clinical-mp] — after 00mm-second.md (src/a.ts); stack: applies on main + 0 queued before it"
-    assert "before 00aa-first.md (src/a.ts); stack: does NOT apply on main + 1 queued before it" in lines[1]
+    assert lines[0] == "00aa-first.md [clinical-mp] — 00mm-second.md fires after it (src/a.ts; not named); stack: applies on main + 0 queued before it"
+    assert "00aa-first.md fires before it (src/a.ts; not named); stack: does NOT apply on main + 1 queued before it" in lines[1]
     assert clean is False
 
 
