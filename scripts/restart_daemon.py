@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""[DAEMON-RESTART-SCRIPT-1] dream DR-2026-12-14-5: rule #12's quiet-window queue-daemon restart as one repo script.
+
+Replaces the session-made ~/_eos/s7core83/restart-daemon.sh / restart-daemon-2.sh. 2026-12-14 01:06:41 the session
+script restarted the daemon, its bare `resume` was refused ("max-consecutive:100 still reached") and the queue sat
+01:06 -> 01:25 with two briefs queued until a lane surfaced it (F13; boot card §3 "cap 100 => --reset-consecutive").
+
+  python3 scripts/restart_daemon.py [--mode empty|pause] [--why TEXT] [--wait-max-s N] [--poll-s N] [--log FILE]
+  python3 scripts/restart_daemon.py --plan          # read-only: print what it would do now, change nothing
+
+1. Quiet window [DAEMON-RESTART-SCRIPT-1]. `empty` (default): wait until the daemon is running, the queue is empty and
+   no batch (current or side) is live. `pause`: refuse when the daemon is already paused (not this script's pause to
+   lift, rule #19), else `pause` and wait until no batch is live. Bounded (default 6 h): not quiet => this script's own
+   pause is resumed and nothing is stopped (exit 1).
+2. Stop the daemon by the pid its state records (never a pattern kill, rule #27), SIGTERM, up to 30 s; still alive =>
+   abort, its own pause resumed (exit 1). Start it with the start script (ORCH_DAEMON_START or
+   ~/bin/s7core14-start-daemon.sh) and wait for a new pid.
+3. Resume. Only this restart's own pause is resumed, by its exact name: a `start:` pause, or (mode pause) its own
+   `operator` pause. A George-only stop (owner_stop) or any other pause is left alone (rule #19) and alerted (5).
+4. [DAEMON-RESTART-CAP-RESET-1] Read the status after the resume. Paused at the consecutive cap (a max-consecutive:
+   pause, or this restart's pause with the count at the cap) => `resume --reset-consecutive --reason <pause>` (Gemma's
+   own step: rule #6, D-S7CORE71-04 rule A), then read the status again. A pause the count already holds at the first
+   read goes straight to the reset (a bare resume would be refused and pushed, CAP-STALL-REFUSED-1).
+5. [DAEMON-RESTART-ALERT-1] One owner alert (owner_alert.push, kind restart-stall, keyed on the new pid) only when the
+   queue is still not running — with status line 1 and the exact command for the pause. Running => no alert.
+Exit 0 running after the restart; 1 not restarted (not quiet / stop failed / start failed); 3 restarted, not running
+(alerted). Nothing here edits a brief, the queue or the Kanban.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+ROOT = Path(__file__).resolve().parent.parent
+RULE = "DAEMON-RESTART-SCRIPT-1 (dream DR-2026-12-14-5; rule #12, rule #6 / D-S7CORE71-04 rule A)"
+START_VAR = "ORCH_DAEMON_START"
+START_DEFAULT = Path.home() / "bin" / "s7core14-start-daemon.sh"
+WAIT_MAX_S, POLL_S, STOP_WAIT_S, START_WAIT_S = 6 * 3600, 15, 30, 60
+EXIT_RUNNING, EXIT_NOT_RESTARTED, EXIT_STALLED = 0, 1, 3
+
+
+class Io:
+    """Everything that touches the world, injectable for tests: the daemon CLI, signals, the start script, the alert."""
+
+    def __init__(self, orch_dir: Path = ROOT):
+        self.orch_dir = Path(orch_dir)
+
+    def cli(self, *args: str) -> tuple[int, str]:
+        p = subprocess.run([sys.executable, "queue_daemon.py", *args], cwd=self.orch_dir, capture_output=True,
+                           text=True, timeout=300)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+    def status(self) -> dict:
+        rc, out = self.cli("status", "--json")
+        try:
+            return json.loads(out[out.index("{"):])
+        except ValueError:
+            return {}
+
+    def status_line(self) -> str:
+        return (self.cli("status")[1].splitlines() or [""])[0][:300]
+
+    def alive(self, pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def term(self, pid: int) -> None:
+        os.kill(pid, signal.SIGTERM)
+
+    def start(self) -> tuple[int, str]:
+        script = os.environ.get(START_VAR) or str(START_DEFAULT)
+        p = subprocess.run(["bash", script], capture_output=True, text=True, timeout=120)
+        return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+    def push(self, text: str, key: str) -> str:
+        try:
+            sys.path.insert(0, str(self.orch_dir))
+            import owner_alert
+            return owner_alert.push("restart-stall", text, key=key, orch_dir=self.orch_dir)
+        except Exception as e:                 # never takes the restart down
+            return f"owner alert failed ({e})"
+
+    def sleep(self, s: float) -> None:
+        time.sleep(s)
+
+    def now(self) -> float:
+        return time.monotonic()
+
+
+def owner_only(reason: str) -> bool:
+    """A pause only George lifts (queue_daemon.owner_stop): never resumed here."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import queue_daemon
+        return bool(queue_daemon.owner_stop(reason))
+    except Exception:
+        return True                            # cannot tell => treat it as George's (fails closed: no resume)
+
+
+def lift_command(reason: str, orch_dir: Path) -> str:
+    try:
+        sys.path.insert(0, str(ROOT))
+        import queue_daemon
+        return queue_daemon.resume_command(reason)
+    except Exception:
+        return f"cd {orch_dir} && python3 queue_daemon.py status"
+
+
+def at_cap(st: dict) -> bool:
+    """Paused and held by the consecutive count: a max-consecutive: pause, or a count at the cap (CAP-STALL-STATUS-1)."""
+    if st.get("daemon_status") != "paused":
+        return False
+    reason = str(st.get("paused_reason") or "")
+    if reason.startswith("max-consecutive:"):
+        return True
+    try:
+        return int(st.get("consecutive_count") or 0) >= int((st.get("config") or {}).get("max_consecutive"))
+    except (TypeError, ValueError):
+        return False
+
+
+def busy(st: dict) -> bool:
+    return bool(st.get("current_batch") or st.get("side_batch"))
+
+
+def quiet(st: dict, mode: str) -> bool:
+    if mode == "pause":
+        return st.get("daemon_status") == "paused" and not busy(st)
+    return st.get("daemon_status") == "running" and not st.get("queue") and not busy(st)
+
+
+class Restart:
+    def __init__(self, io: Io, mode: str = "empty", wait_max_s: float = WAIT_MAX_S, poll_s: float = POLL_S,
+                 say: Callable[[str], None] = print):
+        self.io, self.mode, self.wait_max_s, self.poll_s, self.say = io, mode, wait_max_s, poll_s, say
+        self.paused_by_me = False
+
+    def log(self, msg: str) -> None:
+        self.say(f"{datetime.now():%H:%M:%S} {msg}")
+
+    def _wait(self, ok: Callable[[dict], bool], limit: float) -> Optional[dict]:
+        t0 = self.io.now()
+        while True:
+            st = self.io.status()
+            if ok(st):
+                return st
+            if self.io.now() - t0 >= limit:
+                return None
+            self.io.sleep(self.poll_s)
+
+    def _undo_pause(self, why: str) -> int:
+        if self.paused_by_me:
+            rc, out = self.io.cli("resume", "--reason", "operator")
+            self.log(f"{why}; resumed this script's own pause (rc {rc}): {out.strip()[:200]}")
+        else:
+            self.log(f"{why}; nothing stopped")
+        return EXIT_NOT_RESTARTED
+
+    def plan(self) -> int:
+        st = self.io.status()
+        self.log(f"PLAN ({RULE}) — read-only, nothing changed. Now: daemon_status={st.get('daemon_status')} "
+                 f"paused_reason={st.get('paused_reason')} pid={st.get('pid')} queue={len(st.get('queue') or [])} "
+                 f"batch={'live' if busy(st) else 'none'}; mode {self.mode}: "
+                 + ("quiet now: would stop pid, start, resume, read status" if quiet(st, self.mode)
+                    or (self.mode == "pause" and st.get("daemon_status") == "running")
+                    else "not quiet: would wait (bounded) for the window"))
+        return 0
+
+    def run(self) -> int:
+        st = self.io.status()
+        if self.mode == "pause":
+            if st.get("daemon_status") == "paused":
+                self.log(f"daemon already paused ({st.get('paused_reason')}) — not this script's pause to lift "
+                         f"(rule #19); no restart")
+                return EXIT_NOT_RESTARTED
+            rc, out = self.io.cli("pause")
+            self.paused_by_me = rc == 0
+            self.log(f"pause rc {rc}: {out.strip()[:200]}")
+            if rc != 0:
+                return EXIT_NOT_RESTARTED
+        st = self._wait(lambda s: quiet(s, self.mode), self.wait_max_s)
+        if st is None:
+            return self._undo_pause(f"not quiet after {int(self.wait_max_s)} s")
+        old = st.get("pid")
+        if not isinstance(old, int) or not self.io.alive(old):
+            return self._undo_pause(f"no live daemon pid in the status ({old!r})")
+        self.log(f"quiet ({self.mode}); stopping pid {old} (SIGTERM)")
+        self.io.term(old)
+        t0 = self.io.now()
+        while self.io.alive(old) and self.io.now() - t0 < STOP_WAIT_S:
+            self.io.sleep(1)
+        if self.io.alive(old):
+            return self._undo_pause(f"pid {old} still alive after {STOP_WAIT_S} s; abort")
+        rc, out = self.io.start()
+        self.log(f"start rc {rc}: {out.strip()[:200]}")
+        st = self._wait(lambda s: isinstance(s.get("pid"), int) and s.get("pid") != old and self.io.alive(s["pid"])
+                        and s.get("daemon_status") in ("running", "paused"), START_WAIT_S)
+        if st is None:
+            line = self.io.status_line()
+            self.log(f"no new daemon within {START_WAIT_S} s: {line}")
+            self.log(self.io.push(f"Queue daemon restart: pid {old} stopped, no new daemon within {START_WAIT_S} s. "
+                                  f"Status: {line}. Start it: bash {os.environ.get(START_VAR) or START_DEFAULT}",
+                                  key=f"restart-stall:start:{old}"))
+            return EXIT_NOT_RESTARTED
+        new = st["pid"]
+        self.log(f"new daemon pid {new}: {st.get('daemon_status')} {st.get('paused_reason') or '-'}")
+        st = self._resume(st)
+        line = self.io.status_line()
+        self.log(f"status: {line}")
+        if st.get("daemon_status") == "running":
+            return EXIT_RUNNING
+        reason = str(st.get("paused_reason") or "-")
+        self.log(self.io.push(f"Queue not running after the daemon restart (pid {old} -> {new}): "
+                              f"{st.get('daemon_status')} {reason}. Status: {line}. "
+                              f"Command: {lift_command(reason, self.io.orch_dir)}", key=f"restart-stall:{new}"))
+        return EXIT_STALLED
+
+    def _resume(self, st: dict) -> dict:
+        """3 + 4: resume a pause this restart may lift; at the cap, the reset step; the status after."""
+        if st.get("daemon_status") != "paused":
+            return st
+        reason = str(st.get("paused_reason") or "")
+        if owner_only(reason):
+            self.log(f"paused {reason}: a stop only George lifts — not resumed here")
+            return st
+        mine = reason.startswith("start:") or (self.paused_by_me and reason == "operator")
+        if not mine and not reason.startswith("max-consecutive:"):
+            self.log(f"paused {reason}: not this restart's pause (rule #19) — not resumed here")
+            return st
+        if not at_cap(st):
+            rc, out = self.io.cli("resume", "--reason", reason)
+            self.log(f"resume --reason {reason} rc {rc}: {out.strip()[:200]}")
+            st = self.io.status()
+            if st.get("daemon_status") != "paused" or not at_cap(st):
+                return st
+            reason = str(st.get("paused_reason") or "")
+        rc, out = self.io.cli("resume", "--reset-consecutive", "--reason", reason)   # [DAEMON-RESTART-CAP-RESET-1]
+        self.log(f"paused at the consecutive cap ({reason}): resume --reset-consecutive --reason {reason} rc {rc} "
+                 f"(Gemma's step, rule #6 / D-S7CORE71-04 rule A): {out.strip()[:200]}")
+        return self.io.status()
+
+
+def main(argv: Optional[list] = None, io: Optional[Io] = None) -> int:
+    ap = argparse.ArgumentParser(prog="restart_daemon.py", description=__doc__.split("\n\n")[0])
+    ap.add_argument("--mode", choices=("empty", "pause"), default="empty")
+    ap.add_argument("--why", default="")
+    ap.add_argument("--wait-max-s", type=float, default=WAIT_MAX_S)
+    ap.add_argument("--poll-s", type=float, default=POLL_S)
+    ap.add_argument("--log", default=None, help="append one summary line to this file")
+    ap.add_argument("--plan", action="store_true", help="read-only: print what it would do now")
+    a = ap.parse_args(argv)
+    r = Restart(io or Io(), a.mode, a.wait_max_s, a.poll_s)
+    if a.plan:
+        return r.plan()
+    rc = r.run()
+    if a.log:
+        with open(a.log, "a", encoding="utf-8") as fh:
+            fh.write(f"- {datetime.now():%H:%M} ET restart_daemon.py ({a.mode}{'; ' + a.why if a.why else ''}): exit "
+                     f"{rc} ({ {0: 'running', 1: 'not restarted', 3: 'restarted, not running — alerted'}.get(rc)}). "
+                     f"{r.io.status_line()}\n")
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
