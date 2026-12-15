@@ -14,6 +14,10 @@ derive: the PIN list from the patch, the A2 sizing floor. Each costs minutes; to
         gets one RULE #8 line "- `<file>` — not affected: ran unedited on the patched tree in the author's <leg> leg
         (<result>)". A hit the leg did not run is never written — it is listed TO REVIEW: the author re-pins it,
         grants it, or runs it. Honest by construction: a line is written only for a test that ran.
+  SCAN  [AUTOFILL-SCAN-NAMES-1] S7-CORE-85 (HXS1's step-4 draft was red twice on SCANLIT names the pinset leg had
+        run): each test file prefire's SCANLIT / GUARD refusal names (PREFIRE-SCAN-LITERAL-GREP, PREFIRE-PIN-GREP-SCAN-
+        CALLS) that the author's leg ran gets the same RULE #8 "not affected: ran unedited …" line; one it did not run
+        is listed TO REVIEW, never written. AUTOFILL_SCAN=off skips it.
   CHECK prefire.check(<brief>, enqueue=True) — the enqueue's own checks — is run last and its refusals printed.
         [DRAFT-AUTOFILL-1] when A1 refused (row not minted yet) the DRY / LIVE / CLAIM lines check skipped are added
         (prefire.dry_family_problems), and one prefire.draft_summary line says what is left before the mint
@@ -22,8 +26,10 @@ Without --write nothing is written (the plan is printed). Exit 0 only when nothi
 passes; 1 otherwise; 2 usage / unreadable brief. Read-only outside the brief: git grep at the merge target.
 """
 import argparse
+import os
 import re
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -35,6 +41,18 @@ _RUNTIME = re.compile(r"^(##\s*Estimated runtime:\s*)(\d+)(?:\s*-\s*(\d+))?(\s*m
 _RULE8 = re.compile(r"^##\s*RULE #8\b.*$", re.MULTILINE)
 _NEXT_H2 = re.compile(r"^##\s", re.MULTILINE)
 _HIT = re.compile(r"— (\S+) holds what this route's patch changes \((.*?)\) and no line under")
+_SCAN_HIT = re.compile(r"^(SCANLIT|GUARD) ❌ \S+ — (\S+) reads source text")
+SCAN_ENV = "AUTOFILL_SCAN"
+
+
+def scan_hits(failures: list) -> dict:
+    """[AUTOFILL-SCAN-NAMES-1] {test file: 'SCANLIT' / 'GUARD'} from prefire.check's refusal lines."""
+    out = {}
+    for f in failures:
+        m = _SCAN_HIT.search(f.strip())
+        if m:
+            out.setdefault(m.group(2), m.group(1))
+    return out
 
 
 def raise_runtime(text: str) -> tuple[str, list[str]]:
@@ -103,10 +121,26 @@ def main(argv=None) -> int:
         text = add_rule8_lines(text, ["- `%s` — not affected: ran unedited on the patched tree in the author's %s leg "
                                       "(%s)" % (f, a.leg, a.result) for f in write])
         said.append("PIN: %d RULE #8 line(s) for test files the %s leg ran" % (len(write), a.leg))
+    scan_write, scan_review = [], {}
+    if os.environ.get(SCAN_ENV, "").strip().lower() != "off":       # [AUTOFILL-SCAN-NAMES-1]
+        with tempfile.TemporaryDirectory(prefix="autofill-scan-") as tmp:   # judged with the PIN lines in place,
+            judged = Path(tmp) / brief.name                                  # on a copy: the brief is never touched
+            judged.write_text(text, encoding="utf-8")
+            sh = scan_hits(prefire.check(judged, enqueue=True))
+        scan_write = sorted(f for f in sh if f in ran and f not in write)
+        scan_review = {f: sh[f] for f in sh if f not in ran}
+        if scan_write:
+            text = add_rule8_lines(text, ["- `%s` — not affected: ran unedited on the patched tree in the author's %s "
+                                          "leg (%s)" % (f, a.leg, a.result) for f in scan_write])
+            said.append("SCAN: %d RULE #8 line(s) for SCANLIT / GUARD test files the %s leg ran"
+                        % (len(scan_write), a.leg))
     for line in said:
         print("· " + line)
     for f in review:
         print("TO REVIEW: %s — %s (re-pin, grant or run it; never written for you)" % (f, hits[f]))
+    for f in sorted(scan_review):
+        print("TO REVIEW: %s — %s names it and no leg ran it (run it unedited on the patched tree; never written for "
+              "you)" % (f, scan_review[f]))
     for p in other:
         print("✗ " + p)
     if a.write and said:
@@ -121,7 +155,7 @@ def main(argv=None) -> int:
         print("✗ prefire: " + f)
     problems, expected = prefire.draft_split(failures, brief)                  # [DRAFT-AUTOFILL-1]
     print("· " + prefire.draft_summary(problems, expected))
-    left = len(review) + len(other) + len(failures) + (0 if a.write or not said else 1)
+    left = len(review) + len(scan_review) + len(other) + len(failures) + (0 if a.write or not said else 1)
     print("READY for enqueue" if not left else "NOT ready — %d item(s) left" % left)
     return 0 if not left else 1
 

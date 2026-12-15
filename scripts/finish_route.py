@@ -29,6 +29,12 @@ Steps, in this order; the first red stops the run with one '✗ step <n> <name>:
               SCP_Kanban_v0-N.md mtime), rule #10; the finisher enforces the gap itself.
   7 enqueue   the filled brief is written to `briefs_dir`; `prefire.py --enqueue`; exit 0 => `queue_daemon.py enqueue`.
 --dry: steps 1–4 on the work copy; 5–7 are printed as "would …"; nothing is minted, written to briefs_dir or enqueued.
+[FINISH-STOP-MARKER-1] S7-CORE-85 (rule #32: a STOP marker is read before every enqueue; L-713): the spec's
+`stop_markers` (default `<briefs_dir>/../STOP`, the session's marker) are read before step 1, before the mint and
+before the enqueue; one present ⇒ a red, nothing (more) minted or enqueued. Lanes had read it only before starting.
+[FINISH-NO-LEGS-SAME-PATCH-1] S7-CORE-85: step 1 writes the patch's sha256 to <work>/legs/patch.sha256 after the legs
+pass; --no-legs reads it and is a red when it is missing or names another patch (the legs' logs were read as this
+patch's results — a patch re-cut after its legs could ride them).
 --rows N,…: the rows are already minted (a re-run after a step-7 red); step 5 is skipped, said.
 
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
@@ -105,6 +111,9 @@ class Env:
     def is_file(self, path: str) -> bool:
         return os.path.isfile(path)
 
+    def exists(self, path: str) -> bool:
+        return os.path.exists(path)
+
     def newest_bump(self, kdir: Path) -> float:
         times = [p.stat().st_mtime for p in kdir.glob("SCP_Kanban_v0-*.md")]
         return max(times) if times else 0.0
@@ -158,6 +167,8 @@ def load_spec(path: Path) -> dict:
     spec.setdefault("work", str(Path(spec["draft"]).parent / "finish"))
     spec.setdefault("ran_leg", "pinset")
     spec.setdefault("merge_target", "main")
+    spec["stop_markers"] = [os.path.expanduser(p) for p in spec.get("stop_markers")
+                            or [os.path.join(os.path.dirname(spec["briefs_dir"].rstrip("/")), "STOP")]]
     spec["min_gap_s"] = max(GAP_MIN_S, int(spec.get("min_gap_s") or GAP_MIN_S))
     spec.setdefault("max_wait_s", 1800)
     return spec
@@ -290,8 +301,34 @@ class Finisher:
                 raise Red("1 legs", "leg %s exit %d, expected %s — %s (log %s)"
                           % (leg["name"], rc, "non-zero (the RED leg)" if want_fail else "0", summary, log))
             self.say("· step 1 legs: %s exit %d ok — %s" % (leg["name"], rc, summary))
+        mark = self.work / "legs" / "patch.sha256"                  # [FINISH-NO-LEGS-SAME-PATCH-1]
+        if legs and not self.no_legs:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark.write_text(self.patch_sha() + "\n", encoding="utf-8")
+        elif legs:
+            try:
+                ran_on = mark.read_text(encoding="utf-8").strip()
+            except OSError:
+                raise Red("1 legs", "--no-legs, but %s records no leg run — run the legs" % mark)
+            now = self.patch_sha()
+            if ran_on != now:
+                raise Red("1 legs", "--no-legs, but the legs ran on patch %s and the patch is now %s — run the legs "
+                          "again on this patch" % (ran_on[:8], now[:8]))
         for leg in legs:
             self.values["LEG:%s" % leg["name"]] = leg_summary(self.work / "legs" / ("%s.log" % leg["name"]))
+
+    def patch_sha(self) -> str:
+        sha = self.env.run("sha", ["sha256sum", self.s["patch"]])[1].split()[:1]
+        if not sha or len(sha[0]) != 64:
+            raise Red("1 legs", "patch %s unreadable (sha256sum)" % self.s["patch"])
+        return sha[0]
+
+    def stop_check(self, step: str) -> None:
+        """[FINISH-STOP-MARKER-1] a STOP marker present ⇒ Red; nothing (more) minted or enqueued."""
+        for m in self.s["stop_markers"]:
+            if self.env.exists(m):
+                raise Red(step, "STOP marker %s is present — stand down; nothing (more) minted or enqueued (rule #32)"
+                          % m)
 
     def prepare(self) -> None:
         """The work copy: the draft (Depends-on written) with dummy rows and the patch sha filled in."""
@@ -493,6 +530,7 @@ class Finisher:
     def run(self) -> int:
         self.work.mkdir(parents=True, exist_ok=True)
         try:
+            self.stop_check("0 stop")
             self.step_legs()
             self.step_autofill()
             if self.dry:
@@ -505,8 +543,11 @@ class Finisher:
                             Path(self.s["briefs_dir"]) / self.s["brief"]))
                 return 0
             self.quiet_mint_ready()
+            if not self.given_rows:
+                self.stop_check("5 mint")
             nums = self.step_mint()
             self.step_wait()
+            self.stop_check("7 enqueue")
             self.step_enqueue(nums)
         except Red as e:
             self.say(str(e))
