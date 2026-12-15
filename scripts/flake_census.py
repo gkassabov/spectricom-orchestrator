@@ -8,7 +8,7 @@ Why: on 12-13/14 a lane read one night's route logs and called src/shell/__tests
 flake ledger, which keeps 14 days, held 3. Rule #17 ("the same flaky test seen twice → a bug row and a fix row now")
 was being answered from the wrong record. This script is that census: read-only, every source the archive keeps.
 
-  python3 scripts/flake_census.py [--repo R] [--file SUBSTR] [--since YYYY-MM-DD] [--twice] [--json]
+  python3 scripts/flake_census.py [--repo R] [--file SUBSTR] [--since YYYY-MM-DD] [--since-fix] [--twice] [--json]
 
 Sources (each read-only; a missing one is said and skipped, an unreadable one is said and the counts are partial):
   routes     sit-archive/orchestrator-unit-log.json — every route unit gate, its `flaky_files` (route = branch.ref)
@@ -20,10 +20,25 @@ Sources (each read-only; a missing one is said and skipped, an unreadable one is
 A sighting is one run: a route counts once however often it was re-gated; a full gate counts once per start time
 (its `-ondemand-` twin is the same run). TWICE-SEEN = two or more runs (FLAKE_REPEAT_AT, as the gate's ledger).
 Exit: 0 the census printed (partial or not, said) · 1 no source readable · 2 usage.
+
+[GATE-ERROR-ARCHIVE-1] (S7-CORE-85 Lane ORCH2) the error text of a sighting. orchestrator.py appends, for every
+newly-failing file of a route unit gate and of a full gate (nightly or on demand), one JSON line per failed test to
+sit-archive/gate-failure-errors.jsonl: {at, repo, run, kind, trigger, file, test, outcome, class, first} — `run` the
+census's own run id (route:<branch> · full-gate:<YYYYMMDD-HHMMSS>), `first` the test's first error line, `class`
+error_class(first). error_records / append_errors below build and write them (ORCH_GATE_ERRORS=off: nothing written).
+[FLAKE-CENSUS-SAME-ERROR-1] each TWICE-SEEN file (and a --file query) gets one `error:` line under its row: SAME ERROR
+(every run with text has one class and shape), DIFFERENT ERRORS (two or more), one run's text, or none archived — so a
+harness fix is evidenced by the error it stops, not by a count. A route run older than the jsonl is read from the unit
+log's `confirm_errors` (its file's first line; the test is not named there).
+[FLAKE-CENSUS-SINCE-FIX-1] --since-fix counts each file only from the commit that last changed it (its repo's
+project_dir in config/repos.yaml, `git log -1` on the merge target) — rule #17 / D-S7CORE83-08's "since the file's
+last fix commit"; a file whose commit cannot be read is counted over the whole archive and said.
 """
 import argparse
 import json
+import os
 import re
+import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +53,76 @@ _FG_TS = re.compile(r"full-gate-(?:ondemand-)?(\d{8})-(\d{6})\.log$")
 _CLEAN = re.compile(r"unit-confirm: CLEAN — every (newly-failing file|extra failing test) passed alone \(flaky\): (.+)$")
 _FAIL = re.compile(r"unit-confirm: FAIL — .*?; flaky: (.+)$")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
+# [GATE-ERROR-ARCHIVE-1] the per-test error lines the gates append (orchestrator.py _gate_errors_note)
+GATE_ERRORS = "gate-failure-errors.jsonl"
+GATE_ERRORS_VAR = "ORCH_GATE_ERRORS"              # `off` ⇒ the gates append nothing
+ERROR_LINE_CHARS = 200                            # == orchestrator._GATE_STDERR_LINE_CHARS (asserted in the test)
+SHAPE_CHARS = 120
+_CLASS = re.compile(r"^\s*([A-Za-z_][\w.]*(?:Error|Exception))\b")   # == gate_fingerprint._CLASS (test-asserted)
+_TIMEOUT = re.compile(r"timed out|timeout", re.IGNORECASE)
+_HEX = re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b")
+_NUM = re.compile(r"\d+(?:\.\d+)?")
+_WS = re.compile(r"\s+")
+
+
+def error_class(first) -> str:
+    """The class of one first error line — gate_fingerprint.error_class([first]) (asserted in the test): a leading
+    `XxxError` / `XxxException`, `Timeout`, `Error`, `other`; `unconfirmed` when there is no line."""
+    if not first:
+        return "unconfirmed"
+    s = _ANSI.sub("", str(first)).strip()
+    m = _CLASS.match(s)
+    if m:
+        return m.group(1).rsplit(".", 1)[-1]
+    if _TIMEOUT.search(s):
+        return "Timeout"
+    if s.startswith("Error:") or s.startswith("Error "):
+        return "Error"
+    return "other"
+
+
+def error_shape(first) -> str:
+    """A first error line with what varies run to run made constant — hex ids → H, numbers → N, whitespace one space,
+    ≤ SHAPE_CHARS. Two runs whose lines have one class and one shape failed with THE SAME ERROR."""
+    s = _ANSI.sub("", str(first or "")).strip()
+    return _WS.sub(" ", _NUM.sub("N", _HEX.sub("H", s)))[:SHAPE_CHARS]
+
+
+def _test_file(test: str) -> str:
+    """The file of a test id `file > suite > test` (vitest) or `file::test` (pytest)."""
+    return test.split(" > ", 1)[0].split("::", 1)[0].strip()
+
+
+def error_records(repo: str, run: str, at: str, kind: str, files: dict, failing_tests=(), test_errors=None,
+                  flaky=(), trigger: str = "") -> list:
+    """[GATE-ERROR-ARCHIVE-1] one record per failed test of each newly-failing file in `files` ({file: its first error
+    lines}, the gate's confirm_errors): the test's own first error line (`test_errors`), else its file's first line,
+    else None. A file none of whose failing tests is named is one record with test None. `outcome` is `flaky` for a
+    file in `flaky` (it passed alone), else `failed`."""
+    flaky, tests, test_errors = set(flaky or ()), tuple(failing_tests or ()), dict(test_errors or {})
+    out = []
+    for f in sorted(files or {}):
+        lines = [str(x) for x in ((files or {}).get(f) or ()) if str(x).strip()]
+        for t in (sorted(t for t in tests if _test_file(t) == f) or [None]):
+            first = (test_errors.get(t) if t else None) or (lines[0] if lines else None)
+            first = _ANSI.sub("", str(first)).strip()[:ERROR_LINE_CHARS] if first else None
+            out.append({"at": at, "repo": repo, "run": run, "kind": kind, **({"trigger": trigger} if trigger else {}),
+                        "file": f, "test": t, "outcome": "flaky" if f in flaky else "failed",
+                        "class": error_class(first), "first": first})
+    return out
+
+
+def append_errors(archive: Path, records: list) -> int:
+    """[GATE-ERROR-ARCHIVE-1] append `records` to <archive>/gate-failure-errors.jsonl, one JSON line each; returns how
+    many. ORCH_GATE_ERRORS=off, or no records → 0 and nothing written. Raises on an unwritable archive (the gate's
+    caller logs it; a note, never a verdict)."""
+    if not records or os.environ.get(GATE_ERRORS_VAR, "").strip().lower() == "off":
+        return 0
+    Path(archive).mkdir(parents=True, exist_ok=True)
+    with open(Path(archive) / GATE_ERRORS, "a", encoding="utf-8") as fh:
+        for r in records:
+            fh.write(json.dumps(r, sort_keys=True, ensure_ascii=False) + "\n")
+    return len(records)
 
 
 def _file_of(item: str) -> str:
@@ -144,8 +229,9 @@ def read_full_gates(logs_dir: Path, subdirs: dict, notes: list) -> list:
     return out, n_logs > 0
 
 
-def census(sightings: list, repo: str = "", file_sub: str = "", since: str = "") -> dict:
-    """{repo: {file: {runs, routes, full_gates, first, last, twice}}} — one run counted once."""
+def census_runs(sightings: list, repo: str = "", file_sub: str = "", since: str = "") -> dict:
+    """{repo: {file: {run id: its earliest sighting}}} — the runs census() counts (FLAKE-CENSUS-SAME-ERROR-1 reads
+    their error text by run id)."""
     seen: dict = {}
     for s in sightings:
         if repo and s["repo"] != repo:
@@ -158,6 +244,12 @@ def census(sightings: list, repo: str = "", file_sub: str = "", since: str = "")
         prev = runs.get(s["run"])
         if prev is None or (s["at"] and (not prev["at"] or s["at"] < prev["at"])):
             runs[s["run"]] = s
+    return seen
+
+
+def census(sightings: list, repo: str = "", file_sub: str = "", since: str = "") -> dict:
+    """{repo: {file: {runs, routes, full_gates, first, last, twice}}} — one run counted once."""
+    seen = census_runs(sightings, repo, file_sub, since)
     report: dict = {}
     for r, files in seen.items():
         for f, runs in files.items():
@@ -181,11 +273,169 @@ def collect(archive: Path, logs_dir: Path, repos_yaml: Path) -> tuple:
     return u + led + fg, notes, (u_ok or l_ok or f_ok)
 
 
-def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = False) -> list:
+# ── [FLAKE-CENSUS-SAME-ERROR-1] same error, or a different one, run to run ──────────────────────────────────────────
+def read_errors(archive: Path, notes: list) -> dict:
+    """{(repo, run, file): [{"test", "class", "shape", "first"}]} — from gate-failure-errors.jsonl, then, for a
+    (repo, run, file) the jsonl does not hold, the unit log's `confirm_errors` (route runs: the file's first error
+    line, test None). Read-only; a bad jsonl line is skipped and counted; a missing / unreadable source is said."""
+    out: dict = {}
+    path = Path(archive) / GATE_ERRORS
+    if path.exists():
+        bad, n = 0, 0
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            notes.append(f"⚠ errors: {path} unreadable ({type(e).__name__}) — no archived error lines read")
+            text = ""
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                r = json.loads(line)
+                key = (str(r["repo"]), str(r["run"]), str(r["file"]))
+            except (ValueError, KeyError, TypeError):
+                bad += 1
+                continue
+            n += 1
+            first = r.get("first")
+            out.setdefault(key, []).append({"test": r.get("test"), "class": error_class(first),
+                                            "shape": error_shape(first) if first else "", "first": first})
+        notes.append(f"errors: {n} archived error line(s) read from {GATE_ERRORS}"
+                     + (f"; {bad} unreadable line(s) skipped" if bad else ""))
+    else:
+        notes.append(f"errors: {GATE_ERRORS} not written yet — route runs read from the unit log's confirm_errors only")
+    try:
+        entries = json.loads((Path(archive) / UNIT_LOG).read_text())
+        entries = entries if isinstance(entries, list) else []
+    except (OSError, ValueError):
+        entries = []
+    added = 0
+    for e in entries:
+        errs = e.get("confirm_errors") if isinstance(e, dict) else None
+        ref = (e.get("branch") or {}).get("ref") if isinstance(e, dict) and isinstance(e.get("branch"), dict) else None
+        if not isinstance(errs, dict) or not ref:
+            continue
+        for f, lines in errs.items():
+            key = (str(e.get("repo_name") or "?"), f"route:{ref}", str(f))
+            if key in out:
+                continue
+            first = next((str(x) for x in (lines or ()) if str(x).strip()), None)
+            out[key] = [{"test": None, "class": error_class(first), "shape": error_shape(first) if first else "",
+                         "first": first}]
+            added += 1
+    if added:
+        notes.append(f"errors: {added} route file sighting(s) read from the unit log's confirm_errors")
+    return out
+
+
+def error_verdicts(runs_by_file: dict, errors: dict) -> dict:
+    """{repo: {file: {"verdict", "runs", "with_text", "kinds": [{"class", "shape", "first", "runs", "tests"}]}}} over
+    the runs census_runs() counted. verdict: `same` (≥ 2 runs with text, one class + shape) · `different` (≥ 2 kinds)
+    · `one` (one run with text) · `none` (no run with text). A run with several failed tests adds each kind once."""
+    out: dict = {}
+    for repo, files in runs_by_file.items():
+        for f, runs in files.items():
+            kinds: dict = {}
+            with_text = 0
+            for run in runs:
+                recs = [x for x in errors.get((repo, run, f), ()) if x.get("first")]
+                if not recs:
+                    continue
+                with_text += 1
+                for k in {(x["class"], x["shape"]) for x in recs}:
+                    d = kinds.setdefault(k, {"class": k[0], "shape": k[1], "runs": 0, "tests": set(),
+                                             "first": next(x["first"] for x in recs if (x["class"], x["shape"]) == k)})
+                    d["runs"] += 1
+                    d["tests"] |= {x["test"] for x in recs if x.get("test") and (x["class"], x["shape"]) == k}
+            ks = sorted(kinds.values(), key=lambda d: (-d["runs"], d["class"], d["shape"]))
+            verdict = ("none" if not with_text else "one" if with_text == 1 and len(ks) == 1
+                       else "same" if len(ks) == 1 else "different")
+            out.setdefault(repo, {})[f] = {"verdict": verdict, "runs": len(runs), "with_text": with_text,
+                                           "kinds": [{**d, "tests": sorted(d["tests"])} for d in ks]}
+    return out
+
+
+def _kind_said(d: dict, width: int = SHAPE_CHARS) -> str:
+    """`<shape>` when the shape starts with its class, else `<class>: <shape>` (a Timeout's line starts `Error:`)."""
+    s = d["shape"][:width]
+    return s if s.startswith(d["class"]) else f"{d['class']}: {s}"
+
+
+def error_line(v: dict) -> str:
+    """The one `error:` line under a file's row."""
+    n, t = v["runs"], v["with_text"]
+    if v["verdict"] == "none":
+        return f"error: no error text archived (0 of {n} runs)"
+    k = v["kinds"]
+    if v["verdict"] in ("same", "one"):
+        head = "SAME ERROR" if v["verdict"] == "same" else "one run's error"
+        return f"error: {head} in {t} of {n} runs — {_kind_said(k[0])}"
+    return (f"error: DIFFERENT ERRORS in {t} of {n} runs — {len(k)} kinds: "
+            + " · ".join(f"×{d['runs']} \"{_kind_said(d, 60)}\"" for d in k[:4])
+            + (f" · +{len(k) - 4} more" if len(k) > 4 else ""))
+
+
+# ── [FLAKE-CENSUS-SINCE-FIX-1] count from the file's last change ────────────────────────────────────────────────────
+def repo_dirs(repos_yaml: Path) -> dict:
+    """{repo name: (project_dir, merge_target)} from config/repos.yaml; {} when unreadable."""
+    try:
+        import yaml
+        data = yaml.safe_load(Path(repos_yaml).read_text()) or {}
+    except Exception:
+        return {}
+    repos = data.get("repos", data) if isinstance(data, dict) else {}
+    if not isinstance(repos, dict):
+        return {}
+    return {n: (str(r["project_dir"]), str(r.get("merge_target") or "main"))
+            for n, r in repos.items() if isinstance(r, dict) and r.get("project_dir")}
+
+
+def git_last_change(project_dir: str, ref: str, file: str):
+    """(sha, committed-at as a local naive ISO string) of the last commit on `ref` that changed `file`; None when
+    git cannot say (no repo, no such file in history). Read-only: `git log` only."""
+    try:
+        r = subprocess.run(["git", "-C", project_dir, "log", "-1", "--format=%H %cI", ref, "--", file],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = (r.stdout or "").split()
+    if r.returncode != 0 or len(parts) != 2:
+        return None
+    try:
+        at = datetime.fromisoformat(parts[1]).astimezone().replace(tzinfo=None).isoformat()
+    except ValueError:
+        return None
+    return parts[0], at
+
+
+def since_fix(sightings: list, repos_yaml: Path, notes: list, last_change=None) -> tuple:
+    """(the sightings after their file's last change, {(repo, file): (sha, at) or None}). A file whose change cannot
+    be read keeps every sighting, and is said. `last_change` defaults to git_last_change (looked up per call)."""
+    last_change = last_change or git_last_change
+    dirs, fixes, kept = repo_dirs(repos_yaml), {}, []
+    for s in sightings:
+        key = (s["repo"], s["file"])
+        if key not in fixes:
+            d = dirs.get(s["repo"])
+            fixes[key] = last_change(d[0], d[1], s["file"]) if d else None
+        fx = fixes[key]
+        if fx is None or (s["at"] and s["at"] > fx[1]):
+            kept.append(s)
+    unknown = sorted({f"{r}:{f}" for (r, f), fx in fixes.items() if fx is None})
+    notes.append(f"since-fix: {len(fixes) - len(unknown)} file(s) counted from their last change"
+                 + (f"; {len(unknown)} with no readable last change — counted over the whole archive" if unknown
+                    else ""))
+    return kept, fixes
+
+
+def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = False, errors=None, fixes=None) -> list:
+    """The census in words. `errors` (error_verdicts) adds one `error:` line under each TWICE-SEEN row (every row of a
+    --file query); `fixes` (since_fix) one `since:` line under each row. Neither line repeats the file path."""
     lines = [f"FLAKE CENSUS — from the archive (rule #17: {FLAKE_REPEAT_AT}+ runs = TWICE-SEEN → bug row + fix row)"]
     lines += [f"  {n}" for n in notes]
     if file_sub and not any(report.values()):
-        lines.append(f"  {file_sub}: seen 0 times in the archive")
+        lines.append(f"  {file_sub}: seen 0 times in the archive" + (" since its last change" if fixes is not None
+                                                                     else ""))
         return lines
     for r in sorted(report):
         rows = sorted(report[r].items(), key=lambda kv: (-kv[1]["runs"], kv[0]))
@@ -197,6 +447,13 @@ def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = Fals
             tag = "  TWICE-SEEN" if s["twice"] else ""
             lines.append(f"    {s['runs']:>3}  routes {s['routes']} · full gates {s['full_gates']} · first {s['first']} · "
                          f"last {s['last']}  {f}{tag}")
+            if fixes is not None:
+                fx = fixes.get((r, f))
+                lines.append(f"         since: its last change {fx[0][:7]} {fx[1][:16]}" if fx else
+                             "         since: last change unreadable — counted over the whole archive")
+            v = (errors or {}).get(r, {}).get(f)
+            if v is not None and (s["twice"] or file_sub):
+                lines.append(f"         {error_line(v).replace(f, '<this file>')}")
     n_twice = sum(1 for r in report.values() for s in r.values() if s["twice"])
     lines.append(f"  total: {sum(len(r) for r in report.values())} file(s), {n_twice} TWICE-SEEN")
     return lines
@@ -208,6 +465,8 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
     ap.add_argument("--repo", default="")
     ap.add_argument("--file", default="", help="substring of a test file path; 0 sightings is said")
     ap.add_argument("--since", default="", help="YYYY-MM-DD; default: the whole archive")
+    ap.add_argument("--since-fix", action="store_true",
+                    help="count each file only after the commit that last changed it (rule #17, D-S7CORE83-08)")
     ap.add_argument("--twice", action="store_true", help="only TWICE-SEEN files")
     ap.add_argument("--json", action="store_true")
     try:
@@ -218,12 +477,19 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
         print(f"--since {a.since!r}: want YYYY-MM-DD", file=out)
         return 2
     sightings, notes, readable = collect(archive, logs_dir, repos_yaml)
+    fixes = None
+    if a.since_fix:   # [FLAKE-CENSUS-SINCE-FIX-1] only the files asked about are looked up
+        sightings = [s for s in sightings if (not a.repo or s["repo"] == a.repo) and (not a.file or a.file in s["file"])]
+        sightings, fixes = since_fix(sightings, repos_yaml, notes)
     report = census(sightings, a.repo, a.file, a.since)
+    errors = error_verdicts(census_runs(sightings, a.repo, a.file, a.since), read_errors(archive, notes))  # SAME-ERROR-1
     if a.json:
-        print(json.dumps({"notes": notes, "repeat_at": FLAKE_REPEAT_AT, "report": report}, indent=1, sort_keys=True),
-              file=out)
+        doc = {"notes": notes, "repeat_at": FLAKE_REPEAT_AT, "report": report, "errors": errors}
+        if fixes is not None:
+            doc["since_fix"] = {f"{r}:{f}": (list(fx) if fx else None) for (r, f), fx in sorted(fixes.items())}
+        print(json.dumps(doc, indent=1, sort_keys=True), file=out)
     else:
-        print("\n".join(words(report, notes, a.file, a.twice)), file=out)
+        print("\n".join(words(report, notes, a.file, a.twice, errors=errors, fixes=fixes)), file=out)
     return 0 if readable else 1
 
 

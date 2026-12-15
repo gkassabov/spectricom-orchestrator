@@ -642,6 +642,128 @@ def stop_auth_watch(daemon) -> None:
         stop.set()
 
 
+# [DAEMON-CLOCK-STEP-WATCH-1] S7-CORE-85 Lane ORCH2. 2026-12-15 the WSL wall clock stepped BACK ~0.8 s mid-gate after
+# the 02:20 reboot (Lane RED: Medplum and docker stamps 14:40:51.517Z → 14:40:50.709Z); Medplum signs tokens
+# not-before "now" with no tolerance, so the catch-up full gate's SIT afterAll was refused and the gate went BLOCKED —
+# and nothing on the pipeline said the clock had moved: a lane found it by hand from service logs. A thread beside the
+# loop (as the executor-auth watch) reads wall − monotonic every CLOCK_WATCH_EVERY_S; the monotonic clock is never
+# stepped, so a drop of CLOCK_STEP_BACK_S or more is the wall clock stepping back. Each step: one log line, one
+# record in state/clock-steps.json (newest CLOCK_STEPS_KEEP), one record-only owner alert `clock-step` (Gemma reads
+# it; no toast). `status` line 1 says the newest step of the last CLOCK_STEP_SHOW_H hours; `status --json` carries
+# them as `clock_steps`. A forward jump (host sleep / resume) is not a step back and is not said. Reads, never
+# changes a verdict, a pause or a route. ORCH_CLOCK_WATCH=off: no thread.
+CLOCK_WATCH_VAR = "ORCH_CLOCK_WATCH"
+CLOCK_WATCH_EVERY_S = 5
+CLOCK_STEP_BACK_S = 0.25
+CLOCK_STEPS_NAME = "clock-steps.json"
+CLOCK_STEPS_KEEP = 50
+CLOCK_STEP_SHOW_H = 24
+CLOCK_STEP_KIND = "clock-step"                    # owner_alert.KINDS / RECORD_ONLY_KINDS
+
+
+def clock_steps_file() -> Path:
+    """state/clock-steps.json, resolved per call like auth_alert_file()."""
+    return ORCH_DIR / "state" / CLOCK_STEPS_NAME
+
+
+def clock_offset(wall: Callable = time.time, mono: Callable = time.monotonic) -> float:
+    """wall − monotonic, seconds: constant while the wall clock only runs; it drops by exactly a step back."""
+    return wall() - mono()
+
+
+def clock_step(prev: float, cur: float, wall_now: float) -> Optional[dict]:
+    """The step back between two offsets, or None (no drop of CLOCK_STEP_BACK_S or more)."""
+    back = prev - cur
+    if back < CLOCK_STEP_BACK_S:
+        return None
+    after = datetime.fromtimestamp(wall_now)
+    return {"at": after.isoformat(timespec="milliseconds"), "back_s": round(back, 3), "pid": os.getpid()}
+
+
+def clock_step_text(s: dict) -> str:
+    return (f"the wall clock stepped BACK {s['back_s']:.2f} s at {s['at']} (the monotonic clock did not) — a token "
+            f"signed in that window is 'not yet valid' to a service with no clock tolerance (Medplum nbf); a gate "
+            f"red in that window is environment, not product (rule #3: read it before calling it)")
+
+
+def record_clock_step(s: dict) -> str:
+    """Log line + state/clock-steps.json (newest CLOCK_STEPS_KEEP) + one record-only owner alert; what it did."""
+    text = clock_step_text(s)
+    print(f"[QUEUE] ⏱ CLOCK STEP: {text}")
+    try:
+        steps = clock_steps()
+        steps.append(s)
+        clock_steps_file().parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(clock_steps_file(), steps[-CLOCK_STEPS_KEEP:])
+    except OSError as e:
+        print(f"[QUEUE] could not write {clock_steps_file()}: {e}")
+    return owner_push(CLOCK_STEP_KIND, f"Clock step: {text}", key=f"{CLOCK_STEP_KIND}:{s['at']}")
+
+
+def clock_steps() -> list:
+    """The recorded steps, oldest first ([] when none or unreadable)."""
+    try:
+        got = json.loads(clock_steps_file().read_text())
+    except (OSError, ValueError):
+        return []
+    return [x for x in got if isinstance(x, dict) and x.get("at")] if isinstance(got, list) else []
+
+
+def clock_step_line(steps: list, now: Optional[datetime] = None) -> str:
+    """The status segment: the newest step of the last CLOCK_STEP_SHOW_H hours and how many there were; '' when none."""
+    now = now or datetime.now()
+    recent = []
+    for s in steps:
+        try:
+            if now - datetime.fromisoformat(str(s["at"])) <= timedelta(hours=CLOCK_STEP_SHOW_H):
+                recent.append(s)
+        except (ValueError, TypeError):
+            continue
+    if not recent:
+        return ""
+    s = recent[-1]
+    more = f" ({len(recent)} in {CLOCK_STEP_SHOW_H} h)" if len(recent) > 1 else ""
+    return f"⏱ clock stepped back {float(s.get('back_s') or 0):.2f} s at {str(s['at'])[5:19].replace('T', ' ')}{more}"
+
+
+def start_clock_watch(daemon, every_s: Optional[float] = None, wall: Callable = time.time,
+                      mono: Callable = time.monotonic, stop: Optional[threading.Event] = None
+                      ) -> Optional[threading.Thread]:
+    """The clock watch thread (daemon=True), until `stop` is set (stop_clock_watch) or the daemon's status is
+    "stopped". None when ORCH_CLOCK_WATCH=off."""
+    if os.environ.get(CLOCK_WATCH_VAR, "").strip().lower() == "off":
+        print(f"[QUEUE] ⏱ clock watch: OFF ({CLOCK_WATCH_VAR}=off)")
+        return None
+    every = every_s or CLOCK_WATCH_EVERY_S
+    stop = stop or threading.Event()
+    daemon._clock_watch_stop = stop
+    prev = [clock_offset(wall, mono)]
+
+    def _loop():
+        while not stop.wait(every) and daemon.status != "stopped":
+            try:
+                cur = clock_offset(wall, mono)
+                s = clock_step(prev[0], cur, wall())
+                prev[0] = cur
+                if s is not None:
+                    record_clock_step(s)
+            except Exception as e:   # never takes the daemon down
+                print(f"[QUEUE] ⏱ clock watch: reading failed ({e})")
+
+    t = threading.Thread(target=_loop, daemon=True, name="clock-step-watch")
+    t.start()
+    print(f"[QUEUE] ⏱ clock watch: every {every}s — a wall-clock step back of {CLOCK_STEP_BACK_S}s or more is logged, "
+          f"recorded in state/{CLOCK_STEPS_NAME} and alerted (record only); {CLOCK_WATCH_VAR}=off stops it")
+    return t
+
+
+def stop_clock_watch(daemon) -> None:
+    """Ends the watch start_clock_watch began for `daemon` (nothing when none)."""
+    stop = getattr(daemon, "_clock_watch_stop", None)
+    if stop is not None:
+        stop.set()
+
+
 # [EXECUTOR-DEFAULT-1] S7-CORE-16 · D-S7CORE15-01. A brief with no `#!queue model=… effort=…` header
 # runs canon_assert's one default, or TONI_MODEL / TONI_EFFORT set at daemon start. queue-state.json
 # persists the model/effort a daemon ran with, but a later daemon never APPLIES them: no command an
@@ -3987,6 +4109,7 @@ def main(argv: list) -> int:
         d = QueueDaemon()
         d.start_running = bool(argv)   # [ORCH-CONTROL-SCOPE-1] C2
         start_auth_watch(d)            # [EXECUTOR-AUTH-WATCH-1] beside the loop, routes running or not
+        start_clock_watch(d)           # [DAEMON-CLOCK-STEP-WATCH-1] beside the loop too
         try:
             d.run_loop()
         except KeyboardInterrupt:
@@ -3994,6 +4117,7 @@ def main(argv: list) -> int:
             print("\\nQueue daemon stopped.")
         finally:
             stop_auth_watch(d)         # [EXECUTOR-AUTH-WATCH-1] the watch ends with the loop
+            stop_clock_watch(d)        # [DAEMON-CLOCK-STEP-WATCH-1]
         return 0
     cmd = argv[0]
     if cmd in ("kill", "unkill"):
@@ -4087,6 +4211,8 @@ def main(argv: list) -> int:
         cb = st.get("current_batch") if isinstance(st.get("current_batch"), dict) else {}
         qwait = prefire.queue_waits(QUEUE_DIR, skip=(cb.get("file"),))   # [QUEUE-WAIT-RECORD-1]
         qwait_seg = queue_wait_line(qwait)
+        csteps = clock_steps()                     # [DAEMON-CLOCK-STEP-WATCH-1]
+        clock_seg = clock_step_line(csteps)
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
@@ -4094,7 +4220,8 @@ def main(argv: list) -> int:
                   + (f" | {auth_alert_line(alert)}" if alert else "")
                   + (f" | {apin_seg}" if apin_seg else "")
                   + (f" | {cap_seg}" if cap_seg else "")
-                  + (f" | {qwait_seg}" if qwait_seg else ""))
+                  + (f" | {qwait_seg}" if qwait_seg else "")
+                  + (f" | {clock_seg}" if clock_seg else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
@@ -4106,6 +4233,7 @@ def main(argv: list) -> int:
         r["queue_depth"] = queue_depth(st)   # [QUEUE-DEPTH-2] queued briefs not firing, and whether below the floor
         r["cap_stall"] = cap_seg or None     # [CAP-STALL-STATUS-1] the cap holding a pause of another name; None otherwise
         r["queue_wait"] = qwait               # [QUEUE-WAIT-RECORD-1] queued briefs past the floor ([] when none)
+        r["clock_steps"] = csteps[-10:]       # [DAEMON-CLOCK-STEP-WATCH-1] the newest recorded steps ([] when none)
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])

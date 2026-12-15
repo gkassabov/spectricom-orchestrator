@@ -3437,6 +3437,7 @@ class UnitSuiteRun:
     load_denied: tuple = ()
     linked_realpaths: tuple = ()
     file_errors: Optional[dict] = None
+    test_errors: Optional[dict] = None   # [GATE-ERROR-ARCHIVE-1] {failing test id: its first error line}; None ⇒ unread
 
     @property
     def collection(self) -> Optional[str]:
@@ -3889,6 +3890,43 @@ def _unit_file_errors(raw: str, elide: Optional[str] = None) -> dict:
     return out
 
 
+# [GATE-ERROR-ARCHIVE-1] pytest's `FAILED <file>::<test> - <message>`, the test id kept (as failing_tests names it)
+_UNIT_PYTEST_FAILED_TEST_MSG_RE = re.compile(r"^(?:FAILED|ERROR)\s+(\S+?\.py(?:::\S+)?)\s+-\s+(.+?)\s*$")
+
+
+def _unit_test_errors(raw: str, elide: Optional[str] = None) -> dict:
+    """[GATE-ERROR-ARCHIVE-1] {failing test id: its first error line} — the first line under a vitest
+    `FAIL <file> > <suite> > <test>` header (the id as failing_tests spells it), or pytest's `FAILED <file>::<test> -
+    <message>`; ≤ _GATE_STDERR_LINE_CHARS; a line naming the env_file (or any `.env`) is elided, as _unit_file_errors.
+    A file-level header (no ` > `) names no test and is skipped."""
+    out: dict = {}
+
+    def said(line: str) -> str:
+        s = line.strip()
+        if (elide and elide in s) or _UNIT_ENV_TOKEN_RE.search(s):
+            return f"<a line naming {elide or '.env'}, elided — its values are never logged>"
+        return s[:_GATE_STDERR_LINE_CHARS]
+    cur = None
+    for line in _ANSI_RE.sub("", raw or "").splitlines():
+        if not line.strip():
+            continue
+        m = _UNIT_FAIL_HEAD_RE.match(line)
+        if m:
+            head = _unit_strip_project(m.group(1))
+            cur = f"{_unit_test_file(head)} > {head.split(' > ', 1)[1]}" if " > " in head else None
+            continue
+        if _UNIT_BLOCK_END_RE.match(line):
+            cur = None
+            continue
+        if cur and cur not in out:
+            out[cur] = said(line)
+            continue
+        p = _UNIT_PYTEST_FAILED_TEST_MSG_RE.match(line)
+        if p:
+            out.setdefault(_norm_test_path(p.group(1)), said(p.group(2)))
+    return out
+
+
 def _unit_unloadable(*runs) -> dict:
     """G-A2: {file: denied path} over the given runs' vite-fs-deny files (None runs skipped)."""
     out: dict = {}
@@ -4028,7 +4066,8 @@ def _run_unit_suite(cmd: str, cwd: Path, ref: str, timeout: Optional[int] = None
         linked = _UNIT_LINKED.get(str(cwd), ())
         try:
             evidence = {"load_denied": _unit_load_denied(raw, linked, cwd), "linked_realpaths": linked,
-                        "file_errors": _unit_file_errors(raw, _gate_env_file(Path(cwd))[0])}
+                        "file_errors": _unit_file_errors(raw, _gate_env_file(Path(cwd))[0]),
+                        "test_errors": _unit_test_errors(raw, _gate_env_file(Path(cwd))[0])}   # GATE-ERROR-ARCHIVE-1
         except Exception as e:   # evidence only: a parse that raises costs the evidence, never the run
             log.warning(f"⚠️  Unit run {ref}: load/error evidence not read ({type(e).__name__}: {e})")
             evidence = {"linked_realpaths": linked}
@@ -6292,6 +6331,39 @@ def _gate_fingerprint_note(source: str, entries: list, archive: Path) -> Optiona
         return None
 
 
+# ── [GATE-ERROR-ARCHIVE-1] S7-CORE-85 Lane ORCH2: the failure text the flake census reads ──────────────────────────────
+# Rule #17 (D-S7CORE83-08) counts a flaky file from the archive, but a harness fix could not be evidenced: the archive
+# kept no per-test error text (a route's unit log kept ≤5 lines per newly-failing FILE; a full gate's only in its
+# latest state file — the history drops them). Each route unit gate and each full gate (nightly / on demand) now
+# appends, per failed test of each newly-failing file, one JSON line to sit-archive/gate-failure-errors.jsonl — the
+# census's own run id, the test id, its first error line and error class (scripts/flake_census.py error_records /
+# append_errors). Never raises; never changes a verdict; ORCH_GATE_ERRORS=off writes nothing.
+_FULL_GATE_RUN_RE = re.compile(r"full-gate-(?:ondemand-)?(\d{8})-(\d{6})\.log$")   # == flake_census._FG_TS
+
+
+def _gate_errors_note(archive: Path, run: str, kind: str, files: Optional[dict], failing_tests=(),
+                      test_errors: Optional[dict] = None, flaky=(), trigger: str = "",
+                      at: Optional[str] = None) -> int:
+    """GATE-ERROR-ARCHIVE-1: append the error records of one gate run; the number written (0: off, nothing newly
+    failing, or not written — said)."""
+    if not files or os.environ.get("ORCH_GATE_ERRORS", "").strip().lower() == "off":
+        return 0
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "flake_census_gate_errors", Path(__file__).resolve().parent / "scripts" / "flake_census.py")
+        fc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fc)
+        recs = fc.error_records(ACTIVE_REPO_NAME, run, at or datetime.now().isoformat(), kind, files,
+                                failing_tests=failing_tests, test_errors=test_errors, flaky=flaky, trigger=trigger)
+        n = fc.append_errors(archive, recs)
+        log.info(f"🧾 gate errors: {n} failed-test line(s) archived for {run} ({fc.GATE_ERRORS})")
+        return n
+    except Exception as e:   # noqa: BLE001 — a note, never a verdict
+        log.warning(f"⚠️  gate errors not archived ({type(e).__name__}: {e}) — the verdict stands")
+        return 0
+
+
 def _log_unit_outcome(archive: Path, repo_path: Path, o: UnitGateOutcome):
     """Append the unit-gate outcome to orchestrator-unit-log.json — same archive dir and same
     entry shape as _log_sit_outcome, carrying BOTH sides' counts so "was this branch worse than
@@ -6343,6 +6415,9 @@ def _log_unit_outcome(archive: Path, repo_path: Path, o: UnitGateOutcome):
     })
     log_file.write_text(json.dumps(entries, indent=2))
     _gate_fingerprint_note("unit", entries, archive)     # [GATE-FAILURE-FINGERPRINT-1] HX-2
+    if o.confirm_errors and o.branch is not None:        # [GATE-ERROR-ARCHIVE-1] the census's run id: route:<ref>
+        _gate_errors_note(archive, f"route:{o.branch.ref}", "route", o.confirm_errors, o.branch.failing_tests,
+                          o.branch.test_errors, o.flaky_files, at=entries[-1]["timestamp"])
 
 
 # ═══════════════════════════════════════════════════════
@@ -7620,6 +7695,9 @@ def _full_gate_unit(wt: Path, archive: Path, sha: str, ck: Optional[str], ref: s
     suspects = tuple(sorted(set(run.failing_files) - ref_files - set(unloadable)))
     if suspects and run.file_errors is not None:   # [ORCH-FULLGATE-WT-FSDENY-1] G-B1
         out["confirm_errors"] = {f: list(run.file_errors.get(f, ())) for f in suspects}
+    if suspects and run.test_errors is not None:   # [GATE-ERROR-ARCHIVE-1] each failing test of a suspect, its line
+        out["confirm_tests"] = {t: run.test_errors.get(t) for t in (run.failing_tests or ())
+                                if _unit_test_file(t) in suspects}
     if run.clock is None and hit is None and reused is None and ck and _unit_is_cacheable(run) \
             and not (coll or {}).get("dropped"):   # G-A3: a dropped collection is never a reference (no ratchet)
         _unit_cache_store(archive, ACTIVE_REPO_NAME, sha, test_cmd, run, repo_path=PROJECT_ROOT, content_key=ck)
@@ -8036,6 +8114,12 @@ def full_gate(ref: str = "", dry_run: bool = False, log_path: Optional[str] = No
             os.replace(tmp, full_gate_state_file(repo))
         except OSError as e:
             log.error(f"⛔ full-gate {repo}: state file not written ({e})")
+        if unit.get("confirm_errors"):   # [GATE-ERROR-ARCHIVE-1] the census's run id: full-gate:<the log's stamp>
+            m = _FULL_GATE_RUN_RE.search(str(log_path))
+            _gate_errors_note(SIT_ARCHIVE_DIR, f"full-gate:{m.group(1)}-{m.group(2)}" if m else f"full-gate:{ts}",
+                              "full-gate", unit.get("confirm_errors"), tuple(unit.get("confirm_tests") or ()),
+                              unit.get("confirm_tests"), unit.get("flaky") or (), trigger=trigger,
+                              at=started.isoformat())
 
         def _leg(name: str, l: dict) -> str:
             new = f"; NEW: {', '.join(l['new'])}" if l.get("new") else ""
