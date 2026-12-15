@@ -42,7 +42,7 @@ Can also run standalone for testing:
 
 import os, re, sys, json, time, shlex, shutil, signal, threading, subprocess
 from pathlib import Path
-from datetime import datetime, time as dtime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Callable, Optional
 
 import yaml
@@ -1681,6 +1681,33 @@ FULL_GATE_CLOCK = datetime.now           # the scheduler's local clock — bound
 FULL_GATE_WALL_S = 6 * 3600              # the daemon's backstop on one run; orchestrator.py's per-leg budgets end it first
 _HHMM_RE = re.compile(r"([01]\d|2[0-3]):([0-5]\d)")
 _said_bad_schedule = set()
+# [NIGHTLY-MISSED-FLAG-1] S7-CORE-85: 2026-12-15 a WSL reboot at 02:20 killed the daemon; no daemon
+# was alive at 02:30, so nothing deferred the window and nothing said it was missed (a dead daemon sets no deferred_day,
+# so the SKIPPED line never comes). At the first scheduler step after a start, a repo whose latest window passed with no
+# run, deferral or SKIPPED on record is said MISSED once, with one record-only owner alert. Today's window then runs at
+# the next idle moment as before (the catch-up full gate); an earlier day's (a daemon down across midnight) is covered
+# by today's window, which is then still ahead and runs a full gate over the same main.
+NIGHTLY_MISSED_VAR = "ORCH_NIGHTLY_MISSED"   # =off ⇒ no MISSED line and no alert (as before)
+
+
+def missed_window(rec, hh: int, mm: int, now: datetime) -> Optional[str]:
+    """[NIGHTLY-MISSED-FLAG-1] The day (YYYY-MM-DD) of the latest hh:mm window at or before `now` that no daemon saw:
+    no run (ran_day), deferral or SKIPPED recorded for it and no full gate finished after it. A repo with no
+    history (never ran: no ran_day and no last) says nothing. None otherwise."""
+    if not isinstance(rec, dict) or not (rec.get("ran_day") or rec.get("last")):
+        return None
+    win = datetime.combine(now.date(), dtime(hh, mm))
+    if now < win:
+        win -= timedelta(days=1)
+    day = win.date().isoformat()
+    if str(rec.get("ran_day") or "") >= day:
+        return None
+    if day in (rec.get("deferred_day"), rec.get("skipped_day")):
+        return None
+    last = rec.get("last") if isinstance(rec.get("last"), dict) else {}
+    if str(last.get("at") or "") >= win.isoformat():
+        return None
+    return day
 
 
 def full_gate_schedule() -> dict:
@@ -2061,6 +2088,7 @@ class QueueDaemon:
         # a restart never runs a second full gate the same day; and the run in hand, None between runs
         self.full_gate = {}
         self.full_gate_running = None
+        self._missed_checked = False   # [NIGHTLY-MISSED-FLAG-1] the missed-window check runs once per daemon start
         # [PILOT-REFRESH-SCHEDULE-1] the day the scheduled pilot refresh was judged (run or skipped), and what was
         # last said about a refresh holding the queue — in memory; the refresh's own state is state/pilot-refresh.json
         self.pilot_refresh_day = None
@@ -3361,6 +3389,9 @@ class QueueDaemon:
             return False
         now = FULL_GATE_CLOCK()
         today, changed = now.date().isoformat(), False
+        if not self._missed_checked:                     # [NIGHTLY-MISSED-FLAG-1] once per daemon start
+            self._missed_checked = True
+            changed = self._note_missed_windows(schedule, now)
         for repo, (hh, mm, hhmm) in sorted(schedule.items()):
             rec = self.full_gate.setdefault(repo, {})
             missed = rec.get("deferred_day")
@@ -3394,6 +3425,31 @@ class QueueDaemon:
         if changed:
             with self.lock:
                 self._save_state()
+        return False
+
+    def _note_missed_windows(self, schedule: dict, now: datetime) -> bool:
+        """[NIGHTLY-MISSED-FLAG-1] each scheduled repo whose latest window no daemon saw (missed_window) is said MISSED
+        once, with one record-only owner alert (kind nightly-missed, keyed repo + day). Today's window: it runs at the
+        next idle moment as before (the catch-up). An earlier day's: today's window, still ahead, covers it.
+        ORCH_NIGHTLY_MISSED=off ⇒ nothing. Writes no record: returns False (the caller's save flag)."""
+        if os.environ.get(NIGHTLY_MISSED_VAR, "").strip().lower() == "off":
+            return False
+        today = now.date().isoformat()
+        for repo, (hh, mm, hhmm) in sorted(schedule.items()):
+            rec = self.full_gate.setdefault(repo, {})
+            day = missed_window(rec, hh, mm, now)
+            if not day:
+                continue
+            last = rec.get("last") if isinstance(rec.get("last"), dict) else {}
+            prior = f"last full gate {last.get('outcome') or '?'} {str(last.get('at') or '?')[:16]}"
+            if day == today:
+                plan = "the catch-up full gate runs at the next idle moment today"
+            else:
+                mins = int((datetime.combine(now.date(), dtime(hh, mm)) - now).total_seconds() // 60)
+                plan = f"today's {hhmm} window (in {mins} min) runs a full gate over the same main — it covers it"
+            line = f"full-gate {repo}: MISSED {day} {hhmm} — no daemon was running at the window ({prior}); {plan}"
+            print(f"[QUEUE] 🌙 {line}")
+            print(f"[QUEUE] 🌙 {owner_push('nightly-missed', line, key=f'nightly-missed:{repo}:{day}')}")
         return False
 
     def _run_full_gate(self, repo: str, hhmm: str) -> int:

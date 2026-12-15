@@ -23,6 +23,14 @@ script restarted the daemon, its bare `resume` was refused ("max-consecutive:100
    read goes straight to the reset (a bare resume would be refused and pushed, CAP-STALL-REFUSED-1).
 5. [DAEMON-RESTART-ALERT-1] One owner alert (owner_alert.push, kind restart-stall, keyed on the new pid) only when the
    queue is still not running — with status line 1 and the exact command for the pause. Running => no alert.
+6. [RESTART-DEAD-PID-START-1] S7-CORE-85: 2026-12-15 a WSL reboot at 02:20 killed pid 431302; at 09:10 this script
+   read the stale status (daemon_status=running, pid 431302 DEAD), said "no live daemon pid in the status (431302);
+   nothing stopped" and exited 1 — no daemon ran and the 02:30 nightly had not run. Now a recorded pid that is not alive
+   (or none recorded) means no daemon runs: nothing to wait for, pause or stop — the start script runs at once, then 3–5
+   as for any restart. A daemon that ends while the script waits for the window is started the same way.
+7. [RESTART-START-HOLD-KEEP-1] Only the start pause for queued work (`start:queue-non-empty`, queue_daemon
+   START_PAUSED_REASON) is this restart's to lift. `start:dirty-tree:<repo>` / `start:route-branch:<repo>` are holds the
+   daemon sets over a dead route's repo (exactly what a reboot mid-route leaves): never resumed here, alerted (5).
 Exit 0 running after the restart; 1 not restarted (not quiet / stop failed / start failed); 3 restarted, not running
 (alerted). Nothing here edits a brief, the queue or the Kanban.
 """
@@ -44,6 +52,7 @@ RULE = "DAEMON-RESTART-SCRIPT-1 (dream DR-2026-12-14-5; rule #12, rule #6 / D-S7
 START_VAR = "ORCH_DAEMON_START"
 START_DEFAULT = Path.home() / "bin" / "s7core14-start-daemon.sh"
 WAIT_MAX_S, POLL_S, STOP_WAIT_S, START_WAIT_S = 6 * 3600, 15, 30, 60
+START_QUEUED = "start:queue-non-empty"   # queue_daemon.START_PAUSED_REASON — the one start pause a restart lifts
 EXIT_RUNNING, EXIT_NOT_RESTARTED, EXIT_STALLED = 0, 1, 3
 
 
@@ -169,8 +178,17 @@ class Restart:
             self.log(f"{why}; nothing stopped")
         return EXIT_NOT_RESTARTED
 
+    def _live(self, pid) -> bool:
+        """[RESTART-DEAD-PID-START-1] the recorded pid names a process that is alive."""
+        return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and self.io.alive(pid)
+
     def plan(self) -> int:
         st = self.io.status()
+        if not self._live(st.get("pid")):
+            self.log(f"PLAN ({RULE}) — read-only, nothing changed. Now: the status records pid {st.get('pid')!r}, "
+                     f"not alive — no daemon runs; would start one at once (nothing to wait for or stop), then "
+                     f"resume only {START_QUEUED}, read status")
+            return 0
         self.log(f"PLAN ({RULE}) — read-only, nothing changed. Now: daemon_status={st.get('daemon_status')} "
                  f"paused_reason={st.get('paused_reason')} pid={st.get('pid')} queue={len(st.get('queue') or [])} "
                  f"batch={'live' if busy(st) else 'none'}; mode {self.mode}: "
@@ -181,6 +199,10 @@ class Restart:
 
     def run(self) -> int:
         st = self.io.status()
+        if not self._live(st.get("pid")):                 # [RESTART-DEAD-PID-START-1]
+            self.log(f"no daemon runs: the status records pid {st.get('pid')!r}, not alive (a reboot or a crash) — "
+                     f"nothing to wait for or stop; starting one")
+            return self._start_and_resume(st.get("pid"))
         if self.mode == "pause":
             if st.get("daemon_status") == "paused":
                 self.log(f"daemon already paused ({st.get('paused_reason')}) — not this script's pause to lift "
@@ -195,8 +217,9 @@ class Restart:
         if st is None:
             return self._undo_pause(f"not quiet after {int(self.wait_max_s)} s")
         old = st.get("pid")
-        if not isinstance(old, int) or not self.io.alive(old):
-            return self._undo_pause(f"no live daemon pid in the status ({old!r})")
+        if not self._live(old):                           # [RESTART-DEAD-PID-START-1] it ended while we waited
+            self.log(f"the daemon (pid {old!r}) is no longer alive — nothing to stop; starting one")
+            return self._start_and_resume(old)
         self.log(f"quiet ({self.mode}); stopping pid {old} (SIGTERM)")
         self.io.term(old)
         t0 = self.io.now()
@@ -204,6 +227,10 @@ class Restart:
             self.io.sleep(1)
         if self.io.alive(old):
             return self._undo_pause(f"pid {old} still alive after {STOP_WAIT_S} s; abort")
+        return self._start_and_resume(old)
+
+    def _start_and_resume(self, old) -> int:
+        """2 (start) → 3–5: the start script, a new live pid, the resume this restart may make, the alert."""
         rc, out = self.io.start()
         self.log(f"start rc {rc}: {out.strip()[:200]}")
         st = self._wait(lambda s: isinstance(s.get("pid"), int) and s.get("pid") != old and self.io.alive(s["pid"])
@@ -236,7 +263,11 @@ class Restart:
         if owner_only(reason):
             self.log(f"paused {reason}: a stop only George lifts — not resumed here")
             return st
-        mine = reason.startswith("start:") or (self.paused_by_me and reason == "operator")
+        mine = reason == START_QUEUED or (self.paused_by_me and reason == "operator")
+        if reason.startswith("start:") and not mine:      # [RESTART-START-HOLD-KEEP-1]
+            self.log(f"paused {reason}: a hold the daemon set over a dead route's repo — read that repo first; "
+                     f"not resumed here (rule #19)")
+            return st
         if not mine and not reason.startswith("max-consecutive:"):
             self.log(f"paused {reason}: not this restart's pause (rule #19) — not resumed here")
             return st
