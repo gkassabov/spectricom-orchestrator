@@ -46,10 +46,12 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "executor-auth": "Spectricom: executor login failed",
          "refire-cap": "Spectricom: a third fire needs your go",
          "gemma-step": "Spectricom: queue held by the consecutive cap (Gemma's step)",
+         "gate-new-kind": "Spectricom: a gate failed in a way the archive has not seen (Gemma's step)",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
-RECORD_ONLY_KINDS = frozenset({"gemma-step"})
+# [GATE-FAILURE-FINGERPRINT-1] HX-2: a new gate failure kind is Gemma's to read (rule #17), recorded, not toasted.
+RECORD_ONLY_KINDS = frozenset({"gemma-step", "gate-new-kind"})
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
 EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2
 TEXT_MAX = 2000

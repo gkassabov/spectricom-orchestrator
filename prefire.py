@@ -62,6 +62,13 @@ ENFORCED:
                       npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock) carries '## Isolated deps: true' in its first
                       6000 characters, so its route and unit-baseline worktrees build their own dependency trees
                       instead of linking the main checkout's (BUG-S7CORE22-Y02; PREFIRE_ISODEPS=off skips it, said)
+  TESTGUARD         — a brief whose readable patch removes an assertion line from an existing test file (a widened
+                      matcher said with it), adds a skip / todo / only / xfail to one, or deletes one, carries a
+                      re-pin for that file under '## RULE #8': a rule8_grants GRANT (GRANT + 'Granted: George') OR a
+                      declared re-pin line naming the file (testguard_declared: path or file name, a re-pin word or
+                      id, no 'not affected' / unchanged / not-yet word); only an undeclared loosening is refused
+                      (HX-3, PREFIRE-TEST-GUARD-1, George 2026-12-14 20:09 ET "all recs"; PREFIRE_TESTGUARD=off
+                      skips it, said)
   DEPCHANGE         — each '## Dependency change: <pkg>@<exact version> (dev|prod) — George go "<George's words>"'
                       line names an npm package, an exact version (no range, tag or URL) and a go whose quoted words
                       pass OPX-3's go grammar; a bad line, or two for one package, is a refusal. The fire hands the
@@ -1853,6 +1860,209 @@ def isodeps_problems(filepath: Path) -> list[str]:
             "trees (BUG-S7CORE22-Y02). FIX: add the header line '## Isolated deps: true' (within the brief's first %d "
             "characters) so the route and its unit baseline build their own"
             % (ISODEPS_RULE, ", ".join(changed), ISODEPS_WINDOW)]
+
+
+# ── TESTGUARD: a removed or loosened assertion needs a re-pin GRANT (PREFIRE-TEST-GUARD-1; HX-3) ───────────────────────
+# HX-3 (claude/harness-engineering-x-post-review-2026-12-13.md; the test-weakening guard): rule #8 says an existing
+# assertion changes only under a named re-pin, but nothing read the patch's OWN test edits: PIN-GREP (PREFIRE-SYMBOL-
+# PIN-GREP-1, dream DR-2) and GUARD / CALLS (PSC1) name tests the patch could reach and drop the files the patch itself
+# edits (`hits - in_patch`); ISODEPS (ISD1) reads dependency manifests; APPLY's condition 2 grants test edits only on an
+# '## Apply patch:' brief. Two S7-CORE-80…84 briefs said "no existing assertion is edited" while their patches removed
+# one (00000rx1: tests/test_orch_resume_guard_1.py; 000000nw1: reported-already-taking-1.test.ts). This reads every
+# readable patch the brief names (the one the executor applies verbatim) and, for each EXISTING test file (is_test_path;
+# a new file cannot loosen what was not there), finds:
+#   removed   an assertion line the patch removes and does not add back verbatim (a move / re-indent is not a removal):
+#             expect( / expect. / a matcher line `.toX(` / `.not.toX(` / `.resolves.` / `.rejects.` / assert /
+#             self.assertX( / pytest.raises( / .assert_x( — comment lines aside
+#   widened   an added line holding a looser matcher (expect.anything / expect.any / objectContaining / arrayContaining /
+#             stringContaining / stringMatching / toMatchObject / toBeDefined / toBeTruthy / toBeFalsy /
+#             toHaveBeenCalled() / not.toBeNull / not.toBeUndefined) the file did not hold on a removed line, in a file
+#             that also lost an assertion — the replacement of a stricter matcher (a new loose assertion alone is an
+#             addition, not judged)
+#   skipped   an added skip / only: it|test|describe .skip / .todo / .skipIf / .runIf / .only / .fails, xit / xtest /
+#             xdescribe / fit / fdescribe / ftest, @pytest.mark.skip|skipif|xfail, pytest.skip(, @unittest.skip…,
+#             self.skipTest( — one the patch also removed aside
+#   deleted   the file's deletion (a rename's old path included)
+# Each such file must be covered under '## RULE #8' by EITHER (a) a re-pin GRANT that rule8_grants counts (GRANT +
+# `Granted: George …` — the E1 standing go words count, D-S7CORE57-01 — the file in a code span, by path, folder or
+# name) OR (b) a declared re-pin line (testguard_declared): a line naming the file by repo path or file name that
+# declares the re-pin — a re-pin word (GRANT / grant / re-pin / MOVE(D) / change / becomes / → / ->) no 'no / not …'
+# negates, or a named re-pin id (K6-G1) — with no 'not affected', no 'unchanged / unedited / no assertion' right
+# after the file's name and no not-yet word (ASKED / OPEN / PENDING … in capitals, 'not granted', 'grant pending').
+# George 2026-12-14 20:09 ET "all recs": the 30 of 32 S7-CORE-80…84 refusals that declared their re-pin in another
+# form ("MOVED", "Named grant K6-G1 (George …)", a GRANT without `Granted: George`, an `old → new` line) pass; the
+# two silent loosenings (00000rx1, 000000nw1 — the file named nowhere under RULE #8) are still refused. Else one
+# refusal per file. No readable patch: not judged.
+TESTGUARD_ENV = "PREFIRE_TESTGUARD"
+TESTGUARD_RULE = "PREFIRE-TEST-GUARD-1"
+_TG_ASSERT = re.compile(r"\bexpect\s*[(.]|^\s*\.(?:not\.)?(?:resolves\.|rejects\.)?to[A-Z]\w*\s*\(|\bassert\b"
+                        r"|\bself\.assert\w+\s*\(|\bpytest\.raises\s*\(|\.assert_\w+\s*\(")
+_TG_SKIP = re.compile(r"\b(?:it|test|describe)\.(?:skip|todo|skipIf|runIf|only|fails)\b"
+                      r"|\b(?:xit|xtest|xdescribe|fit|fdescribe|ftest)\s*\("
+                      r"|@pytest\.mark\.(?:skip|skipif|xfail)\b|\bpytest\.skip\s*\(|@unittest\.skip|\bself\.skipTest\s*\(")
+_TG_WIDE = re.compile(r"\bexpect\.(?:anything|any|objectContaining|arrayContaining|stringContaining|stringMatching)\s*\("
+                      r"|\.toMatchObject\s*\(|\.toBeDefined\s*\(|\.toBeTruthy\s*\(|\.toBeFalsy\s*\("
+                      r"|\.toHaveBeenCalled\s*\(\s*\)|\.not\.toBeNull\s*\(|\.not\.toBeUndefined\s*\(")
+_TG_COMMENT = re.compile(r"^\s*(?://|#|\*|/\*)")
+TESTGUARD_SHOWN = 90                            # characters of the first removed / added line quoted in a refusal
+
+
+def testguard_off() -> bool:
+    return os.environ.get(TESTGUARD_ENV, "").strip().lower() == "off"
+
+
+def testguard_changes(text: str) -> dict:
+    """{path: {"kind": added | deleted | modified, "minus": [removed lines], "plus": [added lines]}} of a git patch,
+    each line stripped; a rename's old path is 'deleted'."""
+    out: dict = {}
+    cur = None
+    for line in text.splitlines():
+        m = _DIFF_GIT.match(line)
+        if m:
+            cur = out.setdefault(m.group(2), {"kind": "modified", "minus": [], "plus": []})
+            continue
+        if cur is None:
+            continue
+        if line.startswith("new file mode"):
+            cur["kind"] = "added"
+        elif line.startswith("deleted file mode"):
+            cur["kind"] = "deleted"
+        elif line.startswith("rename from "):
+            out.setdefault(line[len("rename from "):].strip(), {"kind": "deleted", "minus": [], "plus": []})
+        elif line.startswith(("--- ", "+++ ", "@@")):
+            continue
+        elif line.startswith("-"):
+            cur["minus"].append(line[1:].strip())
+        elif line.startswith("+"):
+            cur["plus"].append(line[1:].strip())
+    return out
+
+
+def _tg_code(lines: list) -> list:
+    return [l for l in lines if l and not _TG_COMMENT.match(l)]
+
+
+def testguard_findings(filepath: Path) -> list[tuple]:
+    """[(path, kind, removed, widened, skipped)] for every existing test file the brief's readable patch(es) delete,
+    remove an assertion from, or skip / only; [] when none (or no readable patch). See the block comment."""
+    out: list = []
+    seen: set = set()
+    for text in _pin_patch_texts(filepath):
+        for path, c in sorted(testguard_changes(text).items()):
+            if path in seen or c["kind"] == "added" or not is_test_path(path):
+                continue
+            plus, minus = _tg_code(c["plus"]), _tg_code(c["minus"])
+            removed = [l for l in minus if l not in set(plus) and _TG_ASSERT.search(l)]
+            skipped = [l for l in plus if l not in set(minus) and _TG_SKIP.search(l)]
+            was_wide = {m.group(0) for l in minus for m in _TG_WIDE.finditer(l)}
+            widened = [l for l in plus if removed and l not in set(minus)
+                       and any(m.group(0) not in was_wide for m in _TG_WIDE.finditer(l))]
+            if c["kind"] == "deleted" or removed or skipped:
+                seen.add(path)
+                out.append((path, c["kind"], removed, widened, skipped))
+    return out
+
+
+# cover (b), George 2026-12-14 20:09 ET "all recs": a re-pin the brief declares in its own words.
+_TG_DECLARE = re.compile(r"\bgrant(?:ed|s)?\b|\bre-?pin(?:s|ned|ning)?\b|\bmove[sd]?\b|\bchang(?:e|es|ed|ing)\b"
+                         r"|\bbecomes?\b|\bbecame\b|→|->", re.IGNORECASE)
+_TG_GRANT_ID = re.compile(r"\b[A-Z][A-Z0-9]*-G\d+[a-z]?\b")       # DM1-G1, K6-G1, SR1-G2, VD-G3 …: a named re-pin
+_TG_NEGATED = re.compile(r"\b(?:no|not|nothing|never|none|without)\b(?:\W+\w+){0,3}?\W*$", re.IGNORECASE)
+_TG_NOT_YET = re.compile(r"\b(?:ASKED|OPEN|PENDING|TBD|OWED|REFUSED|DENIED)\b")   # capitals: 'Not asked in the visit' is a fixture
+_TG_NOT_YET_I = re.compile(r"\bnot\s+granted\b|\b(?:grant|go|approval|re-?pin)\s+(?:is\s+|still\s+)?"
+                           r"(?:asked|pending|owed|open|refused|denied|tbd)\b", re.IGNORECASE)
+_TG_LEAD_DENY = re.compile(r"^[\s`*_:;,.()\[\]—–-]*(?:\d[\d,\-–]*[\s`*_:;,.()—–-]*)?(?:not\s+affected|unchanged|unedited|untouched"
+                           r"|not\s+edited|ran\s+unedited|nothing\b|no\s+(?:assertion|pin|expect|change|edit)s?\b)",
+                           re.IGNORECASE)
+
+
+def _tg_names(path: str, raw: str) -> list:
+    """Where `raw` names `path` by repo path or file name as a whole word (`other-thing-1.test.ts` does not name
+    `thing-1.test.ts`; a `:<lines>` suffix is fine): the end offsets of each mention, [] when none."""
+    ends = []
+    for w in (path, posixpath.basename(path)):
+        if w:
+            ends += [m.end() for m in re.finditer(r"(?<![\w./-])" + re.escape(w) + r"(?![\w-]|\.\w)", raw)]
+    return sorted(set(ends))
+
+
+def _tg_declares(raw: str) -> bool:
+    """A re-pin word that no 'no / not / nothing / never / none / without' (within 3 words before it) negates, or a
+    named re-pin id (K6-G1). Read outside `code spans` (a quoted `no fact` → … is not a negation, nor its words a
+    declaration); the id anywhere."""
+    if _TG_GRANT_ID.search(raw):
+        return True
+    words = _SPAN.sub(" code ", raw)
+    return any(not _TG_NEGATED.search(words[:m.start()]) for m in _TG_DECLARE.finditer(words))
+
+
+def testguard_declared(path: str, filepath: Path) -> Optional[str]:
+    """Cover (b): the first declared re-pin line under '## RULE #8' naming `path`; None when none. A line outside a
+    code fence / HTML note / 4-space indent, not a `Searches:` line, that names the file by repo path or file name,
+    declares a re-pin (_tg_declares), is not a 'not affected' line, does not say right after the file's name that it
+    is unchanged / unedited / not affected / has no assertion change, and carries no not-yet word (ASKED / OPEN /
+    PENDING / TBD / OWED / REFUSED / DENIED in capitals, 'not granted', 'grant pending' …). An E1-standing-go line never
+    covers an e1_standing_never path (RA-2, as rule8_grants)."""
+    text = _HTML_NOTE.sub(lambda m: "\n" * m.group(0).count("\n"), _read(filepath))
+    fenced = False
+    for raw in _section(text, _RULE8_HEADING, every=True, fence=_GRANT_FENCE) or []:
+        if _GRANT_FENCE.match(raw):
+            fenced = not fenced
+            continue
+        if fenced or _INDENTED.match(raw) or _SEARCH_LINE.match(raw):
+            continue
+        ends = _tg_names(path, raw)
+        if not ends or _PIN_NOT_AFFECTED.search(raw):
+            continue
+        if any(_TG_LEAD_DENY.match(raw[e:]) for e in ends):
+            continue
+        words = _grant_words(raw)
+        if _TG_NOT_YET.search(words) or _TG_NOT_YET_I.search(words) or not _tg_declares(raw):
+            continue
+        if _E1_STANDING.search(raw):                    # RA-2: the E1 standing go never covers a never-list path
+            try:
+                if e1_standing_never([path]):
+                    continue
+            except ValueError:
+                continue
+        return raw.strip()
+    return None
+
+
+def testguard_named(path: str, filepath: Path) -> bool:
+    """A re-pin covers `path`: (a) one of rule8_grants' granted paths names it (path_matches: the path, a folder it
+    sits in, or its file name), OR (b) a declared re-pin line under '## RULE #8' names it (testguard_declared).
+    A 'not affected' line, a bare mention, an 'unchanged' line or a GRANT still ASKED / PENDING does not."""
+    granted, _ = rule8_grants(filepath)
+    if any(path_matches(path, g.rstrip("/")) for g in granted if g.rstrip("/")):
+        return True
+    return testguard_declared(path, filepath) is not None
+
+
+def testguard_problems(filepath: Path) -> list[str]:
+    """TESTGUARD. One 'TESTGUARD ❌ PREFIRE-TEST-GUARD-1 — …' line per existing test file the patch deletes, removes an
+    assertion from, or skips / only-s, that no re-pin GRANT under '## RULE #8' covers; [] when off."""
+    if testguard_off():
+        return []
+    out: list[str] = []
+    for path, kind, removed, widened, skipped in testguard_findings(filepath):
+        if testguard_named(path, filepath):
+            continue
+        what = []
+        if kind == "deleted":
+            what.append("deletes it")
+        if removed:
+            what.append("removes %d assertion line(s), first `%s`" % (len(removed), removed[0][:TESTGUARD_SHOWN]))
+        if widened:
+            what.append("widens a matcher, first `%s`" % widened[0][:TESTGUARD_SHOWN])
+        if skipped:
+            what.append("adds %d skip / only line(s), first `%s`" % (len(skipped), skipped[0][:TESTGUARD_SHOWN]))
+        out.append("TESTGUARD ❌ %s — the patch %s in the existing test %s, and no re-pin under '## RULE #8' "
+                   "declares it (HX-3: an undeclared loosening). FIX: keep the assertion, or declare the re-pin under "
+                   "'## RULE #8': '- `%s` — MOVED: <old> → <new>, <why>' or '- GRANT `%s` — <what moves and why>. "
+                   "Granted: George <time> \"<words>\"' (the E1 standing go words count, D-S7CORE57-01; weakening a "
+                   "privacy / access pin needs George by name, RA-2)" % (TESTGUARD_RULE, "; ".join(what), path, path, path))
+    return out
 
 
 # ── DRY / VERIFY / INPUTS: the author's run, pasted (ORCH-PREFIRE-DRYRUN-GATE-1, Kanban 727) ─────────────────────
@@ -4604,6 +4814,7 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
     failures += [v.line for v in check_opex(filepath) if not v.ok]     # OPX-1/-2/-3 [ORCH-OPEX-PREFIRE-1]
     failures += dependency_changes(filepath)[1]                         # DEPCHANGE [ORCH-NPM-FROZEN-1]
     failures += isodeps_problems(filepath)                              # ISODEPS [PREFIRE-ISOLATED-DEPS-REQUIRED-1]
+    failures += testguard_problems(filepath)                            # TESTGUARD [PREFIRE-TEST-GUARD-1] HX-3
     failures += header_window_problems(filepath)                        # HDR [ORCH-PREFIRE-PARSE-HAZARDS-1]
     if dryrun_on():
         failures += brief_verify_problems(filepath)                     # VERIFY [ORCH-PREFIRE-DRYRUN-GATE-1]
@@ -4923,6 +5134,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if isodeps_off():                                                   # [PREFIRE-ISOLATED-DEPS-REQUIRED-1]
         print("  ⚠⚠ %s=off — ISODEPS (%s: a brief changing a package.json or lockfile declares '## Isolated deps: "
               "true') SKIPPED for %s. Unset it to turn it back on." % (ISODEPS_ENV, ISODEPS_RULE, filepath.name))
+    if testguard_off():                                                 # [PREFIRE-TEST-GUARD-1] HX-3
+        print("  ⚠⚠ %s=off — TESTGUARD (%s: a removed or loosened assertion in an existing test needs a re-pin GRANT) "
+              "SKIPPED for %s. Unset it to turn it back on." % (TESTGUARD_ENV, TESTGUARD_RULE, filepath.name))
     if enqueue and os.environ.get(FLOOR_ENV, "").strip().lower() == "off":   # [PREFIRE-SIT-STRING-GREP-1 …]
         print("  ⚠⚠ %s=off — FLOOR (%s: SIT strings, scan literals, mount-read pins) SKIPPED for %s. Unset it to "
               "turn it back on." % (FLOOR_ENV, FLOOR_RULING, filepath.name))

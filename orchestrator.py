@@ -6256,6 +6256,42 @@ def _unit_done(o: UnitGateOutcome, started: float, repo_path: Path,
     return o
 
 
+# ── [GATE-FAILURE-FINGERPRINT-1] HX-2: a failed gate run's kinds (step · file · error class); alert only on a NEW one ──
+# claude/harness-engineering-x-post-review-2026-12-13.md HX-2. Right after a unit / SIT outcome is appended to its log,
+# scripts/gate_fingerprint.py reads the run's kinds against every earlier failed run of the same log (FCN1's
+# flake_census gives each file's flake sightings). A kind the archive has not seen logs a 🆕 line and pushes ONE
+# record-only owner alert (`gate-new-kind`, keyed on the kinds: a kind alerts once); kinds all seen before log one line
+# and alert nothing. Read-only on the logs; never raises; never changes a verdict. GATE_FINGERPRINT=off skips it.
+GATE_FINGERPRINT_ENV = "GATE_FINGERPRINT"
+
+
+def _gate_fingerprint_note(source: str, entries: list, archive: Path) -> Optional[dict]:
+    """GATE-FAILURE-FINGERPRINT-1: the note for the run just appended to `entries` (source "unit" | "sit"), logged and
+    — on a new kind — alerted into the owner-alert dir of the orchestrator dir that holds `archive` (live: ORCH_DIR;
+    a test: its tmp dir). Returns the note (None: off, a passed run, or not read)."""
+    if os.environ.get(GATE_FINGERPRINT_ENV, "").strip().lower() == "off":
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "gate_fingerprint", Path(__file__).resolve().parent / "scripts" / "gate_fingerprint.py")
+        gf = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gf)
+        note = gf.gate_note(source, entries)
+        if note is None:
+            return None
+        for line in note["lines"]:
+            (log.warning if line.startswith("🆕") else log.info)(line)
+        if note["new"]:
+            import owner_alert
+            log.info("   " + owner_alert.push(gf.ALERT_KIND, note["alert"], key=note["key"],
+                                              orch_dir=Path(archive).resolve().parent))
+        return note
+    except Exception as e:   # noqa: BLE001 — a note, never a verdict
+        log.warning(f"⚠️  gate fingerprint not read ({type(e).__name__}: {e}) — the verdict stands")
+        return None
+
+
 def _log_unit_outcome(archive: Path, repo_path: Path, o: UnitGateOutcome):
     """Append the unit-gate outcome to orchestrator-unit-log.json — same archive dir and same
     entry shape as _log_sit_outcome, carrying BOTH sides' counts so "was this branch worse than
@@ -6306,6 +6342,7 @@ def _log_unit_outcome(archive: Path, repo_path: Path, o: UnitGateOutcome):
             "branch_cmd": o.branch_cmd} if o.scope else {}),
     })
     log_file.write_text(json.dumps(entries, indent=2))
+    _gate_fingerprint_note("unit", entries, archive)     # [GATE-FAILURE-FINGERPRINT-1] HX-2
 
 
 # ═══════════════════════════════════════════════════════
@@ -7286,6 +7323,7 @@ def _log_sit_outcome(archive: Path, repo_path: Path, passed: bool, exit_code: in
         entry.update(reused=reused, preflight_at=preflight_at, preflight_tip=preflight_tip)
     entries.append(entry)
     log_file.write_text(json.dumps(entries, indent=2))
+    _gate_fingerprint_note("sit", entries, archive)      # [GATE-FAILURE-FINGERPRINT-1] HX-2
 
 
 def sit_report_aggregate(since: Optional[str] = None):
