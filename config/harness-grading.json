@@ -1,0 +1,5 @@
+{
+ "_rule": "GRADER-COST-WEIGHTS-1 (HX-10, George 2026-12-14 20:14 ET E-5): a missed error weighs more than a false alarm; each agent's critical errors fail an attempt outright. Read by scripts/harness_scoreboard.py score. Weights: Gemma's engineering call (S7-CORE-85), revisit with each agent's HX-11 acceptance criteria. critical_errors: {agent: [error ids]}, empty until Dr K signs each agent's list.",
+ "weights": {"missed_error": 3, "false_alarm": 1},
+ "critical_errors": {}
+}

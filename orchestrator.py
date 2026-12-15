@@ -6372,6 +6372,23 @@ def _env_file_keys(path: Optional[Path]) -> set:
 # [ORCH-11] rule 1 — the failing FILES named in the runner output (`FAIL sit/x.test.ts`), so
 # the environment verdict says which files were down, not just how many.
 _GATE_FAIL_FILE_RE = re.compile(r"^\s*(?:❯\s+)?FAIL\s+(\S+)", re.MULTILINE)
+# [F20-SUITE-PHASE-1] S7-CORE-85: the 12-15 full gate's SIT red was said "1 file(s) down at setup" — it was the file's
+# afterAll `expect(left).toEqual([])` (observability-member-none :196; the cause a ~0.8 s wall-clock step back after
+# the WSL reboot, Medplum refusing a not-yet-valid token). vitest puts a hook's error under "Failed Suites" as a
+# suite-level `FAIL <file> [ <file> ]` block and counts no failed test. A block whose first error line is an assertion
+# is a beforeAll/afterAll hook's expect, not a file down at setup: rule 1's words name it. The verdict is unchanged.
+_SUITE_FAIL_RE = re.compile(r"^\s*(?:❯\s+)?FAIL\s+(\S+)\s+\[\s*\S+\s*\]\s*$", re.MULTILINE)
+_HOOK_ASSERT_RE = re.compile(r"^\s*(?:AssertionError\b|expected\b.*\bto\b)")
+
+
+def _suite_hook_assertions(text: str) -> list:
+    """[F20-SUITE-PHASE-1] the files whose suite-level FAIL block opens with an assertion error, sorted."""
+    out = set()
+    for m in _SUITE_FAIL_RE.finditer(text or ""):
+        first = next((l for l in text[m.end():].splitlines() if l.strip()), "")
+        if _HOOK_ASSERT_RE.match(first):
+            out.add(_norm_test_path(m.group(1)))
+    return sorted(out)
 # [ORCH-SIT-ISOLATION-ATTRIBUTED-1] D1 — the other form vitest 4.1.4 names a file in: an unhandled error attributed to
 # the test file running when it was thrown, printed on stderr AFTER every FAIL line (route 281's only file naming).
 _GATE_ERROR_FILE_RE = re.compile(r'This error originated in "([^"\n]+)" test file')
@@ -6432,10 +6449,13 @@ def _classify_gate_failure(gate: str, output: str, repo_path: Path, exit_code: i
         down = sorted({_norm_test_path(f) for f in _GATE_FAIL_FILE_RE.findall(text)})
         which = f": {', '.join(down)}" if down else ""
         n = "?" if files_failed is None else files_failed
-        log.info(f"🔎 F-20 {gate} gate: signal 'no-failed-assertions' matched — 0 failed assertions, "
-                 f"{n} file(s) down at setup{which}")
+        hooks = _suite_hook_assertions(text)              # [F20-SUITE-PHASE-1]
+        where = (f"{n} file(s) down at setup{which}" if not hooks else
+                 f"{n} file(s) red outside a test{which} — a suite hook's assertion (beforeAll/afterAll), not "
+                 f"setup: {', '.join(hooks)}")
+        log.info(f"🔎 F-20 {gate} gate: signal 'no-failed-assertions' matched — 0 failed assertions, {where}")
         return GateVerdict(GateOutcome.BLOCKED_ENV, gate, "no-failed-assertions",
-                           f"exit {exit_code} with 0 failed assertions and {n} file(s) down at setup{which} "
+                           f"exit {exit_code} with 0 failed assertions and {where} "
                            f"— environment by construction [ORCH-11]")
     seen = "" if tests_failed is None else f" ({tests_failed} failed assertions)"
     product = f"no F-20 environment signal in gate output{seen} — product verdict stands"
