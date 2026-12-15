@@ -726,6 +726,63 @@ def clock_step_line(steps: list, now: Optional[datetime] = None) -> str:
     return f"⏱ clock stepped back {float(s.get('back_s') or 0):.2f} s at {str(s['at'])[5:19].replace('T', ' ')}{more}"
 
 
+# [GATE-OVERLOAD-STATUS-1] (S7-CORE-85 Lane ORCH3): the gates record each OVERLOADED unit-gate run (orchestrator.py
+# GATE-OVERLOAD-CLASSIFY-1) and each re-gate's serial re-run (GATE-OVERLOAD-RERUN-1) in sit-archive/overload-runs.json.
+# `status` line 1 says how many in the last OVERLOAD_SHOW_H hours and how the re-runs ended; `status --json` carries
+# `overload_runs`. Read-only.
+OVERLOAD_RUNS_FILE = "overload-runs.json"          # == orchestrator.OVERLOAD_RUNS_FILE (test-asserted)
+OVERLOAD_SHOW_H = 24
+
+
+def overload_runs_file() -> Path:
+    """sit-archive/overload-runs.json, resolved per call like clock_steps_file()."""
+    return ORCH_DIR / "sit-archive" / OVERLOAD_RUNS_FILE
+
+
+def overload_runs() -> list:
+    """The recorded runs, oldest first ([] when none or unreadable)."""
+    try:
+        got = json.loads(overload_runs_file().read_text())
+    except (OSError, ValueError):
+        return []
+    return [x for x in got if isinstance(x, dict) and x.get("at")] if isinstance(got, list) else []
+
+
+def overload_summary(runs: list, now: Optional[datetime] = None) -> dict:
+    """{hours, overloaded, route, full_gate, reruns: {passed, failed, unmeasurable}, pending} over the last
+    OVERLOAD_SHOW_H hours; `pending` = re-run requests not yet used, whenever recorded."""
+    now = now or datetime.now()
+    recent = []
+    for r in runs:
+        try:
+            if now - datetime.fromisoformat(str(r["at"])) <= timedelta(hours=OVERLOAD_SHOW_H):
+                recent.append(r)
+        except (ValueError, TypeError):
+            continue
+    hot = [r for r in recent if r.get("kind") in ("route", "full-gate")]
+    reruns = [r for r in recent if r.get("kind") == "rerun"]
+    return {"hours": OVERLOAD_SHOW_H, "overloaded": len(hot),
+            "route": sum(1 for r in hot if r.get("kind") == "route"),
+            "full_gate": sum(1 for r in hot if r.get("kind") == "full-gate"),
+            "reruns": {k: sum(1 for r in reruns if r.get("result") == k) for k in ("passed", "failed", "unmeasurable")},
+            "pending": sum(1 for r in runs if (r.get("request") or {}).get("used") is False)}
+
+
+def overload_line(summary: dict) -> str:
+    """The status segment; '' when nothing was OVERLOADED or re-run in the window and no request waits."""
+    rr = summary.get("reruns") or {}
+    n_rr = sum(rr.values())
+    if not summary.get("overloaded") and not n_rr and not summary.get("pending"):
+        return ""
+    s = f"🏋 overloaded gate runs: {summary.get('overloaded', 0)} in {summary.get('hours', OVERLOAD_SHOW_H)} h"
+    if n_rr:
+        s += f" (re-runs: {rr.get('passed', 0)} passed, {rr.get('failed', 0)} failed" + (
+            f", {rr['unmeasurable']} unmeasurable" if rr.get("unmeasurable") else "") + ")"
+    if summary.get("pending"):
+        s += f" · {summary['pending']} re-run waiting for its re-check"
+    return s
+
+
 def start_clock_watch(daemon, every_s: Optional[float] = None, wall: Callable = time.time,
                       mono: Callable = time.monotonic, stop: Optional[threading.Event] = None
                       ) -> Optional[threading.Thread]:
@@ -4213,6 +4270,8 @@ def main(argv: list) -> int:
         qwait_seg = queue_wait_line(qwait)
         csteps = clock_steps()                     # [DAEMON-CLOCK-STEP-WATCH-1]
         clock_seg = clock_step_line(csteps)
+        ovl_sum = overload_summary(overload_runs())   # [GATE-OVERLOAD-STATUS-1]
+        ovl_seg = overload_line(ovl_sum)
         if not argv[1:]:
             print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
@@ -4221,7 +4280,8 @@ def main(argv: list) -> int:
                   + (f" | {apin_seg}" if apin_seg else "")
                   + (f" | {cap_seg}" if cap_seg else "")
                   + (f" | {qwait_seg}" if qwait_seg else "")
-                  + (f" | {clock_seg}" if clock_seg else ""))
+                  + (f" | {clock_seg}" if clock_seg else "")
+                  + (f" | {ovl_seg}" if ovl_seg else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
@@ -4234,6 +4294,7 @@ def main(argv: list) -> int:
         r["cap_stall"] = cap_seg or None     # [CAP-STALL-STATUS-1] the cap holding a pause of another name; None otherwise
         r["queue_wait"] = qwait               # [QUEUE-WAIT-RECORD-1] queued briefs past the floor ([] when none)
         r["clock_steps"] = csteps[-10:]       # [DAEMON-CLOCK-STEP-WATCH-1] the newest recorded steps ([] when none)
+        r["overload_runs"] = ovl_sum          # [GATE-OVERLOAD-STATUS-1] the last 24 h's OVERLOADED runs and re-runs
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])

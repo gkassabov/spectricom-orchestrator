@@ -33,6 +33,11 @@ log's `confirm_errors` (its file's first line; the test is not named there).
 [FLAKE-CENSUS-SINCE-FIX-1] --since-fix counts each file only from the commit that last changed it (its repo's
 project_dir in config/repos.yaml, `git log -1` on the merge target) — rule #17 / D-S7CORE83-08's "since the file's
 last fix commit"; a file whose commit cannot be read is counted over the whole archive and said.
+[GATE-OVERLOAD-CENSUS-1] (S7-CORE-85 Lane ORCH3) a sighting from an OVERLOADED gate run — a route unit-log entry whose
+`overload` says `overloaded` (or carries a re-gate's serial `rerun`), a full-gate log with a `🏋 overload: OVERLOADED`
+line — is tagged, and any sighting of that run id is (the ledger's included). An OVERLOADED run does not count toward
+TWICE-SEEN: its row says `(+N in OVERLOADED runs, not counted)` and `--json` adds `overloaded` to the row (only when N
+> 0); `--include-overloaded` counts them as before.
 """
 import argparse
 import json
@@ -52,6 +57,8 @@ FULL_GATE_GLOB = "full-gate-*.log"                # orchestrator.FULL_GATE_PREFI
 _FG_TS = re.compile(r"full-gate-(?:ondemand-)?(\d{8})-(\d{6})\.log$")
 _CLEAN = re.compile(r"unit-confirm: CLEAN — every (newly-failing file|extra failing test) passed alone \(flaky\): (.+)$")
 _FAIL = re.compile(r"unit-confirm: FAIL — .*?; flaky: (.+)$")
+_OVERLOAD_LINE = "🏋 overload:"                   # == orchestrator.OVERLOAD_LINE (test-asserted)
+_OVERLOADED = re.compile(r"🏋 overload: OVERLOADED\b")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # [GATE-ERROR-ARCHIVE-1] the per-test error lines the gates append (orchestrator.py _gate_errors_note)
 GATE_ERRORS = "gate-failure-errors.jsonl"
@@ -150,6 +157,13 @@ def log_subdirs(repos_yaml: Path) -> dict:
     return {n: ((r or {}).get("log_subdir") or n) for n, r in repos.items()} if isinstance(repos, dict) else {}
 
 
+def entry_overloaded(e: dict) -> bool:
+    """[GATE-OVERLOAD-CENSUS-1] A unit-log entry from an OVERLOADED run: its `overload` judged it so, or it is a
+    re-gate's serial re-run of one."""
+    o = e.get("overload") if isinstance(e, dict) else None
+    return isinstance(o, dict) and (o.get("overloaded") is True or isinstance(o.get("rerun"), dict))
+
+
 def read_unit_log(path: Path, notes: list) -> list:
     if not path.exists():
         notes.append(f"routes: {path} missing — not counted")
@@ -171,8 +185,10 @@ def read_unit_log(path: Path, notes: list) -> list:
         ref = (e.get("branch") or {}).get("ref") if isinstance(e.get("branch"), dict) else None
         at = str(e.get("timestamp") or "")
         run = f"route:{ref}" if ref else f"route:?@{at}"
+        ovl = entry_overloaded(e)   # [GATE-OVERLOAD-CENSUS-1]
         for f in files:
-            out.append({"repo": e.get("repo_name") or "?", "file": f, "run": run, "at": at, "kind": "route"})
+            out.append({"repo": e.get("repo_name") or "?", "file": f, "run": run, "at": at, "kind": "route",
+                        **({"overloaded": True} if ovl else {})})
     notes.append(f"routes: {len(entries)} gate run(s) read from {path.name} (first {str(entries[0].get('timestamp', '?'))[:10] if entries and isinstance(entries[0], dict) else '?'})")
     return out, True
 
@@ -217,6 +233,7 @@ def read_full_gates(logs_dir: Path, subdirs: dict, notes: list) -> list:
             except Exception as e:
                 notes.append(f"⚠ full gate: {log} unreadable ({type(e).__name__}) — not counted; PARTIAL")
                 continue
+            ovl = bool(_OVERLOADED.search(_ANSI.sub("", text)))   # [GATE-OVERLOAD-CENSUS-1]
             for line in text.splitlines():
                 line = _ANSI.sub("", line)
                 c, f = _CLEAN.search(line), _FAIL.search(line)
@@ -224,7 +241,7 @@ def read_full_gates(logs_dir: Path, subdirs: dict, notes: list) -> list:
                          else _split(f.group(1), " > " in f.group(1)) if f else [])
                 for x in files:
                     out.append({"repo": repo, "file": x, "run": f"full-gate:{m.group(1)}-{m.group(2)}", "at": at,
-                                "kind": "full-gate"})
+                                "kind": "full-gate", **({"overloaded": True} if ovl else {})})
     notes.append(f"full gate: {n_logs} log(s) read under {logs_dir}")
     return out, n_logs > 0
 
@@ -233,7 +250,10 @@ def census_runs(sightings: list, repo: str = "", file_sub: str = "", since: str 
     """{repo: {file: {run id: its earliest sighting}}} — the runs census() counts (FLAKE-CENSUS-SAME-ERROR-1 reads
     their error text by run id)."""
     seen: dict = {}
+    hot = {(s["repo"], s["run"]) for s in sightings if s.get("overloaded")}   # [GATE-OVERLOAD-CENSUS-1]
     for s in sightings:
+        if (s["repo"], s["run"]) in hot and not s.get("overloaded"):
+            s = {**s, "overloaded": True}
         if repo and s["repo"] != repo:
             continue
         if file_sub and file_sub not in s["file"]:
@@ -247,8 +267,11 @@ def census_runs(sightings: list, repo: str = "", file_sub: str = "", since: str 
     return seen
 
 
-def census(sightings: list, repo: str = "", file_sub: str = "", since: str = "") -> dict:
-    """{repo: {file: {runs, routes, full_gates, first, last, twice}}} — one run counted once."""
+def census(sightings: list, repo: str = "", file_sub: str = "", since: str = "",
+           include_overloaded: bool = False) -> dict:
+    """{repo: {file: {runs, routes, full_gates, first, last, twice}}} — one run counted once.
+    [GATE-OVERLOAD-CENSUS-1] `twice` counts only runs that were not OVERLOADED (unless `include_overloaded`); a row
+    with N > 0 such runs adds `overloaded: N` (`runs` stays every run)."""
     seen = census_runs(sightings, repo, file_sub, since)
     report: dict = {}
     for r, files in seen.items():
@@ -260,8 +283,12 @@ def census(sightings: list, repo: str = "", file_sub: str = "", since: str = "")
                 "full_gates": sum(1 for x in runs.values() if x["kind"] == "full-gate"),
                 "first": ats[0][:10] if ats else "?",
                 "last": ats[-1][:10] if ats else "?",
-                "twice": len(runs) >= FLAKE_REPEAT_AT,
+                "twice": (len(runs) if include_overloaded else
+                          sum(1 for x in runs.values() if not x.get("overloaded"))) >= FLAKE_REPEAT_AT,
             }
+            hot = sum(1 for x in runs.values() if x.get("overloaded"))
+            if hot:
+                report[r][f]["overloaded"] = hot
     return report
 
 
@@ -445,8 +472,10 @@ def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = Fals
         lines.append(f"  {r}:")
         for f, s in rows:
             tag = "  TWICE-SEEN" if s["twice"] else ""
+            hot = (f"  (+{s['overloaded']} in OVERLOADED runs, not counted)" if s.get("overloaded") and
+                   not s.get("overloaded_counted") else "")   # [GATE-OVERLOAD-CENSUS-1]
             lines.append(f"    {s['runs']:>3}  routes {s['routes']} · full gates {s['full_gates']} · first {s['first']} · "
-                         f"last {s['last']}  {f}{tag}")
+                         f"last {s['last']}  {f}{tag}{hot}")
             if fixes is not None:
                 fx = fixes.get((r, f))
                 lines.append(f"         since: its last change {fx[0][:7]} {fx[1][:16]}" if fx else
@@ -468,6 +497,8 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
     ap.add_argument("--since-fix", action="store_true",
                     help="count each file only after the commit that last changed it (rule #17, D-S7CORE83-08)")
     ap.add_argument("--twice", action="store_true", help="only TWICE-SEEN files")
+    ap.add_argument("--include-overloaded", action="store_true",
+                    help="count sightings from OVERLOADED gate runs toward TWICE-SEEN, as before GATE-OVERLOAD-CENSUS-1")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args(argv)
@@ -481,7 +512,16 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
     if a.since_fix:   # [FLAKE-CENSUS-SINCE-FIX-1] only the files asked about are looked up
         sightings = [s for s in sightings if (not a.repo or s["repo"] == a.repo) and (not a.file or a.file in s["file"])]
         sightings, fixes = since_fix(sightings, repos_yaml, notes)
-    report = census(sightings, a.repo, a.file, a.since)
+    report = census(sightings, a.repo, a.file, a.since, include_overloaded=a.include_overloaded)
+    n_hot = sum(1 for r in report.values() for s in r.values() if s.get("overloaded"))
+    if n_hot:   # [GATE-OVERLOAD-CENSUS-1]
+        notes.append(f"overloaded: {n_hot} file(s) seen in OVERLOADED gate runs — "
+                     + ("counted (--include-overloaded)" if a.include_overloaded else "not counted toward TWICE-SEEN"))
+        if a.include_overloaded:
+            for r in report.values():
+                for s in r.values():
+                    if s.get("overloaded"):
+                        s["overloaded_counted"] = True
     errors = error_verdicts(census_runs(sightings, a.repo, a.file, a.since), read_errors(archive, notes))  # SAME-ERROR-1
     if a.json:
         doc = {"notes": notes, "repeat_at": FLAKE_REPEAT_AT, "report": report, "errors": errors}

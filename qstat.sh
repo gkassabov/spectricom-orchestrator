@@ -105,6 +105,33 @@ if running.get("repo"):
     print(f"🌙 FULL-GATE {running['repo']} | running now | since {str(running.get('started_at') or '-')[:16]}")
 PY
 
+# [GATE-OVERLOAD-STATUS-1] OVERLOADED unit-gate runs of the last 24 h and how their serial re-runs ended
+# (sit-archive/overload-runs.json, written by the gates; read-only). Nothing is printed when there were none.
+python3 - "$ORCH" <<'PY'
+import json, sys
+from datetime import datetime, timedelta
+from pathlib import Path
+try:
+    runs = json.loads((Path(sys.argv[1]) / "sit-archive" / "overload-runs.json").read_text())
+    runs = [r for r in runs if isinstance(r, dict)] if isinstance(runs, list) else []
+except (OSError, ValueError):
+    runs = []
+now, recent = datetime.now(), []
+for r in runs:
+    try:
+        if now - datetime.fromisoformat(str(r.get("at"))) <= timedelta(hours=24):
+            recent.append(r)
+    except (ValueError, TypeError):
+        pass
+hot = [r for r in recent if r.get("kind") in ("route", "full-gate")]
+rr = [r for r in recent if r.get("kind") == "rerun"]
+pending = sum(1 for r in runs if (r.get("request") or {}).get("used") is False)
+if hot or rr or pending:
+    said = {k: sum(1 for r in rr if r.get("result") == k) for k in ("passed", "failed", "unmeasurable")}
+    print(f"🏋 OVERLOADED gate runs | {len(hot)} in 24 h | re-runs {said['passed']} passed, {said['failed']} failed, "
+          f"{said['unmeasurable']} unmeasurable | {pending} waiting")
+PY
+
 # [PILOT-REFRESH-QSTAT-1] the SYNTHETIC pilot (:3006 / :8116, Project fac84705) — which build it runs, how far behind
 # clinical-mp main, its last refresh (scripts/pilot_refresh.py: every other day after a PASS nightly, or on demand) and
 # that refresh's T1 journey result, in words. Reads only: the pilot app unit, state/pilot-refresh*.json, the markers.

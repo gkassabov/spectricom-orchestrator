@@ -3548,6 +3548,9 @@ class UnitGateOutcome:
     # [ORCH-REPEAT-FLAKE-1] ((file, routes in the window, first seen), …) for each flaky file the ledger has seen from
     # FLAKE_REPEAT_AT or more routes in FLAKE_REPEAT_WINDOW_DAYS, this one included. () when none; no verdict reads it.
     repeat_flakes: tuple = ()
+    # [GATE-OVERLOAD-CLASSIFY-1] overload_judgement of this gate's newly-failing files (None ⇒ not engaged, or
+    # ORCH_OVERLOAD=off); [GATE-OVERLOAD-RERUN-1] its `request`, or a re-gate's `rerun`. Written to the unit log.
+    overload: Optional[dict] = None
 
     @property
     def clock(self) -> Optional[ClockViolation]:
@@ -4237,6 +4240,328 @@ def _unit_confirm_new_files(repo_path: Path, test_cmd: str, ref_label: str,
     else:
         log.info(f"🛡 unit-confirm: CLEAN — every newly-failing file passed alone (flaky): {', '.join(flakes)}")
     return flakes, regressions, run
+
+
+# ── [GATE-OVERLOAD-CLASSIFY-1] · [GATE-OVERLOAD-RERUN-1] · [GATE-OVERLOAD-CENSUS-1] (S7-CORE-85 Lane ORCH3) ──────────
+# Evidence (sit-archive/orchestrator-unit-log.json read-only 2026-12-15, clinical-mp route gates 2026-11-19…12-15): 40
+# runs had 6+ newly-failing files; in 39 of them 60 % or more of those files failed on a timeout line ("Test timed out in
+# …"), and 10 ended FAIL(product) on 1–9 files still failing in the confirmation leg — which re-runs every suspect in ONE
+# run at vitest's default workers (_unit_confirm_cmd) on the same loaded machine. Their route logs carry
+# `🛡 clock-plausibility: SLOW` on the branch leg (e.g. unit-branch 627.7 s > 5 × median 103.4 s, 2026-12-04 18:03).
+# OVERLOADED (overload_judgement, pure): at least `overload_min_files` newly-failing files the branch did not change, at
+# least `overload_timeout_share` of the newly-failing files on a timeout line, AND load evidence — a leg SLOW
+# (canon_assert.clock_slow_note over the history _judge_leg reads) or judged IMPLAUSIBLE by _judge_leg, or heavy.lock
+# held by another process at the leg's end.
+# All three or it is not OVERLOADED. One `🏋 overload:` line per engaged gate (a red with a newly-failing file); the
+# judgement rides the unit-log entry (`overload`) and sit-archive/overload-runs.json (newest OVERLOAD_RUNS_KEEP).
+# The judgement alone changes no verdict (CLASSIFY-1). RERUN-1, only where the repo sets `overload_rerun: true` (absent ⇒
+# off; ORCH_OVERLOAD_RERUN=off ⇒ off everywhere): an OVERLOADED route red that would be `regression` or
+# `confirmation-unmeasurable` is BLOCKED(environment) `overloaded` instead, with a re-run request; the daemon's existing
+# one automatic gates-only re-check (`## Re-gate of:`) then runs ONLY those files, at `overload_rerun_workers` (default 1)
+# workers, and that run is the verdict: a file failing there is FAIL(product) `regression`; a run that cannot measure is
+# BLOCKED(environment); all passing is PASS with the files named flaky. A re-gate never asks for another re-run, and a
+# re-gate whose tree is not the requested tree runs the normal gate (said). ORCH_OVERLOAD=off ⇒ no judgement at all.
+OVERLOAD_VAR = "ORCH_OVERLOAD"                         # `off` ⇒ no judgement, no line, nothing recorded
+OVERLOAD_MIN_FILES_KEY = "overload_min_files"
+OVERLOAD_MIN_FILES = 6
+OVERLOAD_TIMEOUT_SHARE_KEY = "overload_timeout_share"
+OVERLOAD_TIMEOUT_SHARE = 0.6
+OVERLOAD_RERUN_KEY = "overload_rerun"                  # `true` in the repo's config/repos.yaml block; absent ⇒ off
+OVERLOAD_RERUN_VAR = "ORCH_OVERLOAD_RERUN"             # `off` ⇒ never, whatever the repo says
+OVERLOAD_RERUN_WORKERS_KEY = "overload_rerun_workers"
+OVERLOAD_RERUN_WORKERS = 1
+OVERLOAD_RUNS_FILE = "overload-runs.json"              # sit-archive/: OVERLOADED runs, re-run requests and results
+OVERLOAD_RUNS_KEEP = 50
+OVERLOAD_SIGNAL = "overloaded"
+OVERLOAD_RERUN_REF_PREFIX = "overload-rerun"           # not a confirm / baseline prefix: the branch leg's budget
+OVERLOAD_LINE = "🏋 overload:"                          # == flake_census._OVERLOAD_LINE (test-asserted)
+_OVERLOAD_TIMEOUT_RE = re.compile(r"timed out|timeout", re.IGNORECASE)   # == flake_census._TIMEOUT (test-asserted)
+HEAVY_LOCK_VAR = "HEAVY_LOCK"                          # the heavy-leg runner's own variable
+HEAVY_LOCK_DEFAULT = Path.home() / "_eos" / "s7core59" / "heavy.lock"   # the lanes' lock (_machine_note's waiters dir)
+
+
+def _overload_on() -> bool:
+    return os.environ.get(OVERLOAD_VAR, "").strip().lower() != "off"
+
+
+def _overload_settings() -> tuple:
+    """(min files, timeout share) — the repo's keys when they are a whole number ≥ 1 / a fraction in (0, 1], else the
+    defaults."""
+    n, s = ACTIVE_REPO_CONFIG.get(OVERLOAD_MIN_FILES_KEY), ACTIVE_REPO_CONFIG.get(OVERLOAD_TIMEOUT_SHARE_KEY)
+    try:
+        n = int(str(n)) if n not in (None, "") else OVERLOAD_MIN_FILES
+    except ValueError:
+        n = OVERLOAD_MIN_FILES
+    try:
+        s = float(str(s)) if s not in (None, "") else OVERLOAD_TIMEOUT_SHARE
+    except ValueError:
+        s = OVERLOAD_TIMEOUT_SHARE
+    return (n if n >= 1 else OVERLOAD_MIN_FILES), (s if 0 < s <= 1 else OVERLOAD_TIMEOUT_SHARE)
+
+
+def _overload_rerun_on() -> tuple:
+    """(on, why) — RERUN-1's switch: ORCH_OVERLOAD_RERUN=off wins; else the repo's `overload_rerun: true`."""
+    if os.environ.get(OVERLOAD_RERUN_VAR, "").strip().lower() == "off":
+        return False, f"{OVERLOAD_RERUN_VAR}=off"
+    if str(ACTIVE_REPO_CONFIG.get(OVERLOAD_RERUN_KEY, "")).strip().lower() in ("true", "1", "yes", "on"):
+        return True, f"{OVERLOAD_RERUN_KEY}: true in config/repos.yaml"
+    return False, f"no `{OVERLOAD_RERUN_KEY}: true` for {ACTIVE_REPO_NAME} in config/repos.yaml"
+
+
+def _own_ancestry(pid: int = 0) -> set:
+    """This process and its ancestors (/proc/<pid>/stat), as the heavy-leg runner reads its ancestors."""
+    pid, seen = pid or os.getpid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text()
+            pid = int(stat[stat.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return seen
+
+
+def _heavy_lock_holders(lock: Optional[Path] = None, proc_locks: Path = Path("/proc/locks")) -> tuple:
+    """The pids holding an flock on heavy.lock now — waiters excluded, and this process and its ancestors excluded (a
+    leg run under the heavy-leg runner is not its own load). () when the lock or the table cannot be read.
+    Read-only."""
+    lock = Path(lock or os.environ.get(HEAVY_LOCK_VAR) or HEAVY_LOCK_DEFAULT)
+    try:
+        st = os.stat(lock)
+        table = Path(proc_locks).read_text()
+    except OSError:
+        return ()
+    key = "%02x:%02x:%d" % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+    mine, out = _own_ancestry(), []
+    for line in table.splitlines():
+        f = line.split()
+        if "->" in f:
+            continue
+        if len(f) >= 6 and f[1] == "FLOCK" and f[5] == key and f[4].isdigit() and int(f[4]) not in mine:
+            out.append(int(f[4]))
+    return tuple(sorted(set(out)))
+
+
+def _leg_load_said(kind: str, clocks: Optional[tuple], archive: Path, files: Optional[int] = None) -> Optional[str]:
+    """`SLOW <note>` for a leg (canon_assert.clock_slow_note against the history _judge_leg reads) — pure: nothing
+    recorded, nothing logged. Call it BEFORE _judge_leg (which records the leg). None: not measured, or not slow. An
+    IMPLAUSIBLE leg is _judge_leg's own verdict (the run's `.clock`), read by the caller — this is no control."""
+    if clocks is None:
+        return None
+    start, end = clocks
+    slow = clock_slow_note(kind, start, end, _gate_durations_history(archive, kind, files))
+    return f"SLOW {slow}" if slow else None
+
+
+def _file_timed_out(f: str, run: Optional["UnitSuiteRun"]) -> bool:
+    """Did file `f` fail on a timeout line in `run` — one of its first error lines (file_errors) or one of its failing
+    tests' first lines (test_errors)? No text ⇒ False."""
+    if run is None:
+        return False
+    lines = list((run.file_errors or {}).get(f, ()) or ())
+    lines += [v for t, v in (run.test_errors or {}).items() if v and _unit_test_file(t) == f]
+    return any(_OVERLOAD_TIMEOUT_RE.search(str(x or "")) for x in lines)
+
+
+def overload_judgement(files: tuple, run: Optional["UnitSuiteRun"], changed: Optional[tuple], evidence: list,
+                       min_files: int = OVERLOAD_MIN_FILES, share: float = OVERLOAD_TIMEOUT_SHARE) -> dict:
+    """[GATE-OVERLOAD-CLASSIFY-1] Pure. `files` the newly-failing files, `run` the leg that named them (its error text),
+    `changed` the paths the branch changes (None ⇒ unknown: every file counts as unrelated, said), `evidence` the load
+    evidence lines. OVERLOADED iff unrelated ≥ min_files AND timeouts ≥ share × files AND evidence."""
+    files = tuple(sorted(set(files or ())))
+    changed_set = set(changed or ())
+    unrelated = tuple(f for f in files if f not in changed_set)
+    timeouts = tuple(f for f in files if _file_timed_out(f, run))
+    got = round(len(timeouts) / len(files), 2) if files else 0.0
+    misses = []
+    if len(unrelated) < min_files:
+        misses.append(f"{len(unrelated)} unrelated newly-failing file(s) < {min_files}")
+    if not files or len(timeouts) < share * len(files):
+        misses.append(f"{len(timeouts)} of {len(files)} on a timeout line < {share:g}")
+    if not evidence:
+        misses.append("no load evidence (no SLOW / IMPLAUSIBLE leg, heavy.lock free)")
+    j = {"overloaded": not misses, "files": len(files), "unrelated": len(unrelated), "timeouts": len(timeouts),
+         "share": got, "evidence": list(evidence), "min_files": min_files, "min_share": share,
+         "diff_known": changed is not None}
+    j["why"] = (f"{len(unrelated)} unrelated file(s) of {len(files)} newly failing, {len(timeouts)} on a timeout line "
+                f"({got:g} ≥ {share:g}); load: {'; '.join(evidence)}" if not misses else "; ".join(misses))
+    if changed is None:
+        j["why"] += " (branch diff unknown: every file counted unrelated)"
+    return j
+
+
+def _overload_say(j: dict, where: str) -> None:
+    """Exactly one `🏋 overload:` line for an engaged gate."""
+    if j.get("overloaded"):
+        log.warning(f"{OVERLOAD_LINE} OVERLOADED — {where}: {j['why']}")
+    else:
+        log.info(f"{OVERLOAD_LINE} not overloaded — {where}: {j['why']}")
+
+
+def _overload_runs_path(archive: Path) -> Path:
+    return Path(archive) / OVERLOAD_RUNS_FILE
+
+
+def _overload_runs(archive: Path) -> list:
+    """The recorded runs, oldest first ([] when none or unreadable)."""
+    try:
+        got = json.loads(_overload_runs_path(archive).read_text())
+    except (OSError, ValueError):
+        return []
+    return [x for x in got if isinstance(x, dict)] if isinstance(got, list) else []
+
+
+def _overload_runs_write(archive: Path, runs: list) -> None:
+    """Keep the newest OVERLOAD_RUNS_KEEP — never dropping an unused re-run request. Never raises (one warning)."""
+    keep = runs[-OVERLOAD_RUNS_KEEP:]
+    pending = [r for r in runs[:-OVERLOAD_RUNS_KEEP] if (r.get("request") or {}).get("used") is False]
+    try:
+        Path(archive).mkdir(parents=True, exist_ok=True)
+        tmp = _overload_runs_path(archive).with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(pending + keep, indent=1))
+        tmp.replace(_overload_runs_path(archive))
+    except OSError as e:
+        log.warning(f"⚠️  {OVERLOAD_RUNS_FILE} not written ({type(e).__name__}) — the verdict stands")
+
+
+def _overload_record(archive: Path, rec: dict) -> None:
+    runs = _overload_runs(archive)
+    runs.append({"at": datetime.now().isoformat(timespec="seconds"), "repo": ACTIVE_REPO_NAME, **rec})
+    _overload_runs_write(archive, runs)
+
+
+def _overload_request_for(archive: Path, branch: str, sha: str) -> Optional[dict]:
+    """The newest unused re-run request of (this repo, branch, sha), or None."""
+    for r in reversed(_overload_runs(archive)):
+        q = r.get("request") or {}
+        if (r.get("repo") == ACTIVE_REPO_NAME and q.get("branch") == branch and q.get("sha") == sha
+                and q.get("used") is False):
+            return r
+    return None
+
+
+def _overload_request_take(archive: Path, rec: dict, result: str) -> None:
+    """Mark `rec`'s request used (once, before the re-run's verdict is returned) and record the result."""
+    want = rec.get("request") or {}
+    runs = _overload_runs(archive)
+    for r in runs:
+        q = r.get("request") or {}
+        if (r.get("at") == rec.get("at") and r.get("repo") == rec.get("repo") and q.get("branch") == want.get("branch")
+                and q.get("sha") == want.get("sha")):
+            r["request"] = {**q, "used": True, "used_at": datetime.now().isoformat(timespec="seconds"),
+                            "result": result}
+            break
+    _overload_runs_write(archive, runs)
+
+
+def _overload_rerun_workers() -> int:
+    """The re-run's workers: the repo's `overload_rerun_workers` when a whole number ≥ 1, else OVERLOAD_RERUN_WORKERS."""
+    raw = ACTIVE_REPO_CONFIG.get(OVERLOAD_RERUN_WORKERS_KEY)
+    try:
+        n = int(str(raw)) if raw not in (None, "") else OVERLOAD_RERUN_WORKERS
+    except ValueError:
+        n = OVERLOAD_RERUN_WORKERS
+    return n if n >= 1 else OVERLOAD_RERUN_WORKERS
+
+
+def _overload_rerun_cmd(repo_path: Path, test_cmd: str, files: tuple) -> str:
+    """The re-run: exactly `files` (_unit_confirm_cmd), with `--maxWorkers=n` on a plain vitest run (a pytest run
+    without -n is serial already)."""
+    cmd = _unit_confirm_cmd(test_cmd, files)
+    listed, _why = _unit_list_cmd(repo_path, test_cmd)
+    return f"{cmd} --maxWorkers={_overload_rerun_workers()}" if listed is not None else cmd
+
+
+def _overload_reroute(ovl: Optional[dict], files: tuple, label: str, tip: Optional[str], tree_why: Optional[str],
+                      repo_path: Path, base_sha: str) -> Optional[str]:
+    """[GATE-OVERLOAD-RERUN-1] An OVERLOADED route red that would be `regression` / `confirmation-unmeasurable`: when
+    the switch is on (_overload_rerun_on), this is not a re-gate, and the branch leg ran on a commit, put a re-run
+    request for `files` on `ovl` (written with the run's record by _finish) and return the detail words; else None,
+    said once. Never a verdict by itself: the caller returns BLOCKED(environment) `overloaded`."""
+    if not ovl or not ovl.get("overloaded") or not files:
+        return None
+    on, why = _overload_rerun_on()
+    if not on:
+        log.info(f"{OVERLOAD_LINE} no re-run — {why}; the gate's own verdict stands")
+        return None
+    if REGATE is not None:
+        log.info(f"{OVERLOAD_LINE} no re-run — this run is itself a re-gate ({getattr(REGATE, 'branch', '?')}@"
+                 f"{str(getattr(REGATE, 'sha', '?'))[:7]}); its verdict stands")
+        return None
+    tree = _git_read("git rev-parse HEAD^{tree}", repo_path) if tip and not tree_why else ""
+    if not tree:
+        log.info(f"{OVERLOAD_LINE} no re-run — the branch leg's commit or tree cannot be named "
+                 f"({tree_why or 'HEAD unreadable'}); the gate's own verdict stands")
+        return None
+    ovl["request"] = {"branch": label, "sha": tip, "tree": tree, "base": base_sha, "files": list(files),
+                      "used": False}
+    return (f"OVERLOADED ({ovl['why']}) — {', '.join(files)} get ONE re-run alone at "
+            f"{_overload_rerun_workers()} worker(s) in the automatic re-check (## Re-gate of: {label} {tip[:7]}); "
+            f"that run is the verdict, a file failing there is FAIL(product)")
+
+
+def _overload_rerun_gate(repo_path: Path, test_cmd: str, label: str, archive: Path, started: float,
+                         archive_path: Optional[Path]) -> Optional["UnitGateOutcome"]:
+    """[GATE-OVERLOAD-RERUN-1] In the re-gate of an OVERLOADED red (REGATE, an unused request for its branch and sha,
+    HEAD's tree == the requested tree): run ONLY the requested files at the re-run's workers; that run is the verdict —
+    a file failing ⇒ FAIL(product) `regression`; no measurement ⇒ BLOCKED(environment); all passing ⇒ PASS, the files
+    named flaky. The request is used before the run (one re-run, ever). None ⇒ not such a re-gate: the normal gate."""
+    branch, sha = getattr(REGATE, "branch", None), getattr(REGATE, "sha", None)
+    if REGATE is None or not _overload_on() or not branch or not sha:
+        return None
+    rec = _overload_request_for(archive, branch, sha)
+    if rec is None:
+        return None
+    q = rec["request"]
+    tree = _git_read("git rev-parse HEAD^{tree}", repo_path)
+    files = tuple(q.get("files") or ())
+    if not tree or tree != q.get("tree") or not files:
+        log.info(f"{OVERLOAD_LINE} re-run not used — this re-gate's tree {(tree or '?')[:7]} is not the OVERLOADED "
+                 f"run's tree {str(q.get('tree'))[:7]} ({MERGE_TARGET} moved?) — the normal gate runs")
+        return None
+    _overload_request_take(archive, rec, "started")
+    cmd = _overload_rerun_cmd(repo_path, test_cmd, files)
+    log.info(f"🔁 {OVERLOAD_LINE} re-gate of the OVERLOADED red of {q.get('branch')}@{str(q.get('sha'))[:7]} "
+             f"({rec.get('at')}): only its {len(files)} file(s), alone — `{cmd}`; this run is the verdict")
+    run = _run_unit_suite(cmd, repo_path, f"{OVERLOAD_RERUN_REF_PREFIX} {label}")
+    log.info(f"🔁 {OVERLOAD_LINE} re-run — {run.describe}")
+    failing = tuple(sorted(set(run.failing_files) & set(files)))
+    unmeasurable = (run.error or run.runner is None or run.failures is None or not _unit_is_measurement(run)
+                    or (_unit_load_check_on() and bool(run.load_denied))
+                    or (bool(run.failures) and not failing))
+    run.clock = _judge_leg("unit-overload-rerun", run.clocks, archive, red=bool(unmeasurable or failing),
+                           completed=run.error is None, files=len(files))
+    ovl = {"overloaded": False, "rerun": {"of": rec.get("at"), "branch": q.get("branch"), "sha": q.get("sha"),
+                                          "files": list(files), "cmd": cmd}}
+    if unmeasurable:
+        why = (run.error or run.collection or "no parseable summary") if not (run.failures and not failing) else \
+            f"{run.failures} failure(s) but no requested file named"
+        detail = (f"the serial re-run of the OVERLOADED red's file(s) {', '.join(files)} did not measure ({why}) — "
+                  f"never PASS, never FAIL(product)")
+        log.error(f"⛔ Unit gate: {detail} — BLOCKED(environment)")
+        result, o = "unmeasurable", UnitGateOutcome(passed=False, signal="overload-rerun-unmeasurable", detail=detail,
+                                                    env=True, ran=True, branch=run, baseline_source="overload-rerun")
+    elif failing:
+        passed = tuple(f for f in files if f not in failing)
+        detail = (f"unit suite REGRESSED — {', '.join(failing)} failed again alone on the serial re-run after the "
+                  f"OVERLOADED run" + (f"; passed alone (flaky, not blocking): {', '.join(passed)}" if passed else "")
+                  + " (baseline overload-rerun)")
+        log.error(f"⛔ UNIT BASELINE GATE FAILED — {detail}. BLOCKING: branch stays unmerged.")
+        result, o = "failed", UnitGateOutcome(passed=False, signal="regression", detail=detail, ran=True, branch=run,
+                                              baseline_source="overload-rerun", flaky_files=passed)
+        o.confirm_errors = {f: list((run.file_errors or {}).get(f, ())) for f in failing}
+    else:
+        detail = (f"every file the OVERLOADED run could not clear passed alone on the serial re-run (flaky, not "
+                  f"blocking): {', '.join(files)} (baseline overload-rerun)")
+        log.info(f"✅ UNIT BASELINE GATE PASSED — {detail}")
+        result, o = "passed", UnitGateOutcome(passed=True, ran=True, branch=run, detail=detail,
+                                              baseline_source="overload-rerun", flaky_files=files)
+    ovl["rerun"]["result"] = result
+    o.overload = ovl
+    _overload_request_take(archive, rec, result)
+    _overload_record(archive, {"kind": "rerun", "run": f"route:{label}", "of": rec.get("at"), "files": list(files),
+                               "result": result})
+    return _unit_done(o, started, repo_path, archive_path)
 
 
 # ── the baseline cache (S7-CORE-8 [ORCH-5]) ───────────────────────────────────────────
@@ -5948,6 +6273,10 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
     label = branch_name or "HEAD"
     archive = archive_path or SIT_ARCHIVE_DIR
     load_check = _unit_load_check_said("Unit gate")   # [ORCH-FULLGATE-WT-FSDENY-1] G-A4
+    # [GATE-OVERLOAD-RERUN-1] the re-gate of an OVERLOADED red runs only its files, alone; that run is the verdict
+    rerun = _overload_rerun_gate(repo_path, test_cmd, label, archive, started, archive_path)
+    if rerun is not None:
+        return rerun
     # [ORCH-UNIT-RELATED-1] what the branch leg runs: one 🎯 line, always, when a diff was handed over
     if scope is None and diff is not None:
         scope = _unit_scope(repo_path, test_cmd, diff)
@@ -5994,14 +6323,25 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
     if tree_why is None and after != tip:
         tree_why = f"HEAD moved during it ({tip[:7]} → {after[:7] or '?'})"
     log.info(f"🧪 Unit gate branch run — {branch_run.describe}")
+    # [GATE-OVERLOAD-CLASSIFY-1] the leg's load evidence, read before _judge_leg records it, and heavy.lock at its end
+    branch_load = _leg_load_said("unit-branch", branch_run.clocks, archive) if _overload_on() else None
+    holders = _heavy_lock_holders() if _overload_on() else ()
     branch_run.clock = _judge_leg("unit-branch", branch_run.clocks, archive,
                                   red=branch_run.exit_code != 0 or bool(branch_run.failures),
                                   completed=branch_run.error is None)
 
     confirm_errors: dict = {}   # [ORCH-FULLGATE-WT-FSDENY-1] G-B1: filled when a file is newly failing
+    ovl: Optional[dict] = None   # [GATE-OVERLOAD-CLASSIFY-1] set when a file is newly failing (and ORCH_OVERLOAD on)
 
     def _finish(o: UnitGateOutcome) -> UnitGateOutcome:
         o.branch_sha, o.branch_tree_why = tip or None, tree_why
+        if ovl is not None and o.overload is None:
+            o.overload = ovl
+            if ovl.get("overloaded"):   # status / census read the record (GATE-OVERLOAD-STATUS-1)
+                _overload_record(archive, {"kind": "route", "run": f"route:{label}", "files": ovl.get("files"),
+                                           "judgement": {k: v for k, v in ovl.items() if k != "request"},
+                                           "verdict": o.signal or ("PASS" if o.passed else "red"),
+                                           **({"request": ovl["request"]} if ovl.get("request") else {})})
         if confirm_errors and o.confirm_errors is None:
             o.confirm_errors = dict(confirm_errors)
         if scope is not None:
@@ -6118,10 +6458,23 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
             gone = _unit_unloadable(confirm_run)
             unloadable.update({f: gone[f] for f in regressions if f in gone})
             regressions = tuple(f for f in regressions if f not in gone)
+        confirm_load = (_leg_load_said("unit-confirm", confirm_run.clocks, archive, len(new_files))
+                        if confirm_run is not None and _overload_on() else None)
         if confirm_run is not None:
             confirm_run.clock = _judge_leg("unit-confirm", confirm_run.clocks, archive,
                                            red=flakes is None or bool(regressions),
                                            completed=confirm_run.error is None, files=len(new_files))
+        if _overload_on():   # [GATE-OVERLOAD-CLASSIFY-1] the judgement; by itself it changes no verdict
+            evidence = [f"branch leg {branch_load}"] if branch_load else []
+            evidence += [f"branch leg IMPLAUSIBLE {branch_run.clock}"] if branch_run.clock is not None else []
+            evidence += [f"confirmation leg {confirm_load}"] if confirm_load else []
+            evidence += ([f"confirmation leg IMPLAUSIBLE {confirm_run.clock}"]
+                         if confirm_run is not None and confirm_run.clock is not None else [])
+            evidence += ([f"heavy.lock held by pid {', '.join(str(p) for p in holders)} at the branch leg's end"]
+                         if holders else [])
+            ovl = overload_judgement(new_files, branch_run, diff.paths if diff is not None else None, evidence,
+                                     *_overload_settings())
+            _overload_say(ovl, f"route gate {label}")
         if flakes is None:
             # decision 4: fail closed. A confirmation pass that did not complete is not
             # evidence of health — never PASS, never FAIL(product).
@@ -6130,6 +6483,14 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
             if why == "timeout":
                 why = (f"timeout — the confirmation pass exceeded its "
                        f"{_unit_suite_timeout(UNIT_CONFIRM_REF_PREFIX)}s budget")
+            rr = _overload_reroute(ovl, new_files, label, tip, tree_why, repo_path, base_sha)   # GATE-OVERLOAD-RERUN-1
+            if rr:
+                detail = f"{rr}; the confirmation leg could not measure ({why})"
+                log.error(f"⛔ Unit gate: {detail} — BLOCKED(environment) {OVERLOAD_SIGNAL}, not FAIL(product)")
+                return _finish(UnitGateOutcome(passed=False, signal=OVERLOAD_SIGNAL, detail=detail, env=True,
+                                               ran=True, branch=branch_run, baseline=baseline_run,
+                                               baseline_note=baseline_note, baseline_source=baseline_source,
+                                               confirm=confirm_run))
             detail = (f"newly-failing file(s) {', '.join(new_files)} could not be confirmed in "
                       f"isolation ({why}) — the flake/regression distinction cannot be made")
             log.error(f"⛔ Unit gate: {detail} — BLOCKED(environment), not FAIL(product)")
@@ -6174,6 +6535,15 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
             reasons.append(f"already-red check: {already_note}")
         detail = (f"unit suite REGRESSED against merge-base {base_sha[:7]} — " + "; ".join(reasons)
                   + f" (baseline {baseline_source})")
+        rr = _overload_reroute(ovl, regressions, label, tip, tree_why, repo_path, base_sha)   # GATE-OVERLOAD-RERUN-1
+        if rr:
+            detail = f"{rr}; the gate alone would say: {detail}"
+            log.error(f"⛔ Unit gate: {detail} — BLOCKED(environment) {OVERLOAD_SIGNAL}, not FAIL(product) unless the "
+                      f"re-run says so")
+            return _finish(UnitGateOutcome(passed=False, signal=OVERLOAD_SIGNAL, detail=detail, env=True,
+                                           ran=True, branch=branch_run, baseline=baseline_run,
+                                           baseline_note=baseline_note, baseline_source=baseline_source,
+                                           flaky_files=flakes, confirm=confirm_run))
         log.error(f"⛔ UNIT BASELINE GATE FAILED — {detail}. BLOCKING: branch stays unmerged.")
         return _finish(UnitGateOutcome(passed=False, signal="regression", detail=detail,
                                        ran=True, branch=branch_run, baseline=baseline_run,
@@ -6262,8 +6632,12 @@ def run_unit_gate(repo_path: Path, branch_name: Optional[str] = None,
         # flaky TESTS in files that fail at the base too: named in the verdict, not in flaky_files (which are files)
         detail = (f"{rose} — the {len(flaky_t)} extra failing test(s) passed alone (flaky, not blocking): "
                   f"{'; '.join(flaky_t)} (baseline {baseline_source})")
+    overloaded = bool(ovl and ovl.get("overloaded"))
+    if flakes and overloaded:   # [GATE-OVERLOAD-CENSUS-1] an OVERLOADED run's flakes are not rule #17 sightings
+        log.info(f"{OVERLOAD_LINE} flaky file(s) not noted in {FLAKE_LEDGER_FILE} — an OVERLOADED run: "
+                 f"{', '.join(flakes)}")
     repeats = _flake_ledger_note(archive_path or SIT_ARCHIVE_DIR, ACTIVE_REPO_NAME, branch_name or "(direct run)",
-                                 flakes) if flakes else ()
+                                 flakes) if flakes and not overloaded else ()
     if repeats:   # [ORCH-REPEAT-FLAKE-1] rule #17 in code: named, never blocking
         detail += f" — REPEAT FLAKE (rule #17: a Bug Registry row and a fix row are owed): {_repeat_flake_words(repeats)}"
         log.warning(f"🔁 REPEAT FLAKE — {_repeat_flake_words(repeats)} — rule #17: a Bug Registry row and a fix row "
@@ -6409,6 +6783,9 @@ def _log_unit_outcome(archive: Path, repo_path: Path, o: UnitGateOutcome):
         "flaky_files": list(o.flaky_files),     # [ORCH-6] AC-O6-06
         # [ORCH-FULLGATE-WT-FSDENY-1] G-B1 optional: each newly-failing file's first error lines (whole-suite run)
         **({"confirm_errors": o.confirm_errors} if o.confirm_errors is not None else {}),
+        # [GATE-OVERLOAD-CLASSIFY-1] optional: only an OVERLOADED judgement (with RERUN-1's request) or a re-run
+        **({"overload": o.overload} if o.overload and (o.overload.get("overloaded") or o.overload.get("rerun"))
+           else {}),
         # [ORCH-UNIT-RELATED-1] optional: only when the per-route leg chose its scope
         **({"scope": o.scope, "scope_reason": o.scope_reason, "related_files": list(o.related_files),
             "branch_cmd": o.branch_cmd} if o.scope else {}),
@@ -7630,6 +8007,7 @@ def _full_gate_unit(wt: Path, archive: Path, sha: str, ck: Optional[str], ref: s
                 "failing_files": None, "new": []}
     label = f"full-gate {ref}@{sha[:7]}"
     load_check = _unit_load_check_said("full-gate unit")   # [ORCH-FULLGATE-WT-FSDENY-1] G-A4
+    fg_load, fg_holders = None, ()   # [GATE-OVERLOAD-CLASSIFY-1] a reused leg has no clocks: no evidence
     reused, why_not = _full_gate_reusable(archive, sha, ck, test_cmd)
     if reused is not None:
         # [ORCH-FULLGATE-CACHE-1] 1b: this tree's judged full-suite measurement IS the unit leg — no suite run
@@ -7642,6 +8020,8 @@ def _full_gate_unit(wt: Path, archive: Path, sha: str, ck: Optional[str], ref: s
         log.info(f"🧪 full-gate unit: {test_cmd} — {label}, the full suite (no measured run to reuse: {why_not})")
         run = _run_unit_suite(test_cmd, wt, label, timeout=_full_gate_unit_timeout())   # [FULLGATE-UNIT-BUDGET-1]
         log.info(f"🧪 full-gate unit run — {run.describe}")
+        if _overload_on():   # [GATE-OVERLOAD-CLASSIFY-1] read before _judge_leg records the leg
+            fg_load, fg_holders = _leg_load_said("unit-baseline", run.clocks, archive), _heavy_lock_holders()
         run.clock = _judge_leg("unit-baseline", run.clocks, archive, red=run.exit_code != 0 or bool(run.failures),
                                completed=run.error is None)
     out = {"ran": True, "command": test_cmd, "collection": run.collection, "duration_s": round(run.duration_s, 2),
@@ -7698,6 +8078,16 @@ def _full_gate_unit(wt: Path, archive: Path, sha: str, ck: Optional[str], ref: s
     if suspects and run.test_errors is not None:   # [GATE-ERROR-ARCHIVE-1] each failing test of a suspect, its line
         out["confirm_tests"] = {t: run.test_errors.get(t) for t in (run.failing_tests or ())
                                 if _unit_test_file(t) in suspects}
+    if suspects and reused is None and _overload_on():   # [GATE-OVERLOAD-CLASSIFY-1] no branch: every file unrelated
+        evidence = ([f"full-suite leg {fg_load}"] if fg_load else []) + (
+            [f"full-suite leg IMPLAUSIBLE {run.clock}"] if run.clock is not None else []) + (
+            [f"heavy.lock held by pid {', '.join(str(p) for p in fg_holders)} at the leg's end"] if fg_holders else [])
+        fg_ovl = overload_judgement(suspects, run, (), evidence, *_overload_settings())
+        _overload_say(fg_ovl, f"full gate {label}")
+        if fg_ovl["overloaded"]:   # the state's unit leg carries it only then (today's keys otherwise)
+            out["overload"] = fg_ovl
+            _overload_record(archive, {"kind": "full-gate", "run": label, "files": list(suspects),
+                                       "judgement": fg_ovl})
     if run.clock is None and hit is None and reused is None and ck and _unit_is_cacheable(run) \
             and not (coll or {}).get("dropped"):   # G-A3: a dropped collection is never a reference (no ratchet)
         _unit_cache_store(archive, ACTIVE_REPO_NAME, sha, test_cmd, run, repo_path=PROJECT_ROOT, content_key=ck)
