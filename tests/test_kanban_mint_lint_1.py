@@ -64,7 +64,7 @@ def test_km1_rows_minted_after_the_highest(board, capsys):
 
 
 @pytest.mark.parametrize("row, why", [
-    (NEW.replace("why", "lrow|row-27"), "raw '|' inside a cell"),
+    (NEW.replace("why", "lrow | row-27"), "unescapable"),   # [KANBAN-WRITE-ESCAPE-1] a raw `|` is escaped now
     (NEW[:-2], "does not end with ' |'"),
     (NEW.replace("READY (dry run 3 passed)", "backlog"), "State does not start READY"),
     (NEW.replace("READY (dry run 3 passed)", "READY (re-cut of a MERGED row)"), "upper-case MERGED"),

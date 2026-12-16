@@ -31,6 +31,17 @@ appended to <state dir>/logs/opx/denials.ndjson (best effort, as kill_switch.sh 
 OPX-5 cell 4). TONI_WIDE_GREP=off turns this half off. If heavy_leg cannot be loaded, a grep is denied (fails
 closed) and every other command is judged as before.
 
+[SECRET-READ-GUARD-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-16-2; George 2026-12-16 09:42 ET "agree with the rest of
+the recs"; RA-3): 12-15 15:3x a redaction slip printed the dev-admin password line of .medplum-admin-credentials.local
+into a chat transcript. The same walk refuses a shell read — cat, grep / egrep / fgrep / rg, sed (not -i), head, tail,
+less, more — whose FILE operand's name matches `.env*`, `*credentials*` or `*.secret*`, unless the call pipes into the
+masker (`| bash …/scripts/mask_secrets.sh`). grep / rg / sed's first operand is their pattern / script, not a file
+(unless -e / -f gave it). One `🛡 secret read: refused raw read of <file>` line and one NDJSON line, source
+"secret-read", in the denial log. Also for an agent's desktop-commander tools when this file is wired as their hook:
+`*start_process` / `*interact_with_process` (the command, this half only) and `*read_file` / `*read_multiple_files`
+(the path). TONI_SECRET_READ=off turns this half off. Residual: a recursive grep over a folder holding such a file,
+and an interpreter reading it (`python3 -c open(…)`), are not caught.
+
 Reads only stdin, its env and a script file passed to a shell (npm_frozen's reader); writes only the wide-grep denial
 line. Standard library only. Residual (said in the brief): a loop of short literal sleeps, or a sleep inside another interpreter
 (`python3 -c "time.sleep(…)"`), is not caught.
@@ -69,6 +80,20 @@ MSG_GREP = ("🛡 wide grep: `%s` searches %s — rule -19 (d): search a named s
 MSG_GREP_READER = ("🛡 wide grep: heavy_leg's grep reader could not be loaded (%s) — the grep is denied (fails closed). "
                    "Stop and say so in the handback.")
 DENIAL_SOURCE = "wide-grep"
+# [SECRET-READ-GUARD-1] DR-2026-12-16-2: no raw read of a credential file; read it through the masker.
+SECRET_OFF_VAR = "TONI_SECRET_READ"
+SECRET_READERS = ("cat", "grep", "egrep", "fgrep", "rg", "sed", "head", "tail", "less", "more")
+_SECRET_NAME = re.compile(r"^\.env|credentials|\.secret", re.IGNORECASE)
+_MASKED = re.compile(r"\|\s*(?:(?:bash|sh)\s+)?[^\s|;&]*mask_secrets\.sh\b")
+_SECRET_VALUE_OPTS = {"grep": ("-A", "-B", "-C", "-m", "--max-count", "-d", "-D"), "egrep": ("-A", "-B", "-C", "-m"),
+                      "fgrep": ("-A", "-B", "-C", "-m"), "rg": ("-A", "-B", "-C", "-m", "-g", "-t", "-T", "--glob"),
+                      "head": ("-n", "-c"), "tail": ("-n", "-c", "--pid", "-s")}
+_PATTERN_OPTS = ("-e", "-f", "--regexp", "--file", "--expression")
+MSG_SECRET = ("🛡 secret read: refused raw read of %s — a credential file is never printed raw: pipe it through the "
+              "masker (`… | bash ~/spectricom-orchestrator/scripts/mask_secrets.sh`); a slip is told to George at once "
+              "and the credential rotated")
+SECRET_SOURCE = "secret-read"
+_SECRET = {"on": True, "only": False}
 _GREP = {"on": True, "home": None}
 _FIND_VALUE_OPTS = ("-D",)
 _FIND_STOP = ("(", ")", "!", ",")
@@ -181,6 +206,46 @@ def wide_search(words: list, d):
     return None
 
 
+def secret_files(words: list) -> list:
+    """[SECRET-READ-GUARD-1] the file operands of a reader command (words from its command word on) whose name matches
+    .env* / *credentials* / *.secret*."""
+    name, args = os.path.basename(words[0]), list(words[1:])
+    if name == "sed" and any(a == "-i" or a.startswith("-i") or a.startswith("--in-place") for a in args):
+        return []                                   # an in-place edit prints nothing
+    has_pattern = name not in ("grep", "egrep", "fgrep", "rg", "sed")
+    files, opts, i = [], True, 0
+    while i < len(args):
+        a = args[i]
+        if opts and a == "--":
+            opts, i = False, i + 1
+            continue
+        if opts and a.startswith("-") and a != "-":
+            if a in _PATTERN_OPTS:
+                has_pattern, i = True, i + 2
+                continue
+            if a.split("=", 1)[0] in _PATTERN_OPTS and "=" in a:
+                has_pattern = True
+            elif a in _SECRET_VALUE_OPTS.get(name, ()):
+                i += 2
+                continue
+            i += 1
+            continue
+        if not has_pattern:
+            has_pattern, i = True, i + 1
+            continue
+        files.append(a)
+        i += 1
+    return [f for f in files if _SECRET_NAME.search(os.path.basename(f.rstrip("/")))]
+
+
+def secret_read(words: list):
+    """[SECRET-READ-GUARD-1] the refusal line for a raw read of a credential file, else None."""
+    if not _SECRET["on"] or not words or os.path.basename(words[0]) not in SECRET_READERS:
+        return None
+    hits = secret_files(words)
+    return MSG_SECRET % ", ".join(hits) if hits else None
+
+
 def judge_words(nf, words: list, d, depth: int):
     k, words = nf.command_index(list(words))
     if k is None:
@@ -190,6 +255,12 @@ def judge_words(nf, words: list, d, depth: int):
         return None, nf._cd(d, args, {"HOME": _GREP["home"] or ""})
     if name == "popd":
         return None, None
+    if name in SECRET_READERS:                   # [SECRET-READ-GUARD-1]
+        m = secret_read(words[k:])
+        if m:
+            return m, d
+    if _SECRET["only"] and name not in ("eval",) and name not in nf.SHELLS and name not in nf.SOURCES:
+        return None, d
     if name in GREPS or name in FINDS:
         return wide_search(words[k:], d), d
     if name == "sleep":
@@ -283,6 +354,12 @@ def fallback(nf, text: str):
     m = pattern_kill(_fallback_words(nf, text))
     if m:
         return m
+    for w in _fallback_words(nf, text):            # [SECRET-READ-GUARD-1]
+        m = secret_read(w)
+        if m:
+            return m
+    if _SECRET["only"]:
+        return None
     for w in _fallback_words(nf, text):            # [LANE-GREP-HOOK-1] absolute, ~ and $HOME paths only
         m = wide_search(w, None)
         if m:
@@ -317,7 +394,7 @@ def _deny(err, msg: str) -> int:
     return 2
 
 
-def log_denial(env, msg: str, cwd: str) -> None:
+def log_denial(env, msg: str, cwd: str, source: str = DENIAL_SOURCE, tool: str = "Bash") -> None:
     """[LANE-GREP-HOOK-1] One NDJSON line (source wide-grep) in <state dir>/logs/opx/denials.ndjson — the kill hook's
     state dir rule. Best effort: a failure to log never changes the verdict."""
     try:
@@ -327,8 +404,8 @@ def log_denial(env, msg: str, cwd: str) -> None:
         logdir = os.path.join(sdir, "logs", "opx")
         os.makedirs(logdir, exist_ok=True)
         import time
-        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": DENIAL_SOURCE,
-                "tool": "Bash", "cwd": cwd, "detail": msg[:200]}
+        line = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "source": source,
+                "tool": tool, "cwd": cwd, "detail": msg[:200]}
         with open(os.path.join(logdir, "denials.ndjson"), "a", encoding="utf-8") as f:
             f.write(json.dumps(line, ensure_ascii=False) + "\n")
     except Exception:
@@ -351,21 +428,50 @@ def main(stdin=None, env=None, err=None) -> int:
             data = None
         if not isinstance(data, dict):
             return _deny(err, MSG_INPUT)
-        if "tool_name" in data and data["tool_name"] != "Bash":
-            return 0
+        _SECRET["on"] = "".join(env.get(SECRET_OFF_VAR, "").split()).lower() != "off"
+        _SECRET["only"] = False
+        tool = data.get("tool_name", "Bash")
         ti = data.get("tool_input")
+        cwd = data.get("cwd")
+        cwd = os.path.abspath(cwd) if isinstance(cwd, str) and cwd else os.getcwd()
+        if tool != "Bash":                          # [SECRET-READ-GUARD-1] an agent's desktop-commander tools
+            return _secret_tool(env, err, str(tool), ti if isinstance(ti, dict) else {}, cwd)
         cmd = ti.get("command") if isinstance(ti, dict) else None
         if not isinstance(cmd, str):
             return _deny(err, MSG_INPUT)
-        cwd = data.get("cwd")
-        cwd = os.path.abspath(cwd) if isinstance(cwd, str) and cwd else os.getcwd()
+        if _MASKED.search(cmd):
+            _SECRET["on"] = False
         nf = _parser()
         msg = judge_text(nf, cmd, cwd, 0)
         if msg and msg.startswith("🛡 wide grep:"):
             log_denial(env, msg, cwd)
+        if msg and msg.startswith("🛡 secret read:"):
+            log_denial(env, msg, cwd, SECRET_SOURCE)
         return _deny(err, msg) if msg else 0
     except Exception as e:                             # any crash denies, as npm_frozen.py does
         return _deny(err, MSG_CRASH % type(e).__name__)
+
+
+def _secret_tool(env, err, tool: str, ti: dict, cwd: str) -> int:
+    """[SECRET-READ-GUARD-1] a non-Bash tool: an agent's desktop-commander process / read tools get the secret half
+    only; every other tool is allowed (exit 0), as before."""
+    if not _SECRET["on"]:
+        return 0
+    short = tool.rsplit("__", 1)[-1]
+    msg = None
+    if short in ("start_process", "interact_with_process"):
+        cmd = ti.get("command") if short == "start_process" else ti.get("input")
+        if isinstance(cmd, str) and not _MASKED.search(cmd):
+            _SECRET["only"], _KILL_ON[0] = True, False
+            msg = judge_text(_parser(), cmd, cwd, 0)
+    elif short in ("read_file", "read_multiple_files"):
+        paths = [ti.get("path")] if short == "read_file" else list(ti.get("paths") or [])
+        hits = [p for p in paths if isinstance(p, str) and _SECRET_NAME.search(os.path.basename(p.rstrip("/")))]
+        msg = MSG_SECRET % ", ".join(hits) if hits else None
+    if not msg:
+        return 0
+    log_denial(env, msg, cwd, SECRET_SOURCE, tool)
+    return _deny(err, msg)
 
 
 if __name__ == "__main__":

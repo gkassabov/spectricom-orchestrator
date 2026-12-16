@@ -910,7 +910,8 @@ def parse_kanban_header(filepath: Path) -> Optional[tuple[str, str]]:
 
 
 def _cells(line: str) -> list[str]:
-    return [c.strip() for c in line.strip().strip("|").split("|")]
+    """A table row's cells. [KANBAN-WRITE-ESCAPE-1] an escaped backslash-pipe (kanban_write.py) stays inside its cell."""
+    return [c.strip() for c in re.split(r"(?<!\\)\|", line.strip().strip("|"))]
 
 
 def kanban_states(text: str, row: str) -> list[str]:
@@ -4829,8 +4830,256 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
         failures += queue_overlap_judge(filepath)[0]                    # QOVL [QUEUE-OVERLAP-1] at enqueue only
         failures += stem_class_judge(filepath)[0]                       # STEMCLASS [QUEUE-STEM-CLASS-1] at enqueue only
+        failures += selfcount_problems(filepath)                        # SELFCOUNT [BRIEF-SELF-CONSISTENCY-1]
+        failures += a0check_problems(filepath)                          # A0CHECK [BRIEF-SELF-CONSISTENCY-1]
+        failures += smoke_problems(filepath)                            # SMOKE [PREFIRE-SCRIPT-SMOKE-1]
+        failures += p2scope_problems(filepath)                          # P2SCOPE [BRIEF-P2-SCOPE-1]
 
     return failures
+
+
+# ── [BRIEF-SELF-CONSISTENCY-1] a brief's counts and A0 anchors are read from the source, never typed ─────────────────────
+# S7-CORE-85 Lane ORCH4 (dream DR-2026-12-15-5; George 2026-12-16 09:42 ET "agree with the rest of the recs"; RA-3).
+# LGN1's P-1 said 14 tests while its saved patch had 15; OG1's A0-3 line differed from HEAD (STOP (a) read literally);
+# executors caught both by judgement. At enqueue (and `--draft`):
+#   SELFCOUNT  every "<N> new test(s)" in the brief (and "<N> test(s)" on the P-1 line when it states no result) must
+#              equal the test cases the saved patch adds (python `def test_…`, vitest / jest `it(` / `test(` on `+` lines
+#              of test files); no readable patch or no claim ⇒ not judged.
+#   A0CHECK    each numbered A0 line whose command is `git grep … -- <paths>` or `git ls-files <paths>` and whose
+#              expectation is "no output" / "one line" / "<N> line(s)" is run at the repo's merge target (git grep <ref>,
+#              git ls-tree); a different count is refused. A brief with a `## Depends-on:` (a stacked base) or a repo /
+#              ref that cannot be read is not judged. PREFIRE_SELF_CONSISTENCY=off skips both.
+# (c) of the dream (a T2 prompt's "do not" list against each step's PASS) is a clinical-mp prompt check, not here.
+SELFC_ENV = "PREFIRE_SELF_CONSISTENCY"
+_PLINE = re.compile(r"^\s*-\s*\*\*P-(\d+):\*\*(.*)$", re.MULTILINE)
+_NEW_TESTS = re.compile(r"(?<![\w.-])(\d+)\s+new\s+(?:unit\s+|python\s+|vitest\s+|pytest\s+)?(?:tests?|test cases?)\b"
+                        r"(?!\s*(?:files?|ids?)\b)", re.IGNORECASE)
+_P1_TESTS = re.compile(r"(?<![\w.-])(\d+)\s+tests?\b(?!\s*(?:files?|ids?)\b)", re.IGNORECASE)
+_RESULT_WORDS = re.compile(r"\b(?:passed|failed|errors?|skipped)\b", re.IGNORECASE)
+_PY_TEST_CASE = re.compile(r"^\+\s*(?:async\s+)?def\s+test_\w+\s*\(")
+_JS_TEST_CASE = re.compile(r"^\+\s*(?:it|test)(?:\.(?:only|skip|concurrent|todo|fails|each))?\s*\(")
+_A0_HEAD = re.compile(r"^##\s*A0\b.*$", re.MULTILINE)
+_A0_LINE = re.compile(r"^\s*(\d+)\.\s+`(git (?:grep|ls-files)\b[^`]*)`\s*→\s*(.+)$", re.MULTILINE)
+_A0_WANT = {"no output": 0, "one line": 1, "two lines": 2, "three lines": 3}
+_A0_N = re.compile(r"^(\d+)\s+lines?\b")
+
+
+def selfc_off() -> bool:
+    return os.environ.get(SELFC_ENV, "").strip().lower() == "off"
+
+
+def is_test_file(path: str) -> bool:
+    """A test file by name: python test_*.py, a *.test.* / *.spec.* file, or a file under __tests__/."""
+    base = posixpath.basename(path)
+    return ((base.startswith("test_") and base.endswith(".py"))
+            or bool(re.search(r"\.(?:test|spec)\.[cm]?[jt]sx?$", base)) or "/__tests__/" in "/" + path)
+
+
+def patch_test_cases(text: str) -> int:
+    """[BRIEF-SELF-CONSISTENCY-1] test cases a git patch adds: `+` lines of test files only."""
+    n, cur = 0, None
+    for line in text.splitlines():
+        m = _DIFF_GIT.match(line)
+        if m:
+            cur = m.group(2)
+            continue
+        if cur is None or line.startswith("+++") or not is_test_file(cur):
+            continue
+        rx = _PY_TEST_CASE if cur.endswith(".py") else _JS_TEST_CASE
+        n += 1 if rx.match(line) else 0
+    return n
+
+
+def selfcount_problems(filepath: Path) -> list[str]:
+    if selfc_off():
+        return []
+    texts = _pin_patch_texts(filepath)
+    if not texts:
+        return []
+    text = _read(filepath)
+    claims = [(int(m.group(1)), m.group(0)) for m in _NEW_TESTS.finditer(text)]
+    for m in _PLINE.finditer(text):
+        if m.group(1) == "1" and not _RESULT_WORDS.search(m.group(2)):
+            claims += [(int(c.group(1)), "P-1: " + c.group(0)) for c in _P1_TESTS.finditer(m.group(2))]
+    have = sum(patch_test_cases(t) for t in texts)
+    bad = [(n, said) for n, said in claims if n != have]
+    if not bad:
+        return []
+    return ["SELFCOUNT ❌ the brief says %s but the saved patch adds %d test case(s) (def test_ / it( / test( on added "
+            "lines of test files) — read the number from the patch, never type it (BRIEF-SELF-CONSISTENCY-1, "
+            "DR-2026-12-15-5)" % ("; ".join("'%s'" % s for _, s in bad[:3]), have)]
+
+
+def _a0_section(text: str) -> str:
+    m = _A0_HEAD.search(text)
+    if not m:
+        return ""
+    rest = text[m.end():]
+    nxt = re.search(r"^##[ \t]", rest, re.MULTILINE)
+    return rest[:nxt.start()] if nxt else rest
+
+
+def _a0_want(words: str) -> Optional[int]:
+    w = words.strip().strip(".").lower()
+    for k, v in _A0_WANT.items():
+        if w.startswith(k):
+            return v
+    m = _A0_N.match(w)
+    return int(m.group(1)) if m else None
+
+
+def _a0_argv(cmd: str, ref: str) -> Optional[list]:
+    """The A0 command's git arguments at `ref` (no checkout), or None when it is not one this judge reads."""
+    import shlex
+    if any(t in cmd for t in ("|", ";", "&&", ">", "$(", "`")):
+        return None
+    try:
+        words = shlex.split(cmd)
+    except ValueError:
+        return None
+    if words[:2] == ["git", "grep"] and "--" in words:
+        i = words.index("--")
+        return ["grep", *words[2:i], ref, "--", *words[i + 1:]]
+    if words[:2] == ["git", "ls-files"] and len(words) > 2 and not any(w.startswith("-") for w in words[2:]):
+        return ["ls-tree", "-r", "--name-only", ref, "--", *words[2:]]
+    return None
+
+
+def a0check_problems(filepath: Path) -> list[str]:
+    if selfc_off():
+        return []
+    text = _read(filepath)
+    sec = _a0_section(text)
+    if not sec or re.search(r"^##[ \t]*Depends-on:[ \t]*\S", text, re.MULTILINE):
+        return []
+    q = queue_repo(queue_header(filepath).get("repo") or "")
+    if q is None or not q.path.is_dir():
+        return []
+    sha = canon_assert.git(q.path, "rev-parse", q.merge_target) or ""      # the one git reader (test_depends_on P5)
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        return []
+    out = []
+    for m in _A0_LINE.finditer(sec):
+        want, argv = _a0_want(m.group(3)), _a0_argv(m.group(2), sha)
+        if want is None or argv is None:
+            continue
+        got_text = canon_assert.git(q.path, *argv)         # None: git grep found nothing (exit 1) — 0 lines
+        got = len([l for l in (got_text or "").splitlines() if l.strip()])
+        if got != want:
+            out.append("A0CHECK ❌ A0 %s `%s` gives %d line(s) at %s %s; the brief expects %d — the executor reads "
+                       "this as STOP (a): re-read it at the merge target (BRIEF-SELF-CONSISTENCY-1, DR-2026-12-15-5)"
+                       % (m.group(1), m.group(2)[:120], got, q.merge_target, sha[:8], want))
+    return out
+
+
+# ── [BRIEF-P2-SCOPE-1] P-2 names only test files the patch changes; unchanged pins go on a GATE RUNS line ───────────────
+# S7-CORE-85 Lane ORCH4 (dream DR-2026-12-16-3; George 2026-12-16 09:42 ET "agree with the rest of the recs"; RA-3).
+# 7 of 7 clinical routes on 12-15 listed unchanged pins under P-2, which the executor's invocation does not let it run
+# ("The brief lists them in P-2, but the patch does not change them … The gate runs them", MW1). At enqueue / --draft a
+# test file on the P-2 line that no patch of the brief changes is refused; it belongs on a `- **GATE RUNS:**` line
+# (scripts/brief_autofill.py moves it there). No readable patch ⇒ not judged. PREFIRE_P2_SCOPE=off skips it.
+P2SCOPE_ENV = "PREFIRE_P2_SCOPE"
+_TEST_TOKEN = re.compile(r"[\w./@-]+\.(?:py|[cm]?[jt]sx?)")
+
+
+def p2_test_files(text: str) -> list[str]:
+    """The test files the P-2 line names (in order, once each)."""
+    out = []
+    for m in _PLINE.finditer(text):
+        if m.group(1) == "2":
+            for t in _TEST_TOKEN.findall(m.group(2)):
+                if is_test_file(t) and t not in out:
+                    out.append(t)
+    return out
+
+
+def patch_changed_paths(filepath: Path) -> Optional[set]:
+    """[BRIEF-P2-SCOPE-1] every path the brief's patch(es) touch; None when there is no readable patch or one cannot be
+    judged (patch_files says why)."""
+    texts = _pin_patch_texts(filepath)
+    parsed = [patch_files(t) for t in texts]
+    if not texts or any(why for _, why in parsed):
+        return None
+    return {path for files, _ in parsed for path, _kind in files}
+
+
+def p2scope_problems(filepath: Path) -> list[str]:
+    changed = None if os.environ.get(P2SCOPE_ENV, "").strip().lower() == "off" else patch_changed_paths(filepath)
+    if changed is None:
+        return []                                   # off, no readable patch, or one that cannot be judged
+    stale = [f for f in p2_test_files(_read(filepath)) if f not in changed]
+    if not stale:
+        return []
+    return ["P2SCOPE ❌ P-2 names %s, which the patch does not change — the executor runs only the files a patch adds "
+            "or changes; put them on a '- **GATE RUNS:**' line (scripts/brief_autofill.py does) (BRIEF-P2-SCOPE-1, "
+            "DR-2026-12-16-3)" % ", ".join("`%s`" % f for f in stale[:6])]
+
+
+# ── [PREFIRE-SCRIPT-SMOKE-1] a new or changed operator script that talks to a live store is run once, dry, on :8103 ─────
+# S7-CORE-85 Lane ORCH4 (dream DR-2026-12-16-4; George 2026-12-16 09:42 ET "agree with the rest of the recs"; RA-3;
+# L-681 / L-684 family). HRR1 merged scripts/reap-sit-leaked-memberships.ts; its first real run (E-2 dry run, 12-15 15:3x)
+# crashed in its Node login (sessionStorage undefined) — planner unit tests had never executed the login path. At
+# enqueue / --draft: a patch that adds or changes an executable under scripts/ (.py .sh .ts .mts .js .mjs) whose added
+# code — or, for a changed file, its text at the merge target — names a live store (Medplum client / :8103 / FHIR R4
+# URL / psql / DATABASE_URL), outside comments, needs a `- **P-4:**` line that runs it with `--dry-run` against
+# synthetic :8103; else refused. PREFIRE_SCRIPT_SMOKE=off skips it.
+SMOKE_ENV = "PREFIRE_SCRIPT_SMOKE"
+_SMOKE_SCRIPT = re.compile(r"(?:^|/)scripts/[^\s]+\.(?:py|sh|[cm]?[jt]s)$")
+_LIVE_STORE = re.compile(r"MedplumClient|new\s+Medplum\b|@medplum/core|localhost:8103|:8103\b|/fhir/R4\b|\bpsql\b"
+                         r"|DATABASE_URL")
+_COMMENT = re.compile(r"^\s*(?:#|//|\*|/\*)")
+
+
+def _added_lines(text: str) -> dict:
+    """{path: [added line bodies]} of a git patch."""
+    out: dict = {}
+    cur = None
+    for line in text.splitlines():
+        m = _DIFF_GIT.match(line)
+        if m:
+            cur = out.setdefault(m.group(2), [])
+            continue
+        if cur is not None and line.startswith("+") and not line.startswith("+++"):
+            cur.append(line[1:])
+    return out
+
+
+def smoke_problems(filepath: Path) -> list[str]:
+    if os.environ.get(SMOKE_ENV, "").strip().lower() == "off":
+        return []
+    texts = _pin_patch_texts(filepath)
+    if not texts:
+        return []
+    kinds = {}
+    added: dict = {}
+    for t in texts:
+        kinds.update(dict(patch_files(t)[0]))
+        for p, lines in _added_lines(t).items():
+            added.setdefault(p, []).extend(lines)
+    q = queue_repo(queue_header(filepath).get("repo") or "")
+    hits = []
+    for path, kind in sorted(kinds.items()):
+        if kind == "deleted" or not _SMOKE_SCRIPT.search(path) or is_test_file(path):
+            continue
+        body = [l for l in added.get(path, []) if not _COMMENT.match(l)]
+        if kind == "modified" and q is not None and q.path.is_dir():
+            text = canon_assert.git(q.path, "show", "%s:%s" % (q.merge_target, path)) or ""
+            body += [l for l in text.splitlines() if not _COMMENT.match(l)]
+        m = next((_LIVE_STORE.search(l) for l in body if _LIVE_STORE.search(l)), None)
+        if m:
+            hits.append((path, m.group(0)))
+    if not hits:
+        return []
+    text = _read(filepath)
+    p4 = [m.group(2) for m in _PLINE.finditer(text) if m.group(1) == "4"]
+    ok = [h for h in hits if any(posixpath.basename(h[0]) in l and "--dry-run" in l and "8103" in l for l in p4)]
+    bad = [h for h in hits if h not in ok]
+    if not bad:
+        return []
+    return ["SMOKE ❌ %s talks to a live store (%s) and no '- **P-4:**' line runs it with --dry-run against synthetic "
+            ":8103 — an operator script is run once inside its own route (PREFIRE-SCRIPT-SMOKE-1, DR-2026-12-16-4, "
+            "L-685 candidate)" % (", ".join("`%s`" % p for p, _ in bad[:4]), ", ".join(sorted({w for _, w in bad})))]
+
 
 
 # ── [QUEUE-OVERLAP-1 / QUEUE-STACK-APPLY-1 / QUEUE-OVERLAP-REPORT-1] two queued briefs that change one file ────────────

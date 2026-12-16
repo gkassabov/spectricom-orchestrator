@@ -14,6 +14,8 @@ cells"); this makes it a check every minter runs before it writes (SD-6):
     (rule #10 and the queue-brief shape: minted rows read READY, other state words lower-case).
 
 A " | " inside a cell cannot be told from a separator; the cell count catches it.
+[KANBAN-WRITE-ESCAPE-1] S7-CORE-85: an escaped `\\|` is a character of its cell (kanban_write.py writes it), not a raw
+"|" and not a separator.
 
 Use:
   python3 scripts/kanban_row.py lint --kanban <SCP_Kanban_v0-N.md> --row "<| 1353 | … |>"
@@ -59,7 +61,7 @@ def lint_row(row: str, n_cells: int, state_col: int = STATE_COL) -> list:
     body_start = 1 if row.startswith("|") else 0
     body_end = len(row) - 1 if row.endswith("|") else len(row)
     for i in range(body_start, body_end):
-        if row[i] != "|":
+        if row[i] != "|" or row[i - 1:i] == "\\":      # [KANBAN-WRITE-ESCAPE-1] `\|` is escaped
             continue
         if row[i - 1:i] != " " or row[i + 1:i + 2] != " ":
             ctx = row[max(0, i - 12):i + 13]

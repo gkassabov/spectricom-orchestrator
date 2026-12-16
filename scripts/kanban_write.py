@@ -29,6 +29,13 @@ two first lines stay as they are). Every other row is untouched.
       · was backlog". Every via row must already read merged `<sha>` on the board, else nothing is written (rule #1).
   common: [--kanban-dir D] [--config config/repos.yaml] [--lock-wait S]
 
+[KANBAN-WRITE-ESCAPE-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-15-4; George 2026-12-16 09:42 ET "agree with the rest of
+the recs"; L-677 broken again: the 12-14 EOS mint was refused 3x for a `|` in leg summaries). `mint` escapes instead of
+refusing: inside a row's cells a `|` that is not a cell separator becomes `\\|` and a line break becomes `<br>` (the
+file may span lines), and one `escaped N` line says how many. Only text it cannot escape is refused: a ` | ` (spaced
+pipe) inside a cell cannot be told from a separator, so a row with more cells than the board's header is refused with
+the count, as is a file holding more than one `| NEW |` row. kanban_row's lint and prefire's Kanban reader treat `\\|`
+as a character of the cell, never a separator. KANBAN_ESCAPE=off: today's refusals.
 Config (config/repos.yaml): `kanban_dir` (as prefire), `kanban_locks` (a list of lock files; default the two session
 locks every session minter takes: ~/_eos/s7core63/kanban.lock, ~/_eos/s7core59/canon.lock).
 Exit: 0 written · 1 refused (a lint problem, a State not READY, a row missing, --expect wrong — nothing written) ·
@@ -63,6 +70,42 @@ EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 _VERSION = re.compile(rf"^{FAMILY}_v0-(\d+)\.md$")
 _ROW = re.compile(r"^\| (\d{3,5}) \|")
 _NEW_ROW = re.compile(r"^\| NEW \| ")
+ESCAPE_VAR = "KANBAN_ESCAPE"                 # [KANBAN-WRITE-ESCAPE-1] `off` ⇒ no escaping (today's refusals)
+_RAW_PIPE = re.compile(r"(?<!\\)\|")
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+_TALLY = r"\d+ (?:passed|failed|skipped|todo|errors?|expected fail|xfailed|xpassed|warnings?)"
+_TALLY_END = re.compile(_TALLY + r"\W*$")          # vitest's "Tests  5 passed | 1 skipped (6)" (12-14 EOS, F9)
+_TALLY_START = re.compile(r"^\W*" + _TALLY)
+
+
+def escape_on() -> bool:
+    return os.environ.get(ESCAPE_VAR, "").strip().lower() != "off"
+
+
+def escape_row(raw: str, cells: int) -> tuple:
+    """[KANBAN-WRITE-ESCAPE-1] (row, escaped count, None) — line breaks → `<br>`, a `|` inside a cell → `\\|`; or
+    (raw, 0, why) when it cannot be escaped: a ` | ` inside a cell makes more cells than the board's `cells`."""
+    raw = raw.strip("\r\n")
+    row, n = _LINE_BREAK.subn("<br>", raw)
+    if not (row.startswith("| ") and row.endswith(" |")):
+        return row, n, None                  # the lint says what is wrong with the frame
+    parts = row[2:-2].split(" | ")
+    i = 0
+    while len(parts) > cells and i < len(parts) - 1:          # a runner's tally ("5 passed | 1 skipped") is one cell
+        if _TALLY_END.search(parts[i]) and _TALLY_START.match(parts[i + 1]):
+            parts[i:i + 2] = [parts[i] + " \\| " + parts[i + 1]]
+            n += 1
+            continue
+        i += 1
+    if len(parts) > cells:
+        return raw, 0, (f"{len(parts)} cells, the board has {cells}: {len(parts) - cells} ' | ' inside a cell cannot "
+                        f"be told from a separator — write it `\\|` or without the spaces (unescapable)")
+    out = []
+    for p in parts:
+        p, k = _RAW_PIPE.subn(r"\\|", p)
+        out.append(p)
+        n += k
+    return "| " + " | ".join(out) + " |", n, None
 
 
 class Refused(Exception):
@@ -172,7 +215,8 @@ MINT_WHY = {"READY": "rule #10: a row is minted READY",
             "backlog": "--state backlog: a backlog row is minted lower-case 'backlog', never READY"}
 
 
-def mint_edit(rows: list, expect: Optional[int] = None, state: str = "READY") -> Callable[[list], tuple]:
+def mint_edit(rows: list, expect: Optional[int] = None, state: str = "READY",
+              escaped: Optional[list] = None) -> Callable[[list], tuple]:
     """The edit that appends `rows` (each `| NEW | … |`) after the board's highest row, numbered in order. `state`:
     READY (default) or backlog — every row's State must start with that word (KANBAN-BACKLOG-MINT-1)."""
     if state not in MINT_STATES:
@@ -187,13 +231,19 @@ def mint_edit(rows: list, expect: Optional[int] = None, state: str = "READY") ->
         top = max(ids)
         if expect is not None and top + 1 != expect:
             raise Refused(f"--expect {expect}, but the next row is {top + 1} (the board's highest is {top})")
-        made, problems = [], []
+        made, problems, esc = [], [], 0
         for k, raw in enumerate(rows, 1):
             raw = raw.strip("\n")
             if not _NEW_ROW.match(raw):
                 problems.append(f"row {k}: does not start with '| NEW | '")
                 continue
             row = f"| {top + k} | " + raw[len("| NEW | "):]
+            if escape_on():                                  # [KANBAN-WRITE-ESCAPE-1]
+                row, n, why = escape_row(row, cells)
+                if why:
+                    problems.append(f"row {top + k}: {why}")
+                    continue
+                esc += n
             problems += [f"row {top + k}: {p}" for p in kanban_row.lint_row(row, cells)]
             cell = kanban_row.split_cells(row)[kanban_row.STATE_COL - 1] if row.endswith(" |") else ""
             if not starts.match(cell):
@@ -203,7 +253,9 @@ def mint_edit(rows: list, expect: Optional[int] = None, state: str = "READY") ->
             raise Refused("; ".join(problems))
         last = max(i for i, l in enumerate(lines) if l.startswith(f"| {top} |"))
         nums = ", ".join(str(top + k) for k in range(1, len(made) + 1))
-        return lines[:last + 1] + made + lines[last + 1:], f"row(s) {nums} minted {state} after the highest row ({top}, read under the lock), each linted by scripts/kanban_row.py ({cells} cells)."
+        if escaped is not None:
+            escaped.append(esc)
+        return lines[:last + 1] + made + lines[last + 1:], f"row(s) {nums} minted {state} after the highest row ({top}, read under the lock), each linted by scripts/kanban_row.py ({cells} cells)." + (f" Escaped {esc} character(s) in cells (`|` → `\\|`, line break → `<br>`; KANBAN-WRITE-ESCAPE-1)." if esc else "")
     return edit
 
 
@@ -435,18 +487,25 @@ def main(argv: list) -> int:
         print(f"ok {name}: row(s) {', '.join(a.row)} → merged `{a.sha[:8]}`" + (f" ({'; '.join(said)})" if said else ""))
         return EXIT_OK
     try:
-        rows = [Path(f).read_text(encoding="utf-8").strip("\n") for f in a.row_file]
+        rows = [Path(f).read_text(encoding="utf-8").strip("\r\n") for f in a.row_file]
     except OSError as e:
         print(f"kanban_write: cannot read a row file: {e}", file=sys.stderr)
         return EXIT_USAGE
-    if any("\n" in r for r in rows):
+    if not escape_on() and any("\n" in r for r in rows):
         print("✗ a row file holds more than one line — one row per file", file=sys.stderr)
         return EXIT_REFUSED
+    two = [f for f, r in zip(a.row_file, rows) if len(re.findall(r"(?m)^\| NEW \| ", r)) > 1]
+    if two:                                                  # [KANBAN-WRITE-ESCAPE-1] unescapable: two rows
+        print(f"✗ {two[0]} holds more than one '| NEW |' row — one row per file", file=sys.stderr)
+        return EXIT_REFUSED
+    escaped: list = []
     try:
-        name, words = bump(mint_edit(rows, a.expect, a.state), a.by, kdir, kanban_locks(cfg), a.lock_wait)
+        name, words = bump(mint_edit(rows, a.expect, a.state, escaped), a.by, kdir, kanban_locks(cfg), a.lock_wait)
     except Refused as e:
         print(f"✗ {e}", file=sys.stderr)
         return e.code
+    if escaped and escaped[-1]:
+        print(f"escaped {escaped[-1]}")
     print(f"ok {name}: {words}")
     return EXIT_OK
 

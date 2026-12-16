@@ -71,7 +71,7 @@ def test_kb1_backlog_rows_minted_after_the_highest(board, capsys):
     (BACK.replace("backlog (candidate; not READY)", "READY (dry run 3 passed)"), "State does not start backlog"),
     (BACK.replace("backlog (candidate; not READY)", "`BACKLOG` (candidate)"), "State does not start backlog"),
     (BACK.replace("backlog (candidate; not READY)", "Backlog"), "State does not start backlog"),
-    (BACK.replace("why", "a|b"), "raw '|' inside a cell"),
+    (BACK.replace("why", "a | b"), "unescapable"),   # [KANBAN-WRITE-ESCAPE-1] a raw `|` is escaped now
     (BACK[:-2], "does not end with ' |'"),
     (BACK.replace("| - | - |", "| - |"), "cells; the table has 7")])
 def test_kb2_a_bad_backlog_row_is_refused_and_nothing_written(board, capsys, row, why):

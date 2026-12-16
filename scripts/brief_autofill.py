@@ -18,6 +18,9 @@ derive: the PIN list from the patch, the A2 sizing floor. Each costs minutes; to
         run): each test file prefire's SCANLIT / GUARD refusal names (PREFIRE-SCAN-LITERAL-GREP, PREFIRE-PIN-GREP-SCAN-
         CALLS) that the author's leg ran gets the same RULE #8 "not affected: ran unedited …" line; one it did not run
         is listed TO REVIEW, never written. AUTOFILL_SCAN=off skips it.
+  P-2   [BRIEF-P2-SCOPE-1] S7-CORE-85 (DR-2026-12-16-3): a test file on the P-2 line that no patch of the brief changes
+        is moved to a '- **GATE RUNS:**' line under it (the route gate runs it, the executor does not); a P-2 left with
+        no test file reads "none". AUTOFILL_P2=off skips it.
   CHECK prefire.check(<brief>, enqueue=True) — the enqueue's own checks — is run last and its refusals printed.
         [DRAFT-AUTOFILL-1] when A1 refused (row not minted yet) the DRY / LIVE / CLAIM lines check skipped are added
         (prefire.dry_family_problems), and one prefire.draft_summary line says what is left before the mint
@@ -95,6 +98,39 @@ def add_rule8_lines(text: str, lines: list[str]) -> str:
     return text[:m.end()] + body + "\n" + "\n".join(lines) + "\n\n" + text[end:]
 
 
+P2_ENV = "AUTOFILL_P2"
+_P2_LINE = re.compile(r"^(\s*-\s*\*\*P-2:\*\*)(.*)$", re.MULTILINE)
+_GATE_RUNS = re.compile(r"^\s*-\s*\*\*GATE RUNS:\*\*.*$", re.MULTILINE)
+
+
+def p2_scope(text: str, changed: set) -> tuple[str, list[str]]:
+    """[BRIEF-P2-SCOPE-1] (text, said): P-2's unchanged test files moved to one GATE RUNS line under it."""
+    m = _P2_LINE.search(text)
+    if not m:
+        return text, []
+    stale = [f for f in prefire.p2_test_files(text) if f not in changed]
+    if not stale:
+        return text, []
+    body = m.group(2)
+    for f in stale:
+        body = re.sub(r"(?<![\w./@-])%s(?![\w./@-])" % re.escape(f), "", body)
+    body = re.sub(r"[ \t]{2,}", " ", body)
+    if not [t for t in prefire._TEST_TOKEN.findall(body) if prefire.is_test_file(t)]:
+        body = " none — the patch changes no test file outside P-1 (the pins it does not change: GATE RUNS)"
+    old = _GATE_RUNS.search(text, m.end())
+    have = re.findall(r"`([^`]+)`", old.group(0)) if old else []
+    names = have + [f for f in stale if f not in have]
+    gate = ("- **GATE RUNS:** %s — unchanged pins: the route gate runs them, the executor does not (BRIEF-P2-SCOPE-1)"
+            % ", ".join("`%s`" % f for f in names))
+    if old:
+        text = text[:old.start()] + gate + text[old.end():]
+    text = text[:m.start()] + m.group(1) + body + text[m.end():]
+    if not old:
+        e = text.index("\n", m.start()) if "\n" in text[m.start():] else len(text)
+        text = text[:e] + "\n" + gate + text[e:]
+    return text, ["P-2: %d unchanged pin(s) moved to GATE RUNS (%s)" % (len(stale), ", ".join(stale[:4]))]
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="brief_autofill.py")
     ap.add_argument("brief")
@@ -114,6 +150,10 @@ def main(argv=None) -> int:
         print("✗ cannot read: %s" % e)
         return 2
     text, said = raise_runtime(text)
+    changed = None if os.environ.get(P2_ENV, "").strip().lower() == "off" else prefire.patch_changed_paths(brief)
+    if changed is not None:                                          # [BRIEF-P2-SCOPE-1]
+        text, p2_said = p2_scope(text, changed)
+        said += p2_said
     hits, other = pin_hits(brief)
     write = sorted(f for f in hits if f in ran)
     review = sorted(f for f in hits if f not in ran)
