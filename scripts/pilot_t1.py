@@ -19,7 +19,10 @@ each step read back by resource id through the pilot's admin client. Productised
   9 ack      the member reads the summary and acknowledges it                             → acknowledge-state
 
 A step PASSES only when its UI ops ran and its read-back found the resource(s) by id. The first FAIL stops the journey
-(later steps SKIPPED). Report: state/pilot-refresh/t1-<ts>.md + .json; one summary line.
+(later steps SKIPPED). [PILOT-T1-SHADOW-BOOKING-1] Step 2 reads the pilot practice's agent modes as the daemon does: with
+agent-front-desk message-triage in shadow (HX-9) the daemon stores its schedule proposal (an agent-shadow-output
+AuditEvent on the request) and writes no Task — the step reads that proposal back by id and FAILS naming it (nothing is
+booked); a Task in shadow, or a proposal while the practice reads live, FAILS; neither within task_wait_s FAILS. Report: state/pilot-refresh/t1-<ts>.md + .json; one summary line.
 Never: Dr K's stack or Practitioner/824403cc (refused as owner), real-patient data, Vance. Secrets are never printed:
 the synth password reaches the driver only through its environment; the admin client secret only the token call.
 
@@ -56,6 +59,7 @@ T1_DEFAULTS = {
     "seed_env": "~/_eos/s7core68/pilot/env/p2-seed.env",
     "owner": "Practitioner/7140f001-4774-489a-8b66-04bd46625f1b",            # the pilot GP (synthetic), not Dr K
     "journey_practice_owner": "Practitioner/39cfb6a7-3ef5-4ca3-ae4d-5e033206679e",
+    "practice": "Organization/a45af866-caa8-4192-96cd-f9c954a1f19f",   # [PILOT-T1-SHADOW-BOOKING-1] the pilot daemon's practicePool
     "clinician_email": "marsh-pilot@spectricom.local",
     "ma_email": "ma-pilot@spectricom.local",
     "profile": "htn-prediabetes-52m",
@@ -130,6 +134,78 @@ RESTORE_SEL = '[data-testid="ai-marks-restore-reviewed"]'   # AiMarksRestoreBann
 # completes the reconciliation on the visit page; its intake has no C-SSRS item 9; it stages no Longevity suggestion)
 SAFETY_HOLDS = {"cssrs": "C-SSRS item 9 assessment", "med-rec": "medication reconciliation",
                 "hard-stop-unassessed": "Longevity hard stop unanswered"}
+# [PILOT-T1-SHADOW-BOOKING-1] (S7-CORE-86 Lane PR) HX-9 shadow mode (clinical-mp SHD1 e171fd32; E-4 put the pilot practice's
+# agents in shadow): with agent-front-desk message-triage in shadow the daemon computes the schedule request, stores it as
+# one AuditEvent (type agent-shadow-output, tag shadow, entity the request) and writes NO Task, so step 2's wait for the
+# Task ran out ("not found within 480 s": refresh to 307144a8 rolled back 13:27 ET 12-16, c4c84b08 at 03:46 ET). Read as
+# clinical-mp reads them: practiceAgentModes.ts (the modes), practice-agent-switches.ts (their Basic), shadow-output.ts.
+PRACTICE_PREFS_CODE = "urn:spectricom:provider-component-config|practice-encounter-prefs"
+AGENT_MODES_EXT = "urn:spectricom:practice-agent-modes"
+# AGENT-PRACTICE-GATE-1b+1c1 (clinical-mp ef91ab21, 12-13): each agent acts for a practice only when the practice's switch
+# is on (practiceAgents.ts; not listed / malformed = off). Before E-4 the pilot practice had none on — the 12-14 refresh to
+# 1199e4ce rolled back at this step the same way ("Phase A model off … left for a person", p2-daemon.log 08:49Z).
+PRACTICE_AGENTS_EXT = "urn:spectricom:practice-agents"
+TRIAGE = "agent-triage-capture"
+AGENT_CASE_TYPES = {"message-triage": ("agent-triage-capture", "agent-front-desk"), "follow-up-offer": ("agent-front-desk",)}
+SHADOW_OUTPUT_TYPE = ("urn:spectricom:agentic-ops", "agent-shadow-output")
+SHADOW_TAG = ("urn:spectricom:agentic-ops:mode", "shadow")
+SHADOW_DETAIL = "shadow-output"
+FRONT_DESK = "agent-front-desk"
+
+
+def parse_agent_modes(raw):
+    """practiceAgentModes.ts parsePracticeAgentModes: none → {}; malformed JSON or not an object → 'unreadable';
+    unknown agent / case pairs and values other than shadow / live dropped."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return "unreadable"
+    if not isinstance(parsed, dict):
+        return "unreadable"
+    modes = {}
+    for agent, cases in parsed.items():
+        if not isinstance(cases, dict):
+            continue
+        for case, mode in cases.items():
+            if agent in AGENT_CASE_TYPES.get(case, ()) and mode in ("shadow", "live"):
+                modes.setdefault(agent, {})[case] = mode
+    return modes
+
+
+def parse_practice_switches(raw) -> dict:
+    """practiceAgents.ts parsePracticeAgentsLayer: agent id -> bool; malformed or none -> {} (every agent off)."""
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except ValueError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    return {k: v for k, v in parsed.items() if re.fullmatch(r"agent-[a-z0-9-]{1,48}", str(k)) and isinstance(v, bool)}
+
+
+def agent_mode(modes, agent: str, case: str) -> str:
+    """practiceAgentModes.ts agentMode: 'unreadable' → shadow (fail toward no action); a pair not set → live."""
+    if modes == "unreadable":
+        return "shadow"
+    return (modes or {}).get(agent, {}).get(case, "live")
+
+
+def shadow_output(event: dict):
+    """shadow-output.ts readShadowOutput: the output an agent-shadow-output AuditEvent carries, else None."""
+    t = event.get("type") or {}
+    if (t.get("system"), t.get("code")) != SHADOW_OUTPUT_TYPE:
+        return None
+    raw = next((d.get("valueString") for e in event.get("entity") or [] for d in e.get("detail") or []
+                if d.get("type") == SHADOW_DETAIL), None)
+    try:
+        out = json.loads(raw or "")
+    except ValueError:
+        return None
+    ok = isinstance(out, dict) and out.get("v") == 1 and isinstance(out.get("agentId"), str) \
+        and isinstance(out.get("target"), str)
+    return out if ok else None
 
 
 class StepFail(Exception):
@@ -474,11 +550,92 @@ class Journey:
         self.ev["request"] = f"Communication/{c['id']}"
 
     # 2 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+    def practice_mode(self, agent: str, case: str):
+        """[PILOT-T1-SHADOW-BOOKING-1] (mode, its Basic or None): the mode the daemon runs `agent` in for `case` on the
+        pilot practice, read from the practice's preferences Basic as practice-agent-switches.ts readPracticeAgentModes
+        reads it. A read that fails FAILS the step (Fhir.get); the daemon would fall to shadow, T1 does not guess."""
+        practice = self.cfg["practice"]
+        system, code = PRACTICE_PREFS_CODE.split("|")
+        found = self.fhir.search("Basic", code=PRACTICE_PREFS_CODE, subject=practice, _count="1")
+        basic = next((b for b in found if (b.get("subject") or {}).get("reference") == practice and any(
+            c.get("system") == system and c.get("code") == code for c in (b.get("code") or {}).get("coding") or [])),
+            None)
+        ext = {e.get("url"): e.get("valueString") for e in (basic or {}).get("extension") or []}
+        return (agent_mode(parse_agent_modes(ext.get(AGENT_MODES_EXT)), agent, case),
+                (f"Basic/{basic['id']}" if basic else None), parse_practice_switches(ext.get(PRACTICE_AGENTS_EXT)))
+
+    def front_desk_shadow(self, req: str):
+        """[PILOT-T1-SHADOW-BOOKING-1] the front-desk agent's shadow schedule proposal on the request: an
+        agent-shadow-output AuditEvent whose output is agent-front-desk / message-triage / draftSchedule on it; else None."""
+        ref = f"Communication/{req}"
+        for e in self.fhir.search("AuditEvent", entity=ref, _count="50"):
+            out = shadow_output(e)
+            if out and out.get("agentId") == FRONT_DESK and out.get("tool") == "draftSchedule" \
+                    and out.get("caseType") == "message-triage" and out.get("target") == ref:
+                return e
+        return None
+
+    def booking_task(self, req: str) -> dict:
+        """[PILOT-T1-SHADOW-BOOKING-1] the daemon's schedule Task on the request when the practice runs agent-front-desk
+        message-triage live. Waits for the Task OR the front-desk shadow proposal; never PASSES without the Task:
+          live + Task → the Task · shadow + Task → FAIL (shadow acted) · a proposal → read back by id (output, tag
+          shadow, practice, a visit type), no Task beside it, then FAIL — in shadow nothing is booked, so the journey cannot
+          go on (named); live + proposal → FAIL (the daemon and the practice's modes disagree) · neither → FAIL as before,
+          naming the practice's agent switches that are off (AGENT-PRACTICE-GATE)."""
+        ref, practice = f"Communication/{req}", self.cfg["practice"]
+        mode, basic, switches = self.practice_mode(FRONT_DESK, "message-triage")
+        self.ev["front_desk_mode"] = f"{mode} ({practice}; {basic or 'no preferences Basic'})"
+        self.ev["agent_switches"] = ", ".join(f"{a} {'on' if switches.get(a) is True else 'off'}" for a in (TRIAGE, FRONT_DESK))
+        off = [a for a in (TRIAGE, FRONT_DESK) if switches.get(a) is not True]
+
+        def found():
+            t = (self.fhir.search("Task", based_on=ref) or [None])[0]
+            if t:
+                return "task", t
+            s = self.front_desk_shadow(req)
+            return ("shadow", s) if s else None
+        try:
+            kind, res = self.poll("the daemon's schedule Task (based-on the request)" +
+                                  ("" if mode == "live" else " or the front-desk shadow proposal on it"),
+                                  found, self.cfg["task_wait_s"])
+        except StepFail as e:
+            if off:   # still waited the whole task_wait_s: a build before the gate reads no switches
+                raise StepFail(f"{e} — {practice} has {' and '.join(off)} switched off (AGENT-PRACTICE-GATE: the daemon "
+                               f"runs no agent on the thread and leaves it for a person; booking needs {TRIAGE} and "
+                               f"{FRONT_DESK} on, {FRONT_DESK} message-triage live)")
+            raise
+        if kind == "task":
+            if mode == "shadow":
+                raise StepFail(f"shadow mode acted: Task/{res['id']} is based on the request while {practice} runs "
+                               f"agent-front-desk message-triage in shadow (no Task may be written)")
+            return res
+        sid = res["id"]
+        ev = self.read(f"AuditEvent/{sid}")
+        out = shadow_output(ev) or {}
+        tags = {(t.get("system"), t.get("code")) for t in (ev.get("meta") or {}).get("tag") or []}
+        if out.get("target") != ref or out.get("agentId") != FRONT_DESK or SHADOW_TAG not in tags:
+            raise StepFail(f"read-back: AuditEvent/{sid} is not the front-desk shadow proposal on {ref} (tag shadow)")
+        if out.get("practice") != practice:
+            raise StepFail(f"read-back: AuditEvent/{sid} names practice {out.get('practice')}, not {practice}")
+        visit = str((out.get("proposed") or {}).get("visitType") or "").strip()
+        if not visit:
+            raise StepFail(f"read-back: AuditEvent/{sid} proposes no visit type")
+        task = (self.fhir.search("Task", based_on=ref) or [None])[0]
+        if task:
+            raise StepFail(f"shadow mode acted: Task/{task['id']} is based on the request beside the shadow proposal "
+                           f"AuditEvent/{sid}")
+        self.ev.update(shadow=f"AuditEvent/{sid}", proposed=visit[:80])
+        if mode == "live":
+            raise StepFail(f"the daemon ran agent-front-desk in shadow (AuditEvent/{sid}, no Task) while {practice} reads "
+                           f"live — the daemon and the practice's modes disagree")
+        raise StepFail(f"shadow: {practice} runs agent-front-desk message-triage in shadow (HX-9) — its schedule proposal "
+                       f"AuditEvent/{sid} (\"{visit[:60]}\") was read back by id and no Task was written, as shadow "
+                       f"requires; nothing is booked, so the journey cannot go on. Booking on the pilot needs "
+                       f"agent-front-desk:message-triage=live on the practice (owner step) or a scripted person's booking")
+
     def booking(self) -> None:
         req = self.ctx["req"]
-        task = self.poll("the daemon's schedule Task (based-on the request)",
-                         lambda: (self.fhir.search("Task", based_on=f"Communication/{req}") or [None])[0],
-                         self.cfg["task_wait_s"])
+        task = self.booking_task(req)
         self.ctx["task"] = task["id"]
         self.login("clinician")
         self.do({"op": "goto", "path": f"/Inbox/{task['id']}", "ms": 5000})
@@ -931,7 +1088,10 @@ def _booking_readback(j: Journey) -> None:
     """Read-only twin of step 2's read-backs: the Task on the request, the booked (or since fulfilled) Appointment."""
     t = (j.fhir.search("Task", based_on=f"Communication/{j.ctx['req']}") or [None])[0]
     if not t:
-        raise StepFail("no Task based on the request")
+        s = j.front_desk_shadow(j.ctx["req"])   # [PILOT-T1-SHADOW-BOOKING-1]
+        raise StepFail(f"no Task based on the request — the front-desk shadow proposal AuditEvent/{s['id']} stands in its "
+                       f"place (shadow mode: nothing booked to read back)" if s else
+                       "no Task based on the request (nor a front-desk shadow proposal on it)")
     j.read(f"Task/{t['id']}")
     a = next((a for a in j.fhir.search("Appointment", patient=f"Patient/{j.pid}", _sort="-_lastUpdated")
               if "longevity-initial" in str(a.get("appointmentType"))), None)
