@@ -4198,6 +4198,49 @@ def _unit_gate_branch_cmd(repo_path: Path, test_cmd: str, files: tuple) -> str:
     return f"{cmd} --maxWorkers={n}"
 
 
+# [UNIT-CONFIRM-WORKERS-1] S7-CORE-85 Lane ORCH4 (EOS-1; George 2026-12-16 09:42 ET "agree with the rest of the recs" —
+# rec "yes, capped at 8 workers"): the confirmation leg (_unit_confirm_new_files: route gate and full gate) re-ran every
+# suspect at vitest's default workers (cores − 1 = 23 on this box) while the route gate's branch leg is capped at 8
+# (`unit_gate_max_workers`); 20 suspects re-ran 20-wide on a machine already loaded (OVL1 OPEN ITEMS 2). With
+# `unit_confirm_max_workers: n` in the repo's block, a plain vitest confirmation run gets `--maxWorkers=n` after its
+# files; no key / ORCH_UNIT_CONFIRM_MAX_WORKERS=off ⇒ today's command. The overload re-run's workers
+# (`overload_rerun_workers`, default 1) never exceed this cap.
+UNIT_CONFIRM_WORKERS_KEY = "unit_confirm_max_workers"
+UNIT_CONFIRM_WORKERS_VAR = "ORCH_UNIT_CONFIRM_MAX_WORKERS"   # `off` ⇒ no cap; a whole number overrides the key
+
+
+def _unit_confirm_workers(repo_path: Path, test_cmd: str) -> tuple:
+    """[UNIT-CONFIRM-WORKERS-1] (n, why) — the confirmation leg's worker cap, or (None, why)."""
+    env = (os.environ.get(UNIT_CONFIRM_WORKERS_VAR) or "").strip().lower()
+    if env == "off":
+        return None, f"{UNIT_CONFIRM_WORKERS_VAR}=off"
+    raw = env or ACTIVE_REPO_CONFIG.get(UNIT_CONFIRM_WORKERS_KEY)
+    if raw in (None, ""):
+        return None, f"no {UNIT_CONFIRM_WORKERS_KEY} for this repo"
+    try:
+        n = int(str(raw))
+    except ValueError:
+        return None, f"{UNIT_CONFIRM_WORKERS_KEY} {raw!r} is not a whole number"
+    if n < 1:
+        return None, f"{UNIT_CONFIRM_WORKERS_KEY} {n} is below 1"
+    listed, why = _unit_list_cmd(repo_path, test_cmd)
+    if listed is None:
+        return None, f"not a plain vitest run ({why})"
+    return n, (f"{UNIT_CONFIRM_WORKERS_VAR}" if env else f"{UNIT_CONFIRM_WORKERS_KEY} in config/repos.yaml")
+
+
+def _unit_confirm_capped_cmd(repo_path: Path, test_cmd: str, files: tuple) -> str:
+    """[UNIT-CONFIRM-WORKERS-1] the confirmation command: _unit_confirm_cmd, with `--maxWorkers=n` after the files when
+    _unit_confirm_workers gives n. One log line says which."""
+    cmd = _unit_confirm_cmd(test_cmd, files)
+    n, why = _unit_confirm_workers(repo_path, test_cmd)
+    if n is None:
+        log.info(f"🧮 Unit confirm workers: vitest default — {why}")
+        return cmd
+    log.info(f"🧮 Unit confirm workers: capped at {n} — {why}")
+    return f"{cmd} --maxWorkers={n}"
+
+
 def _unit_confirm_new_files(repo_path: Path, test_cmd: str, ref_label: str,
                             new_files: tuple, tests: Optional[tuple] = None) -> tuple:
     """[ORCH-6] decisions 2 & 4 — re-run exactly `new_files`, alone, on the branch checkout.
@@ -4210,7 +4253,7 @@ def _unit_confirm_new_files(repo_path: Path, test_cmd: str, ref_label: str,
     [ORCH-UNIT-FAIL-LABEL-1] F4: `tests` given ⇒ the verdict is over those TESTS (their files are `new_files`): a
     test still failing alone is a regression, one passing alone a flake. A run that fails but names no test cannot
     say which — None, as unmeasurable."""
-    cmd = _unit_confirm_cmd(test_cmd, new_files)
+    cmd = _unit_confirm_capped_cmd(repo_path, test_cmd, new_files)   # [UNIT-CONFIRM-WORKERS-1]
     ref = f"{UNIT_CONFIRM_REF_PREFIX} {ref_label}"
     run = _run_unit_suite(cmd, repo_path, ref)
     if run.error or run.runner is None or run.failures is None:
@@ -4461,7 +4504,12 @@ def _overload_rerun_workers() -> int:
         n = int(str(raw)) if raw not in (None, "") else OVERLOAD_RERUN_WORKERS
     except ValueError:
         n = OVERLOAD_RERUN_WORKERS
-    return n if n >= 1 else OVERLOAD_RERUN_WORKERS
+    n = n if n >= 1 else OVERLOAD_RERUN_WORKERS
+    cap = ACTIVE_REPO_CONFIG.get(UNIT_CONFIRM_WORKERS_KEY)   # [UNIT-CONFIRM-WORKERS-1] never above the confirm cap
+    try:
+        return min(n, int(str(cap))) if cap not in (None, "") and int(str(cap)) >= 1 else n
+    except ValueError:
+        return n
 
 
 def _overload_rerun_cmd(repo_path: Path, test_cmd: str, files: tuple) -> str:

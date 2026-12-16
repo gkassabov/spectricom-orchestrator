@@ -35,6 +35,12 @@ before the enqueue; one present ⇒ a red, nothing (more) minted or enqueued. La
 [FINISH-NO-LEGS-SAME-PATCH-1] S7-CORE-85: step 1 writes the patch's sha256 to <work>/legs/patch.sha256 after the legs
 pass; --no-legs reads it and is a red when it is missing or names another patch (the legs' logs were read as this
 patch's results — a patch re-cut after its legs could ride them).
+[LANE-STRANDED-LINE-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-16-1): FL4 stopped at `--dry` 12-15 18:3x and nothing
+said so. Each stage — `dry started`, `dry PASS`, `started`, `minted`, `enqueued`, `red at step <n>` (`dry red …`) — is
+appended as one JSON line to the spec's `stage_log` (default `<briefs_dir>/../finish-stages.jsonl`) and as one line to
+`session_log` (default `<briefs_dir>/../session-log.md`), lane = the spec's `lane` or the `lane*` folder its work dir
+sits in. The nightly full gate lists a (lane, brief) whose last stage is short of `enqueued` after 2 h (queue_daemon.py
+stranded). Best effort: a write that fails is one line, never a red. FINISH_STAGES=off writes neither.
 --rows N,…: the rows are already minted (a re-run after a step-7 red); step 5 is skipped, said.
 
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
@@ -66,6 +72,20 @@ _MINTED = re.compile(r"row\(s\) ([\d, ]+) minted")
 _SUMMARY = re.compile(r"\d+ (passed|failed)|\berror|Tests? +\d+|rc[ =]\d")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 HEADER_CHARS = 6000                 # prefire reads header lines in the first 6000 characters
+
+
+STAGES_NAME = "finish-stages.jsonl"          # == queue_daemon.FINISH_STAGES_NAME (test-asserted)
+STAGES_VAR = "FINISH_STAGES"
+
+
+def lane_of(spec: dict) -> str:
+    """[LANE-STRANDED-LINE-1] the spec's lane, else the `lane*` folder its work dir sits in, else its `by`."""
+    if spec.get("lane"):
+        return str(spec["lane"])
+    for part in Path(str(spec.get("work") or "")).parts:
+        if part.lower().startswith("lane"):
+            return part
+    return str(spec.get("by") or "-").split(" (")[0]
 
 
 class Red(Exception):
@@ -170,6 +190,9 @@ def load_spec(path: Path) -> dict:
     spec["stop_markers"] = [os.path.expanduser(p) for p in spec.get("stop_markers")
                             or [os.path.join(os.path.dirname(spec["briefs_dir"].rstrip("/")), "STOP")]]
     spec["min_gap_s"] = max(GAP_MIN_S, int(spec.get("min_gap_s") or GAP_MIN_S))
+    session = os.path.dirname(spec["briefs_dir"].rstrip("/"))                # [LANE-STRANDED-LINE-1]
+    spec["stage_log"] = os.path.expanduser(spec.get("stage_log") or os.path.join(session, STAGES_NAME))
+    spec["session_log"] = os.path.expanduser(spec.get("session_log") or os.path.join(session, "session-log.md"))
     spec.setdefault("max_wait_s", 1800)
     return spec
 
@@ -322,6 +345,23 @@ class Finisher:
         if not sha or len(sha[0]) != 64:
             raise Red("1 legs", "patch %s unreadable (sha256sum)" % self.s["patch"])
         return sha[0]
+
+    def stage(self, words: str) -> None:
+        """[LANE-STRANDED-LINE-1] one JSON line in stage_log + one session-log line; never raises."""
+        if os.environ.get(STAGES_VAR, "").strip().lower() == "off" or not self.s.get("stage_log"):
+            return
+        now = datetime.now()
+        lane, brief = lane_of(self.s), self.s["brief"]
+        try:
+            with open(self.s["stage_log"], "a", encoding="utf-8") as f:
+                f.write(json.dumps({"at": now.isoformat(timespec="seconds"), "lane": lane, "brief": brief,
+                                    "stage": words, "work": str(self.work)}) + "\n")
+            if self.s.get("session_log"):
+                with open(self.s["session_log"], "a", encoding="utf-8") as f:
+                    f.write("- %s ET finish_route %s %s: %s\n" % (now.strftime("%H:%M"), lane,
+                                                                  re.sub(r"\.md$", "", brief), words))
+        except OSError as e:
+            self.say("· stage %s not recorded (%s)" % (words, e))
 
     def stop_check(self, step: str) -> None:
         """[FINISH-STOP-MARKER-1] a STOP marker present ⇒ Red; nothing (more) minted or enqueued."""
@@ -529,6 +569,8 @@ class Finisher:
 
     def run(self) -> int:
         self.work.mkdir(parents=True, exist_ok=True)
+        pre = "dry " if self.dry else ""
+        self.stage(pre + "started")                       # [LANE-STRANDED-LINE-1]
         try:
             self.stop_check("0 stop")
             self.step_legs()
@@ -541,16 +583,21 @@ class Finisher:
                          "prefire --enqueue and enqueue — nothing minted, written or enqueued"
                          % (len(files), ", ".join(str(f) for f in files), self.s["min_gap_s"],
                             Path(self.s["briefs_dir"]) / self.s["brief"]))
+                self.stage("dry PASS")
                 return 0
             self.quiet_mint_ready()
             if not self.given_rows:
                 self.stop_check("5 mint")
             nums = self.step_mint()
+            self.stage("minted rows %s" % ", ".join(nums))
             self.step_wait()
             self.stop_check("7 enqueue")
             self.step_enqueue(nums)
+            self.stage("enqueued")
         except Red as e:
             self.say(str(e))
+            m = re.match(r"✗ step (\d+)", str(e))
+            self.stage("%sred at step %s" % (pre, m.group(1) if m else "?"))
             return 1
         self.say("FINISHED: %s" % self.s["brief"])
         return 0

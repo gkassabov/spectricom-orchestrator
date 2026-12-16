@@ -90,7 +90,7 @@ CONTROL_ACK_WAIT_S = 15    # how long `pause` / `resume` wait for the acknowledg
 # reset) writes these back as it found them, never its own — it is not the daemon.
 DAEMON_OWNED_KEYS = ("daemon_status", "started_at", "current_batch", "paused_reason", "paused_at",
                      "pid", "control_ack", "control_result", "waiting", "full_gate_nightly", "full_gate_running",
-                     "depends_waiting", "owner_resumes", "side_batch")
+                     "depends_waiting", "owner_resumes", "side_batch", "idle_since", "dry_census")
 # [ORCH-LANE-1] O2 · S7-CORE-19: 104 sat unfired behind `[QUEUE] PAUSED — max-consecutive:10`, a line in the
 # daemon log and nowhere else, until Gemma read that log. Every pause the daemon takes writes its NOTICE
 # here (reason, at, next brief, the exact resume command) and sends it to Slack when a webhook is
@@ -995,6 +995,200 @@ def queue_wait_line(waits: list) -> str:
         return ""
     return (f"⏳ queued >= {prefire.queue_wait_min()} min: "
             + ", ".join(f"{w['file']} {w['waited_min']} min" for w in waits))
+
+
+# [QUEUE-DRY-LINE-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-15-3; George 2026-12-16 09:42 ET "agree with the rest of
+# the recs"): the queue ran dry for hours and nobody saw it until George asked (12-14 ~4.1 h of 11 h; 12-15 18:44 →
+# 02:30 ~7¾ h). The daemon records `idle_since` (queue-state.json) when nothing is queued and nothing fires, and clears
+# it when a brief is queued or fires; at QUEUE_DRY_SLIP_MIN minutes dry it runs the Kanban census once
+# (scripts/kanban_census.py --quiet --cache, bounded) and keeps its answer as `dry_census`. A spell of a minute or more
+# is appended to state/queue-dry-spells.json when it ends (newest QUEUE_DRY_KEEP). `status` line 1 LEADS with
+# "🏜 queue dry N min" (· next authorable: <row>, — author now at ≥ 30 min) while the daemon's record says dry and the
+# queue still is; scripts/opx5.py counts spells > 30 min with authorable work as Gemma slips. ORCH_QUEUE_DRY=off: none
+# of it. No new process: the daemon's own loop and one bounded census call.
+QUEUE_DRY_VAR = "ORCH_QUEUE_DRY"
+QUEUE_DRY_SPELLS_NAME = "queue-dry-spells.json"
+QUEUE_DRY_KEEP = 200
+QUEUE_DRY_SLIP_MIN = 30
+QUEUE_DRY_CENSUS_TIMEOUT_S = 120
+
+
+def queue_dry_on() -> bool:
+    return os.environ.get(QUEUE_DRY_VAR, "").strip().lower() != "off"
+
+
+def queue_dry_spells_file() -> Path:
+    return ORCH_DIR / "state" / QUEUE_DRY_SPELLS_NAME
+
+
+def queue_dry_spells() -> list:
+    """[QUEUE-DRY-LINE-1] the recorded spells, oldest first ([] when none or unreadable)."""
+    try:
+        got = json.loads(queue_dry_spells_file().read_text())
+    except (OSError, ValueError):
+        return []
+    return [x for x in got if isinstance(x, dict) and x.get("start")] if isinstance(got, list) else []
+
+
+def queue_is_dry(st: dict) -> bool:
+    """[QUEUE-DRY-LINE-1] nothing queued in queue/*.md and nothing firing (current or side batch)."""
+    if not isinstance(st, dict) or st.get("current_batch") or st.get("side_batch"):
+        return False
+    return not (QUEUE_DIR.is_dir() and any(f.is_file() for f in QUEUE_DIR.glob("*.md")))
+
+
+def dry_census_parse(out: str) -> dict:
+    """[QUEUE-DRY-LINE-1] kanban_census --quiet's counts and next line → {authorable, next}; authorable None when the
+    counts are not there."""
+    nums = {k: int(v) for k, v in re.findall(r"^(enqueue|author): (\d+)$", out or "", re.M)}
+    nxt = re.search(r"^next: (row \d+ `[^`]+`)", out or "", re.M)
+    return {"authorable": (nums["enqueue"] + nums["author"]) if {"enqueue", "author"} <= set(nums) else None,
+            "next": nxt.group(1) if nxt else None}
+
+
+def dry_census_run() -> dict:
+    """[QUEUE-DRY-LINE-1] one bounded census read; {at, authorable, next[, why]}. Never raises."""
+    at = datetime.now().isoformat(timespec="seconds")
+    try:
+        p = subprocess.run([sys.executable, str(ORCH_DIR / "scripts" / "kanban_census.py"), "--quiet", "--cache"],
+                           cwd=str(ORCH_DIR), capture_output=True, text=True, timeout=QUEUE_DRY_CENSUS_TIMEOUT_S)
+        got = dry_census_parse(p.stdout or "")
+        if got["authorable"] is None:
+            got["why"] = f"census exit {p.returncode}: {((p.stdout or '') + (p.stderr or '')).strip()[-160:]}"
+        return {"at": at, **got}
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"at": at, "authorable": None, "next": None, "why": f"census not run ({e})"}
+
+
+def queue_dry_minutes(st: dict, now: Optional[datetime] = None) -> Optional[int]:
+    """[QUEUE-DRY-LINE-1] whole minutes dry per the daemon's record, or None: no record, the queue not dry now, or the
+    recording daemon dead."""
+    since = st.get("idle_since") if isinstance(st, dict) else None
+    if not since or not queue_dry_on() or not queue_is_dry(st) or _pid_alive(st.get("pid")) is False:
+        return None
+    try:
+        return max(0, int(((now or datetime.now()) - datetime.fromisoformat(str(since))).total_seconds() // 60))
+    except (TypeError, ValueError):
+        return None
+
+
+def queue_dry_line(st: dict, now: Optional[datetime] = None) -> str:
+    """[QUEUE-DRY-LINE-1] the segment that leads status line 1; '' when not dry for a minute."""
+    m = queue_dry_minutes(st, now)
+    if m is None or m < 1:
+        return ""
+    seg = f"🏜 queue dry {m} min"
+    c = st.get("dry_census") if isinstance(st.get("dry_census"), dict) else {}
+    if c.get("authorable"):
+        seg += f" · next authorable: {c.get('next') or '?'} ({c['authorable']} on the Kanban)"
+    elif c and c.get("authorable") is None:
+        seg += " · next authorable: not measured"
+    if m >= QUEUE_DRY_SLIP_MIN:
+        seg += f" — ≥ {QUEUE_DRY_SLIP_MIN} min: author and enqueue now (rule #11)"
+    return seg
+
+
+# [LANE-STRANDED-LINE-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-16-1; George 2026-12-16 09:42 ET "agree with the rest
+# of the recs"): Lane L3's SAFETY route FL4 stopped at `finish_route.py --dry` 12-15 18:3x and was never enqueued; the
+# queue sat empty ~7¾ h with nothing saying a route was waiting. scripts/finish_route.py appends each stage it passes to
+# ~/_eos/<session>/finish-stages.jsonl (and one line to the session log). The nightly full gate's pre-step (and
+# `queue_daemon.py stranded`) reads every ~/_eos/*/finish-stages.jsonl changed in the last STRANDED_MAX_AGE_H hours,
+# takes each (lane, brief)'s last stage, and lists those short of `enqueued`, older than STRANDED_AFTER_H hours and whose
+# brief is nowhere in queue/ (queued, done, failed, held) into state/stranded-lanes.json; `status` line 1 then leads
+# with "⚠ stranded: <lane> <stem> at <stage> since <t>". Nothing is enqueued: Gemma fires it. ORCH_STRANDED=off: none.
+STRANDED_VAR = "ORCH_STRANDED"
+STRANDED_AFTER_H = 2
+STRANDED_MAX_AGE_H = 72
+FINISH_STAGES_NAME = "finish-stages.jsonl"          # == finish_route.STAGES_NAME (test-asserted)
+FINISH_STAGE_DONE = "enqueued"
+STRANDED_NAME = "stranded-lanes.json"
+
+
+def stranded_on() -> bool:
+    return os.environ.get(STRANDED_VAR, "").strip().lower() != "off"
+
+
+def stranded_file() -> Path:
+    return ORCH_DIR / "state" / STRANDED_NAME
+
+
+def _brief_in_queue(name: str) -> bool:
+    """[LANE-STRANDED-LINE-1] the brief file is anywhere under queue/ (queued, done, failed, held/**)."""
+    if not name or not QUEUE_DIR.is_dir():
+        return False
+    return (QUEUE_DIR / name).exists() or any(QUEUE_DIR.glob(f"**/{name}"))
+
+
+def stranded_scan(now: Optional[datetime] = None) -> list:
+    """[LANE-STRANDED-LINE-1] [{session, lane, brief, stage, at}] — read-only."""
+    now = now or datetime.now()
+    out = []
+    try:
+        files = sorted((ORCH_DIR.parent / "_eos").glob("*/" + FINISH_STAGES_NAME))
+    except OSError:
+        return []
+    for f in files:
+        try:
+            if now.timestamp() - f.stat().st_mtime > STRANDED_MAX_AGE_H * 3600:
+                continue
+            lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        last = {}
+        for line in lines:
+            try:
+                e = json.loads(line)
+                last[(str(e["lane"]), str(e["brief"]))] = e
+            except (ValueError, KeyError, TypeError):
+                continue
+        for (lane, brief), e in sorted(last.items()):
+            if e.get("stage") == FINISH_STAGE_DONE:
+                continue
+            try:
+                age_h = (now - datetime.fromisoformat(str(e.get("at")))).total_seconds() / 3600
+            except (TypeError, ValueError):
+                continue
+            if age_h < STRANDED_AFTER_H or age_h > STRANDED_MAX_AGE_H or _brief_in_queue(brief):
+                continue
+            out.append({"session": f.parent.name, "lane": lane, "brief": brief, "stage": e.get("stage"),
+                        "at": e.get("at")})
+    return out
+
+
+def write_stranded(now: Optional[datetime] = None) -> list:
+    """[LANE-STRANDED-LINE-1] scan, record state/stranded-lanes.json {at, stranded}; the list. Never raises."""
+    found = stranded_scan(now)
+    try:
+        stranded_file().parent.mkdir(parents=True, exist_ok=True)
+        _write_json_atomic(stranded_file(), {"at": (now or datetime.now()).isoformat(timespec="seconds"),
+                                             "stranded": found})
+    except OSError as e:
+        print(f"[QUEUE] could not write {stranded_file()}: {e}")
+    return found
+
+
+def stranded_record() -> list:
+    """[LANE-STRANDED-LINE-1] the last scan's entries whose brief is still nowhere in queue/ ([] when none)."""
+    if not stranded_on():
+        return []
+    try:
+        got = json.loads(stranded_file().read_text()).get("stranded") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [e for e in got if isinstance(e, dict) and not _brief_in_queue(str(e.get("brief") or ""))]
+
+
+def stranded_text(e: dict) -> str:
+    stem = re.sub(r"\.md$", "", str(e.get("brief") or "?"))
+    return f"{e.get('lane')} {stem} at {e.get('stage')} since {str(e.get('at') or '?')[5:16].replace('T', ' ')}"
+
+
+def stranded_line(entries: list) -> str:
+    """[LANE-STRANDED-LINE-1] the segment that leads status line 1; '' when none."""
+    if not entries:
+        return ""
+    more = f" (+{len(entries) - 1} more: `queue_daemon.py stranded`)" if len(entries) > 1 else ""
+    return f"⚠ stranded: {stranded_text(entries[0])}{more} — finish and enqueue it (finish_route.py)"
 
 
 # [QUEUE-DEPTH-2] retro S7-CORE-78 fix 4 / What did not work 4 (George 2026-12-10 15:55 ET "G1-5 Aligned", G-1;
@@ -2292,6 +2486,9 @@ class QueueDaemon:
         self.side_process = None
         self.side_thread = None
         self._side_said = None
+        self.idle_since = None           # [QUEUE-DRY-LINE-1] set by the daemon's own loop, never loaded
+        self.dry_census = None
+        self._dry_census_live = False
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -2343,6 +2540,8 @@ class QueueDaemon:
                 "red_on_main": self.red_on_main,       # [RED-MAIN-LANE-1]
                 "red_lane": self.red_lane,
                 "side_batch": getattr(self, "side_batch", None),   # [PARALLEL-ORCH-ROUTE-1]
+                "idle_since": getattr(self, "idle_since", None),   # [QUEUE-DRY-LINE-1]
+                "dry_census": getattr(self, "dry_census", None),
                 "owner_resumes": self.owner_resumes[-OWNER_RESUMES_KEPT:],   # [ORCH-RESUME-GUARD-1]
                 "full_gate_nightly": self.full_gate,   # [ORCH-GATE-COST-1] D4
                 "full_gate_running": self.full_gate_running,
@@ -3263,6 +3462,7 @@ class QueueDaemon:
         while self.status != "stopped":
             self._poll_control()
             self._send_pause_notice()
+            self._dry_step()                                         # [QUEUE-DRY-LINE-1]
             if self.status == "paused" and not self._red_lane_step():   # [RED-MAIN-LANE-1]
                 self._full_gate_step()   # [ORCH-GATE-COST-1] D4: says a window missed while paused; never runs one
                 time.sleep(PAUSED_POLL_S)
@@ -3557,6 +3757,77 @@ class QueueDaemon:
             return False
         return self.status == "paused" and str(self.paused_reason or "").startswith("executor-auth:")
 
+    def _dry_step(self, now: Optional[datetime] = None) -> None:
+        """[QUEUE-DRY-LINE-1] once per loop pass: open a dry spell (idle_since), close one (a record when ≥ 1 min), and
+        at QUEUE_DRY_SLIP_MIN minutes start the one bounded census read (a thread; the loop never waits on it)."""
+        if not queue_dry_on():
+            return
+        now = now or datetime.now()
+        queued = QUEUE_DIR.is_dir() and any(f.is_file() for f in QUEUE_DIR.glob("*.md"))
+        dry = not self.current_batch and not getattr(self, "side_batch", None) and not queued
+        since = getattr(self, "idle_since", None)
+        if dry and since is None:
+            with self.lock:
+                self.idle_since, self.dry_census = now.isoformat(timespec="seconds"), None
+                self._save_state()
+            return
+        if not dry and since is not None:
+            self._end_dry_spell(since, now)
+            with self.lock:
+                self.idle_since = self.dry_census = None
+                self._save_state()
+            return
+        if dry and since and self.dry_census is None and not self._dry_census_live:
+            try:
+                mins = (now - datetime.fromisoformat(since)).total_seconds() / 60
+            except ValueError:
+                return
+            if mins >= QUEUE_DRY_SLIP_MIN:
+                self._dry_census_live = True
+                threading.Thread(target=self._dry_census, args=(since,), daemon=True).start()
+
+    def _dry_census(self, since: str) -> None:
+        got = dry_census_run()
+        with self.lock:
+            self._dry_census_live = False
+            if self.idle_since == since:              # still the same spell
+                self.dry_census = got
+                self._save_state()
+        print(f"[QUEUE] 🏜 queue dry since {since[11:16]}: census — "
+              + (f"{got['authorable']} authorable, next {got.get('next') or '-'}" if got.get("authorable") is not None
+                 else f"not measured ({got.get('why')})"))
+
+    def _end_dry_spell(self, since: str, now: datetime) -> None:
+        try:
+            mins = round((now - datetime.fromisoformat(since)).total_seconds() / 60, 1)
+        except ValueError:
+            return
+        if mins < 1:
+            return
+        c = self.dry_census if isinstance(self.dry_census, dict) else {}
+        rec = {"start": since, "end": now.isoformat(timespec="seconds"), "min": mins,
+               "authorable": c.get("authorable"), "next": c.get("next"), "census_at": c.get("at")}
+        print(f"[QUEUE] 🏜 queue dry spell ended: {mins} min since {since[11:16]}"
+              + (f" ({c.get('authorable')} authorable on the Kanban)" if c.get("authorable") is not None else ""))
+        try:
+            spells = queue_dry_spells() + [rec]
+            queue_dry_spells_file().parent.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(queue_dry_spells_file(), spells[-QUEUE_DRY_KEEP:])
+        except OSError as e:
+            print(f"[QUEUE] could not write {queue_dry_spells_file()}: {e}")
+
+    def _stranded_prestep(self) -> None:
+        """[LANE-STRANDED-LINE-1] the nightly full gate's pre-step: scan, record, one line. Never raises."""
+        if not stranded_on():
+            return
+        try:
+            found = write_stranded()
+        except Exception as e:                      # a pre-step never takes the nightly down
+            print(f"[QUEUE] 🌙 stranded scan failed: {e}")
+            return
+        print(f"[QUEUE] 🌙 stranded routes: {len(found)}"
+              + (" — " + "; ".join(stranded_text(e) for e in found[:5]) if found else ""))
+
     def _full_gate_step(self) -> bool:
         """[ORCH-GATE-COST-1] D4: run one nightly full gate that is due, if the daemon is running and idle. True
         when it ran one (the loop polls the control file again before its next brief). Due: the repo's
@@ -3599,6 +3870,7 @@ class QueueDaemon:
             if self.status != "running":   # [EXECUTOR-AUTH-WATCH-1] only _nightly_through_pause lets a pause get here
                 print(f"[QUEUE] 🌙 full-gate {repo}: running through the pause ({self.paused_reason}) — the full gate "
                       f"needs no executor; nothing else fires ({NIGHTLY_ON_AUTH_PAUSE_VAR}=off stops this)")
+            self._stranded_prestep()                     # [LANE-STRANDED-LINE-1]
             self._run_full_gate(repo, hhmm)
             return True
         if changed:
@@ -4229,6 +4501,15 @@ def main(argv: list) -> int:
         rc, msg = request_control("owner-resume", reason=reason, owner={"by": by, "words": words})
         print(msg)
         return rc
+    if cmd == "stranded":                     # [LANE-STRANDED-LINE-1] scan now, record, print; exit 1 when any
+        if argv[1:] not in ([], ["--json"]):
+            print("Usage: python3 queue_daemon.py stranded [--json]", file=sys.stderr)
+            return 2
+        found = write_stranded()
+        print(json.dumps(found, indent=2) if argv[1:] else
+              ("\n".join("⚠ stranded: " + stranded_text(e) for e in found) or "✅ no stranded route (finish-stages: "
+               f"{ORCH_DIR.parent / '_eos'}/*/{FINISH_STAGES_NAME}, last {STRANDED_MAX_AGE_H} h)"))
+        return 1 if found else 0
     if cmd == "depth":                        # [QUEUE-DEPTH-2] read-only; exit 1 when below the floor
         if argv[1:] not in ([], ["--json"]):
             print("Usage: python3 queue_daemon.py depth [--json]", file=sys.stderr)
@@ -4272,8 +4553,10 @@ def main(argv: list) -> int:
         clock_seg = clock_step_line(csteps)
         ovl_sum = overload_summary(overload_runs())   # [GATE-OVERLOAD-STATUS-1]
         ovl_seg = overload_line(ovl_sum)
+        strand = stranded_record()                 # [LANE-STRANDED-LINE-1]
+        lead = " | ".join(s for s in (stranded_line(strand), queue_dry_line(st)) if s)   # [QUEUE-DRY-LINE-1]
         if not argv[1:]:
-            print(status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
+            print((f"{lead} | " if lead else "") + status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
                   + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
                   + (f" | {auth_alert_line(alert)}" if alert else "")
@@ -4295,6 +4578,8 @@ def main(argv: list) -> int:
         r["queue_wait"] = qwait               # [QUEUE-WAIT-RECORD-1] queued briefs past the floor ([] when none)
         r["clock_steps"] = csteps[-10:]       # [DAEMON-CLOCK-STEP-WATCH-1] the newest recorded steps ([] when none)
         r["overload_runs"] = ovl_sum          # [GATE-OVERLOAD-STATUS-1] the last 24 h's OVERLOADED runs and re-runs
+        r["queue_dry_min"] = queue_dry_minutes(st)   # [QUEUE-DRY-LINE-1] None when not dry (or no record)
+        r["stranded"] = strand                # [LANE-STRANDED-LINE-1] the last scan's stranded routes ([] when none)
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])

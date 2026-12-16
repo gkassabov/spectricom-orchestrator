@@ -88,12 +88,43 @@ def denial_cell(orch_dir: Path, since: datetime, until: datetime) -> str:
             f"{counts['permissions.deny']}; {LOG_REL}{note})")
 
 
-def policy_cell(orch_dir: Path, since: datetime, until: datetime) -> str:
+DRY_SPELLS_REL = Path("state") / "queue-dry-spells.json"   # == queue_daemon QUEUE_DRY_SPELLS_NAME (test-asserted)
+DRY_SLIP_MIN = 30
+
+
+def dry_part(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> str:
+    """[QUEUE-DRY-LINE-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-15-3): queue-dry spells of more than DRY_SLIP_MIN
+    minutes that ended in the window while the census found authorable work — each a Gemma slip (rule #11). A spell
+    with no census answer is counted apart as not measured; no record file ⇒ '' (the policy cell as before, never 0)."""
+    f = orch_dir / DRY_SPELLS_REL
+    try:
+        spells = json.loads(f.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""                                   # no record yet: the cell is as before (said by its absence)
+    slips, unmeasured, total = 0, 0, 0.0
+    for s in spells if isinstance(spells, list) else []:
+        try:
+            end, mins = _local(str(s["end"]), log_tz), float(s["min"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (since <= end <= until) or mins <= DRY_SLIP_MIN:
+            continue
+        if s.get("authorable") is None:
+            unmeasured += 1
+        elif s["authorable"] > 0:
+            slips, total = slips + 1, total + mins
+    return (f"queue dry > {DRY_SLIP_MIN} min with authorable work {slips} ({int(total)} min)"
+            + (f" + {unmeasured} not measured (no census)" if unmeasured else "") + f" ({DRY_SPELLS_REL})")
+
+
+def policy_cell(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> str:
     """[LANE-GREP-HOOK-1] (1380) Cell 4: the executor hook's rule -19 wide-grep denials (source wide-grep in the
     denial log) are counted; prefire A12–A14 refusals are still not logged — said, never 0."""
     log = orch_dir / LOG_REL
+    dry = dry_part(orch_dir, since, until, log_tz)             # [QUEUE-DRY-LINE-1] the Gemma slip it counts
+    dry = "; " + dry if dry else ""
     if not log.exists():
-        return f"policy violations {NOT_MEASURED['policy']}"
+        return f"policy violations {NOT_MEASURED['policy']}" + dry
     n = 0
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
@@ -103,7 +134,7 @@ def policy_cell(orch_dir: Path, since: datetime, until: datetime) -> str:
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
     return (f"policy violations wide-grep denials {n} (rule -19; {LOG_REL} source wide-grep) + prefire A12–A14 "
-            f"refusals not measured — not logged to a file this script reads")
+            f"refusals not measured — not logged to a file this script reads" + dry)
 
 
 # ── [OPX5-CELLS-1-3] (1379) route logs + git log --first-parent ──────────────────────────────────────────────────────
@@ -422,7 +453,7 @@ def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=N
         cfr_cell(m),
         f"escaped {NOT_MEASURED['escaped']}",
         repair_cell(m, until),
-        policy_cell(orch_dir, since, until),
+        policy_cell(orch_dir, since, until, log_tz),
         f"sandbox/hook denials: {denial_cell(orch_dir, since, until)}",
     ]
     return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"

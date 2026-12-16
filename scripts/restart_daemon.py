@@ -31,6 +31,19 @@ script restarted the daemon, its bare `resume` was refused ("max-consecutive:100
 7. [RESTART-START-HOLD-KEEP-1] Only the start pause for queued work (`start:queue-non-empty`, queue_daemon
    START_PAUSED_REASON) is this restart's to lift. `start:dirty-tree:<repo>` / `start:route-branch:<repo>` are holds the
    daemon sets over a dead route's repo (exactly what a reboot mid-route leaves): never resumed here, alerted (5).
+8. [RESTART-SYSTEMD-UNIT-1] S7-CORE-85 Lane ORCH4: the queue daemon's systemd user unit
+   (spectricom-queue-daemon.service, ExecStart `/usr/bin/python3 -u /home/gkassa/spectricom-orchestrator/queue_daemon.py`)
+   is enabled, while a hand-started daemon (`python3 -u queue_daemon.py`) runs; ~/bin/s7core14-start-daemon.sh looks
+   for the pattern `python3 -u queue_daemon[.]py`, which the unit's command line does not match — a second daemon could start.
+   Now: (a) a running daemon is the pid the status records when alive, else any process whose command line is a
+   daemon run of queue_daemon.py in either shape (daemon_pids: python3 [-u …] [<dir>/]queue_daemon.py with no
+   sub-command) — a live daemon the status does not name is never joined by a second one (exit 1, said);
+   (b) the unit enabled (`systemctl --user is-enabled`): a daemon that is the unit's MainPID is restarted by
+   `systemctl --user restart`; any other (hand-started) daemon is stopped by its pid as before and the unit is
+   started with `systemctl --user start` — the hand-over; no daemon runs ⇒ `systemctl --user start`. ORCH_DAEMON_START
+   set still wins (its script runs), and with the unit not enabled the start script runs as before.
+   (c) `--running`: read-only, prints the running daemon(s) and the unit's state; exit 0 when one runs, 1 when none —
+   the one check a start script makes (ORCH_RESTART_UNIT=off ignores the unit).
 Exit 0 running after the restart; 1 not restarted (not quiet / stop failed / start failed); 3 restarted, not running
 (alerted). Nothing here edits a brief, the queue or the Kanban.
 """
@@ -52,6 +65,8 @@ RULE = "DAEMON-RESTART-SCRIPT-1 (dream DR-2026-12-14-5; rule #12, rule #6 / D-S7
 START_VAR = "ORCH_DAEMON_START"
 START_DEFAULT = Path.home() / "bin" / "s7core14-start-daemon.sh"
 WAIT_MAX_S, POLL_S, STOP_WAIT_S, START_WAIT_S = 6 * 3600, 15, 30, 60
+UNIT = "spectricom-queue-daemon.service"    # [RESTART-SYSTEMD-UNIT-1] the systemd user unit (systemd/ in this repo)
+UNIT_VAR = "ORCH_RESTART_UNIT"              # `off` ⇒ the unit is ignored (start script, SIGTERM as before)
 START_QUEUED = "start:queue-non-empty"   # queue_daemon.START_PAUSED_REASON — the one start pause a restart lifts
 EXIT_RUNNING, EXIT_NOT_RESTARTED, EXIT_STALLED = 0, 1, 3
 
@@ -94,6 +109,31 @@ class Io:
         p = subprocess.run(["bash", script], capture_output=True, text=True, timeout=120)
         return p.returncode, (p.stdout or "") + (p.stderr or "")
 
+    def daemon_pids(self) -> list:
+        """[RESTART-SYSTEMD-UNIT-1] live daemon-run pids, either command-line shape."""
+        return scan_daemon_pids()
+
+    def unit_state(self) -> tuple:
+        """[RESTART-SYSTEMD-UNIT-1] (enabled, MainPID or None) of the user unit; (False, None) when it cannot be read
+        or ORCH_RESTART_UNIT=off."""
+        if os.environ.get(UNIT_VAR, "").strip().lower() == "off":
+            return False, None
+        try:
+            en = subprocess.run(["systemctl", "--user", "is-enabled", UNIT], capture_output=True, text=True,
+                                timeout=30)
+            if (en.stdout or "").strip() != "enabled":
+                return False, None
+            sh = subprocess.run(["systemctl", "--user", "show", "-p", "MainPID", "--value", UNIT],
+                                capture_output=True, text=True, timeout=30)
+            pid = int((sh.stdout or "0").strip() or 0)
+            return True, (pid if pid > 0 else None)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False, None
+
+    def systemctl(self, verb: str) -> tuple[int, str]:
+        p = subprocess.run(["systemctl", "--user", verb, UNIT], capture_output=True, text=True, timeout=120)
+        return p.returncode, (p.stdout or "") + (p.stderr or "") or f"systemctl --user {verb} {UNIT}"
+
     def push(self, text: str, key: str) -> str:
         try:
             sys.path.insert(0, str(self.orch_dir))
@@ -107,6 +147,36 @@ class Io:
 
     def now(self) -> float:
         return time.monotonic()
+
+
+def is_daemon_cmdline(argv: list) -> bool:
+    """[RESTART-SYSTEMD-UNIT-1] a queue-daemon RUN in either shape: `python3 -u queue_daemon.py` (hand-started) or
+    `/usr/bin/python3 -u /home/…/spectricom-orchestrator/queue_daemon.py` (the unit; `/usr/bin/env -u …` execs it).
+    A CLI call (`queue_daemon.py status`, `enqueue …`) has a sub-command and is not a daemon; flags (`--start-running`)
+    are allowed."""
+    if not argv or not Path(argv[0]).name.startswith("python"):
+        return False
+    rest = list(argv[1:])
+    while rest and rest[0].startswith("-") and Path(rest[0]).name != "queue_daemon.py":
+        rest.pop(0)
+    if not rest or Path(rest[0]).name != "queue_daemon.py":
+        return False
+    return all(a.startswith("-") for a in rest[1:])
+
+
+def scan_daemon_pids(proc: Path = Path("/proc")) -> list:
+    """[RESTART-SYSTEMD-UNIT-1] every live pid whose /proc/<pid>/cmdline is a daemon run (is_daemon_cmdline)."""
+    out = []
+    for d in proc.iterdir() if proc.is_dir() else []:
+        if not d.name.isdigit():
+            continue
+        try:
+            argv = [a for a in (d / "cmdline").read_bytes().decode("utf-8", "replace").split("\0") if a]
+        except OSError:
+            continue
+        if is_daemon_cmdline(argv):
+            out.append(int(d.name))
+    return sorted(out)
 
 
 def owner_only(reason: str) -> bool:
@@ -178,11 +248,41 @@ class Restart:
             self.log(f"{why}; nothing stopped")
         return EXIT_NOT_RESTARTED
 
+    def _unit(self) -> tuple:
+        """[RESTART-SYSTEMD-UNIT-1] (enabled, MainPID); an Io without unit_state ⇒ (False, None), today's behaviour."""
+        f = getattr(self.io, "unit_state", None)
+        return f() if f else (False, None)
+
+    def _others(self, old) -> list:
+        """[RESTART-SYSTEMD-UNIT-1] live daemon runs other than `old` (the status's pid)."""
+        f = getattr(self.io, "daemon_pids", None)
+        return [p for p in (f() if f else []) if p != old and self.io.alive(p)]
+
+    def _start(self) -> tuple:
+        """[RESTART-SYSTEMD-UNIT-1] ORCH_DAEMON_START wins; else the enabled unit is started; else the start script."""
+        if not os.environ.get(START_VAR):
+            enabled, _main = self._unit()
+            if enabled:
+                rc, out = self.io.systemctl("start")
+                return rc, f"systemctl --user start {UNIT} (the hand-over to the unit): {out.strip()[:160]}"
+        return self.io.start()
+
     def _live(self, pid) -> bool:
         """[RESTART-DEAD-PID-START-1] the recorded pid names a process that is alive."""
         return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and self.io.alive(pid)
 
     def plan(self) -> int:
+        rc = self._plan()
+        st = self.io.status()                             # [RESTART-SYSTEMD-UNIT-1] the unit and other daemon runs
+        enabled, main_pid = self._unit()
+        others = self._others(st.get("pid"))
+        self.log(f"unit {UNIT}: {'enabled, MainPID ' + str(main_pid) if enabled else 'not enabled'}; other daemon "
+                 f"run(s) the status does not name: {', '.join(map(str, others)) or 'none'} (RESTART-SYSTEMD-UNIT-1)"
+                 + (f"; would {'systemctl --user restart' if main_pid == st.get('pid') else 'hand the daemon to the unit (stop its pid, systemctl --user start)'}"
+                    if enabled and self._live(st.get("pid")) else ""))
+        return rc
+
+    def _plan(self) -> int:
         st = self.io.status()
         if not self._live(st.get("pid")):
             self.log(f"PLAN ({RULE}) — read-only, nothing changed. Now: the status records pid {st.get('pid')!r}, "
@@ -197,9 +297,28 @@ class Restart:
                     else "not quiet: would wait (bounded) for the window"))
         return 0
 
+    def running(self) -> int:
+        """[RESTART-SYSTEMD-UNIT-1] --running: the status's pid first (when alive), then any other daemon run."""
+        st = self.io.status()
+        pid = st.get("pid")
+        live = ([pid] if self._live(pid) else []) + self._others(pid)
+        enabled, main_pid = self._unit()
+        unit = f"{UNIT} {'enabled, MainPID ' + str(main_pid) if enabled else 'not enabled'}"
+        if live:
+            self.say(f"daemon running: {' '.join(map(str, live))} (status pid {pid!r}); {unit}")
+            return 0
+        self.say(f"no daemon running (status pid {pid!r} not alive); {unit}")
+        return EXIT_NOT_RESTARTED
+
     def run(self) -> int:
         st = self.io.status()
         if not self._live(st.get("pid")):                 # [RESTART-DEAD-PID-START-1]
+            others = self._others(st.get("pid"))         # [RESTART-SYSTEMD-UNIT-1]
+            if others:
+                self.log(f"the status records pid {st.get('pid')!r}, not alive, but daemon run(s) "
+                         f"{', '.join(map(str, others))} are alive — never a second daemon; nothing started "
+                         f"(read `python3 scripts/restart_daemon.py --running`)")
+                return EXIT_NOT_RESTARTED
             self.log(f"no daemon runs: the status records pid {st.get('pid')!r}, not alive (a reboot or a crash) — "
                      f"nothing to wait for or stop; starting one")
             return self._start_and_resume(st.get("pid"))
@@ -220,6 +339,14 @@ class Restart:
         if not self._live(old):                           # [RESTART-DEAD-PID-START-1] it ended while we waited
             self.log(f"the daemon (pid {old!r}) is no longer alive — nothing to stop; starting one")
             return self._start_and_resume(old)
+        enabled, main_pid = self._unit()                  # [RESTART-SYSTEMD-UNIT-1]
+        if enabled and main_pid == old:
+            rc, out = self.io.systemctl("restart")
+            self.log(f"quiet ({self.mode}); pid {old} is {UNIT}'s MainPID — systemctl --user restart rc {rc}: "
+                     f"{out.strip()[:160]}")
+            if rc != 0:
+                return self._undo_pause(f"systemctl --user restart {UNIT} exit {rc}")
+            return self._start_and_resume(old, started=True)
         self.log(f"quiet ({self.mode}); stopping pid {old} (SIGTERM)")
         self.io.term(old)
         t0 = self.io.now()
@@ -229,10 +356,11 @@ class Restart:
             return self._undo_pause(f"pid {old} still alive after {STOP_WAIT_S} s; abort")
         return self._start_and_resume(old)
 
-    def _start_and_resume(self, old) -> int:
+    def _start_and_resume(self, old, started: bool = False) -> int:
         """2 (start) → 3–5: the start script, a new live pid, the resume this restart may make, the alert."""
-        rc, out = self.io.start()
-        self.log(f"start rc {rc}: {out.strip()[:200]}")
+        if not started:
+            rc, out = self._start()                       # [RESTART-SYSTEMD-UNIT-1]
+            self.log(f"start rc {rc}: {out.strip()[:200]}")
         st = self._wait(lambda s: isinstance(s.get("pid"), int) and s.get("pid") != old and self.io.alive(s["pid"])
                         and s.get("daemon_status") in ("running", "paused"), START_WAIT_S)
         if st is None:
@@ -292,10 +420,14 @@ def main(argv: Optional[list] = None, io: Optional[Io] = None) -> int:
     ap.add_argument("--poll-s", type=float, default=POLL_S)
     ap.add_argument("--log", default=None, help="append one summary line to this file")
     ap.add_argument("--plan", action="store_true", help="read-only: print what it would do now")
+    ap.add_argument("--running", action="store_true",
+                    help="read-only: the running daemon(s) and the unit; exit 0 when one runs, 1 when none")
     a = ap.parse_args(argv)
     r = Restart(io or Io(), a.mode, a.wait_max_s, a.poll_s)
     if a.plan:
         return r.plan()
+    if a.running:
+        return r.running()
     rc = r.run()
     if a.log:
         with open(a.log, "a", encoding="utf-8") as fh:

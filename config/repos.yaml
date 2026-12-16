@@ -107,6 +107,13 @@ repos:
     # at 8 workers (default was cores − 1 = 23 jsdom workers; 88% of the kept flake errors were load timeouts). The full
     # gate and the nightly keep the default. ORCH_UNIT_GATE_MAX_WORKERS=off restores it for the route gate too.
     unit_gate_max_workers: 8
+    # EOS-1 (S7-CORE-85 Lane ORCH4; George 2026-12-16 09:42 ET "agree with the rest of the recs" — rec "switch on the
+    # one-at-a-time re-run for gate runs flagged as overloaded … yes, capped at 8 workers"): an OVERLOADED route red gets
+    # one serial re-run of only its still-failing files in the daemon's automatic re-check (GATE-OVERLOAD-RERUN-1), and
+    # the confirmation leg is capped at 8 workers like the branch leg (UNIT-CONFIRM-WORKERS-1). ORCH_OVERLOAD_RERUN=off /
+    # ORCH_UNIT_CONFIRM_MAX_WORKERS=off turn either off without an edit.
+    overload_rerun: true
+    unit_confirm_max_workers: 8
     # S7-CORE-9: the 900s default is NOT enough for this repo's branch leg. Measured
     # 2026-09-13 on the RM-I-021 route: the warm-checkout branch run reached 898.3s and was
     # killed at 900 with no summary parsed — BLOCKED(environment), nothing merged. `npm test`
