@@ -5702,10 +5702,47 @@ def _timeout_detail(filepath: Path, timeout: Optional[tuple[int, str, int]]) -> 
             % (asks, RUNTIME_TIMEOUT_FACTOR))
 
 
-def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enqueue: bool = False) -> bool:
+# ── [OPX5-PREFIRE-REFUSALS-1] S7-CORE-87: every refused CLI run is one line in logs/opx/prefire-refusals.ndjson ─────────
+# The EOS OPX-5 row has said "prefire A12–A14 refusals not measured — not logged to a file this script reads" since
+# S7-CORE-77. The CLI (`prefire.py <brief>` / `--enqueue`) appends {at, brief, mode, classes: {class: lines}} when it
+# refuses; scripts/opx5.py cell 4 counts them. Best effort: a write that fails is one stderr line, never a refusal.
+# Only the CLI writes (report()'s in-process callers do not); PREFIRE_REFUSAL_LOG=off writes nothing.
+REFUSAL_LOG_ENV = "PREFIRE_REFUSAL_LOG"
+REFUSAL_LOG = Path(__file__).resolve().parent / "logs" / "opx" / "prefire-refusals.ndjson"
+
+
+def refusal_classes(failures: list[str]) -> dict:
+    """{class tag: lines} of refusal lines, the tag read as `draft_class` reads it."""
+    out: dict = {}
+    for f in failures:
+        c = draft_class(f)
+        out[c] = out.get(c, 0) + 1
+    return out
+
+
+def log_refusal(filepath: Path, failures: list[str], enqueue: bool, log: Optional[Path] = None) -> None:
+    """[OPX5-PREFIRE-REFUSALS-1] one JSON line for a refused CLI run; never raises."""
+    if not failures or os.environ.get(REFUSAL_LOG_ENV, "").strip().lower() == "off":
+        return
+    log = log or REFUSAL_LOG
+    entry = {"at": datetime.now().astimezone().replace(microsecond=0).isoformat(), "brief": Path(filepath).name,
+             "mode": "enqueue" if enqueue else "fire", "classes": refusal_classes(failures)}
+    try:
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError as e:
+        print("  (refusal not logged: %s)" % e)
+
+
+def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enqueue: bool = False,
+           refusals: Optional[list] = None) -> bool:
     """Run the assertions and print the verdict. True == cleared to fire (with `enqueue`: cleared to enqueue — a
-    dependency still in queue/ is a wait the daemon keeps, A11-QUEUED-ENQUEUE-1)."""
+    dependency still in queue/ is a wait the daemon keeps, A11-QUEUED-ENQUEUE-1). `refusals` (a list), when given,
+    receives the failure lines ([OPX5-PREFIRE-REFUSALS-1])."""
     failures = check(filepath, enqueue=True) if enqueue else check(filepath)
+    if refusals is not None:
+        refusals.extend(failures)
     bar = "━" * 60
     if opex_off():
         print("  ⚠⚠ %s=off — OPX-1/-2/-3 (D-S7CORE33-20: Operability & safety, agent policy, George go) "
@@ -5878,5 +5915,9 @@ if __name__ == "__main__":
     for arg in [a for a in sys.argv[1:] if a != "--enqueue"]:
         p = Path(arg)
         print("=== %s" % p.name)
-        ok = report(p, enqueue=enqueue) and ok
+        refused: list = []
+        passed = report(p, enqueue=enqueue, refusals=refused)
+        if not passed:
+            log_refusal(p, refused, enqueue)                            # [OPX5-PREFIRE-REFUSALS-1]
+        ok = passed and ok
     raise SystemExit(0 if ok else 1)

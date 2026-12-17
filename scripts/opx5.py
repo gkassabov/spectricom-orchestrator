@@ -30,6 +30,22 @@ footnote) Cells 1 and 3 from the route logs and git, seeded from ~/_eos/s7core77
     key's first merge; and one per red episode — first seen → its fix. No merge by --until = open (listed).
 The `Started:` / `Finished:` / log-line clocks carry no zone: they are the box's local time (datetime.now()).
 Cell 2 (escaped defects) stays `not measured` — the Bug Registry is canon, outside these logs.
+
+[OPX5-DECLARED-FIX-1] S7-CORE-87 (S7-CORE-86 EOS: "opx5.py read 0/14 — it does not see a fix route"; hand CFR 1/14):
+MPR1 (eda5ce96) left a SIT red at main that a sweep found before any gate did; ORF1 fixed it as a brief headed
+`## Red-on-main fix:` — no FINAL STATUS and no nightly named the red, so cell 1 missed it. A merged fire whose brief
+(queue/done/<stem>.md, else queue/<stem>.md) carries `## Red-on-main fix:` or `## Fixes route:` in its header names its
+culprit there: every 7–40 hex sha on its `## ` header lines is matched to the window's merged routes of the same repo
+(their first-parent commits, and the branch commits a merge brought in); the latest such route merged before the fix
+is a change failure "red on main (declared by <fix>) → <fix>". No brief, no such header, or no route matched: as before.
+[OPX5-PREFIRE-REFUSALS-1] S7-CORE-87 (every OPX-5 row since S7-CORE-77: "prefire A12–A14 not measured"): prefire's
+CLI appends one JSON line per refused run (`--enqueue` or a fire-time run) to logs/opx/prefire-refusals.ndjson
+{at, brief, mode, classes}; cell 4 counts the window's refusals and the OPX-1 / OPX-2 / OPX-3 ones (A12–A14 before
+ORCH-PREFIRE-RENAME-1) from it. No file: the cell says "not measured" exactly as before.
+[OPX5-FINISHER-REDS-1] S7-CORE-87 (dream DR-2026-12-17-1: "No single session sees this count" — 26 finisher reds across
+12 routes on 12-16): with `--stages <finish-stages.jsonl>` (main(): default ~/_eos/<session as s7coreNN>/
+finish-stages.jsonl) cell 4 adds "finisher reds <n> across <m> route(s) (step <k> <n> …)" — each stage line `red at
+step <k>` / `dry red at step <k>` in the window. No file: nothing added.
 """
 
 import argparse
@@ -43,6 +59,13 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 LOG_REL = Path("logs") / "opx" / "denials.ndjson"
+REFUSALS_REL = Path("logs") / "opx" / "prefire-refusals.ndjson"      # [OPX5-PREFIRE-REFUSALS-1] prefire writes it
+OPX_CLASSES = ("OPX-1", "OPX-2", "OPX-3")                            # A12–A14 before ORCH-PREFIRE-RENAME-1
+DECLARED = re.compile(r"^##[ \t]+(?:Red-on-main fix|Fixes route)[ \t]*:", re.M)   # [OPX5-DECLARED-FIX-1]
+HEADER_LINE = re.compile(r"^##[ \t]+[^\n]*$", re.M)
+HEX = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+STAGE_RED = re.compile(r"\bred at step (\d+)")                       # [OPX5-FINISHER-REDS-1]
+HEADER_CHARS = 6000
 REPOS_REL = Path("config") / "repos.yaml"
 SANDBOX = "sandbox: not running (392)"
 NOT_MEASURED = {
@@ -117,13 +140,74 @@ def dry_part(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> s
             + (f" + {unmeasured} not measured (no census)" if unmeasured else "") + f" ({DRY_SPELLS_REL})")
 
 
-def policy_cell(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> str:
+def refusal_part(orch_dir: Path, since: datetime, until: datetime) -> str:
+    """[OPX5-PREFIRE-REFUSALS-1] 'prefire refusals <n> (OPX-1/-2/-3 lines <k>: …; other lines …)' from the refusal
+    log, or '' when there is no log (the cell then says not measured, as before)."""
+    f = orch_dir / REFUSALS_REL
+    if not f.exists():
+        return ""
+    n, classes = 0, {}
+    for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+            if not since <= utc(entry["at"]) <= until:
+                continue
+            got = entry.get("classes") or {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        n += 1
+        for c, k in (got.items() if isinstance(got, dict) else []):
+            try:
+                classes[str(c)] = classes.get(str(c), 0) + int(k)
+            except (TypeError, ValueError):
+                continue
+    opx = sum(classes.get(c, 0) for c in OPX_CLASSES)
+    opx_by = ", ".join(f"{c} {classes[c]}" for c in OPX_CLASSES if classes.get(c))
+    other = ", ".join(f"{c} {k}" for c, k in sorted(classes.items(), key=lambda kv: (-kv[1], kv[0]))
+                      if c not in OPX_CLASSES)
+    return (f"prefire refusals {n} (OPX-1/-2/-3 lines {opx}{': ' + opx_by if opx_by else ''}"
+            f"{'; other lines: ' + other if other else ''}; {REFUSALS_REL})")
+
+
+def finisher_part(stages, since: datetime, until: datetime, log_tz=None) -> str:
+    """[OPX5-FINISHER-REDS-1] 'finisher reds <n> across <m> route(s) (step <k> <n>, …; <file>)', or '' with no file."""
+    if stages is None:
+        return ""
+    f = Path(stages)
+    try:
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    n, briefs, steps = 0, set(), {}
+    for line in lines:
+        try:
+            entry = json.loads(line)
+            at = _local(str(entry["at"]), log_tz)
+            m = STAGE_RED.search(str(entry.get("stage") or ""))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if not m or not since <= at <= until:
+            continue
+        n += 1
+        briefs.add(str(entry.get("brief") or "?"))
+        steps[m.group(1)] = steps.get(m.group(1), 0) + 1
+    by = ", ".join(f"step {k} {v}" for k, v in sorted(steps.items(), key=lambda kv: int(kv[0])))
+    return f"finisher reds {n} across {len(briefs)} route(s) ({by + '; ' if by else ''}{f})"
+
+
+def policy_cell(orch_dir: Path, since: datetime, until: datetime, log_tz=None, stages=None) -> str:
     """[LANE-GREP-HOOK-1] (1380) Cell 4: the executor hook's rule -19 wide-grep denials (source wide-grep in the
-    denial log) are counted; prefire A12–A14 refusals are still not logged — said, never 0."""
+    denial log) are counted; prefire A12–A14 refusals are counted from the refusal log when it exists
+    ([OPX5-PREFIRE-REFUSALS-1]), else said not measured, never 0; finisher reds when `stages` names a file."""
     log = orch_dir / LOG_REL
     dry = dry_part(orch_dir, since, until, log_tz)             # [QUEUE-DRY-LINE-1] the Gemma slip it counts
     dry = "; " + dry if dry else ""
+    fin = finisher_part(stages, since, until, log_tz)          # [OPX5-FINISHER-REDS-1]
+    dry += "; " + fin if fin else ""
+    refused = refusal_part(orch_dir, since, until)             # [OPX5-PREFIRE-REFUSALS-1]
     if not log.exists():
+        if refused:
+            return f"policy violations wide-grep not measured — {LOG_REL} absent + {refused}" + dry
         return f"policy violations {NOT_MEASURED['policy']}" + dry
     n = 0
     for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -133,6 +217,8 @@ def policy_cell(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -
                 n += 1
         except (ValueError, KeyError, TypeError, AttributeError):
             continue
+    if refused:
+        return f"policy violations wide-grep denials {n} (rule -19; {LOG_REL} source wide-grep) + {refused}" + dry
     return (f"policy violations wide-grep denials {n} (rule -19; {LOG_REL} source wide-grep) + prefire A12–A14 "
             f"refusals not measured — not logged to a file this script reads" + dry)
 
@@ -320,6 +406,49 @@ def _fix_for(merges: dict, repo: str, pdir: str, after: datetime, files: list, p
     return None
 
 
+def brief_header(orch_dir: Path, stem: str) -> str:
+    """[OPX5-DECLARED-FIX-1] the `## ` header lines in the first HEADER_CHARS of the fired brief (queue/done, then
+    queue), '' when there is none."""
+    for d in (orch_dir / "queue" / "done", orch_dir / "queue"):
+        try:
+            text = (d / f"{stem}.md").read_text(encoding="utf-8", errors="replace")[:HEADER_CHARS]
+        except OSError:
+            continue
+        return "\n".join(HEADER_LINE.findall(text))
+    return ""
+
+
+def branch_commits(project_dir: str, sha: str) -> list:
+    """The commits a merge commit brought in (`<sha>^1..<sha>`), [] when it is no merge or git cannot say."""
+    try:
+        r = subprocess.run(["git", "-C", str(project_dir), "rev-list", f"{sha}^1..{sha}"], capture_output=True,
+                           text=True, timeout=GIT_TIMEOUT_S)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [l.strip() for l in r.stdout.splitlines() if l.strip()] if r.returncode == 0 else []
+
+
+def declared_culprit(orch_dir: Path, pdir: str, fix: str, mine: dict, reach: dict):
+    """[OPX5-DECLARED-FIX-1] the merged route a `## Red-on-main fix:` / `## Fixes route:` brief names, or None."""
+    head = brief_header(orch_dir, fix)
+    if not head or not DECLARED.search(head):
+        return None
+    cands = set(HEX.findall(head))
+    if not cands:
+        return None
+    fix_at = mine[fix]["at"]
+    best = None
+    for s, mg in mine.items():
+        if s == fix or mg["at"] >= fix_at:
+            continue
+        if s not in reach:
+            reach[s] = set(mg["shas"]) | {c for sha in mg["shas"] for c in branch_commits(pdir, sha)}
+        if any(full.startswith(c) for c in cands for full in reach[s]):
+            if best is None or mg["at"] > mine[best]["at"]:
+                best = s
+    return best
+
+
 def measure(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> dict:
     """The window's fires, merges {(repo, stem): {fire, sha, shas, msgs, at}}, change failures {(repo, stem): why},
     red episodes and the unreadable repos; `reason` when nothing is measurable."""
@@ -370,6 +499,11 @@ def measure(orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> di
             failures.setdefault((repo, culprit), f"red on main → {fix[0] if fix else 'open'}")
             episodes.append({"repo": repo, "what": f"red on main at {base[:8]}", "seen": seen,
                              "fixed": fix[1]["at"] if fix else None})
+        reach = {}
+        for stem in sorted(mine, key=lambda s: mine[s]["at"]):           # [OPX5-DECLARED-FIX-1]
+            culprit = declared_culprit(orch_dir, pdir, stem, mine, reach)
+            if culprit is not None:
+                failures.setdefault((repo, culprit), f"red on main (declared by {stem}) → {stem}")
         for sha, at, files in read_nightlies(orch_dir, repo, since, until, log_tz):
             fix = _fix_for(merges, repo, pdir, at, files, paths)
             if fix:
@@ -445,7 +579,7 @@ def repair_cell(m: dict, until: datetime) -> str:
             f"{ops}; FAIL / blocked verdict or red first seen → the merging fire's Finished; {_src(m)})")
 
 
-def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=None) -> str:
+def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=None, stages=None) -> str:
     m = measure(orch_dir, since, until, log_tz)
     cells = [
         "OPX-5",
@@ -453,7 +587,7 @@ def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=N
         cfr_cell(m),
         f"escaped {NOT_MEASURED['escaped']}",
         repair_cell(m, until),
-        policy_cell(orch_dir, since, until, log_tz),
+        policy_cell(orch_dir, since, until, log_tz, stages),
         f"sandbox/hook denials: {denial_cell(orch_dir, since, until)}",
     ]
     return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
@@ -465,13 +599,15 @@ def main(argv=None) -> int:
     ap.add_argument("--since", required=True)
     ap.add_argument("--until")
     ap.add_argument("--orch-dir", default=str(Path.home() / "spectricom-orchestrator"))
+    ap.add_argument("--stages", help="the session's finish-stages.jsonl (default ~/_eos/<s7coreNN>/finish-stages.jsonl)")
     a = ap.parse_args(argv)
     since = utc(a.since)
     until = utc(a.until) if a.until else datetime.now(timezone.utc)
     if until < since:
         print("opx5: --until is before --since", file=sys.stderr)
         return 2
-    print(row(a.session, Path(a.orch_dir), since, until))
+    stages = a.stages or str(Path.home() / "_eos" / re.sub(r"[^a-z0-9]", "", a.session.lower()) / "finish-stages.jsonl")
+    print(row(a.session, Path(a.orch_dir), since, until, stages=stages))
     return 0
 
 
