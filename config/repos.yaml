@@ -163,6 +163,12 @@ repos:
     # exceeded 600 s on 12-06 15:03 (isolation-unmeasurable → BLOCKED); its batch (batch 1, 10 files) took 647.6–1001.0
     # s and is budgeted sit_batch_timeout_s 1200 — one file alone gets the budget its own batch has.
     sit_isolation_timeout_s: 1200
+    # NIGHTLY-SIT-ISOLATE-MEMBER-BFF-1 (S7-CORE-86 E-2; George 2026-12-16 21:41 ET "agree with all recs"): these SIT files run
+    # in a batch of their own (first), never beside neighbours. member-portal-via-bff failed in its batch and passed
+    # alone in 5 gate runs (routes 309 10-20, 980 11-26, 1298r 12-08; full gates 12-06 12:47 and the 12-16 nightly); its
+    # 10-file batch 1 ran 472.8-1060.5 s a night 12-11..12-16 (batch 2: 120-203 s). Scheduling only: the file, its
+    # assertions and every verdict rule are unchanged; a red alone is still a red. ORCH_SIT_BATCH_ALONE=off undoes it.
+    sit_batch_alone: ["sit/integration/member-portal-via-bff.integration.test.ts"]
     # BUILD-GATE-SERVER-TSC-1 (Kanban 983; SCA-TSC-SERVER-RED-ON-MAIN-1; George's named go, OPX-3 config/**): the build
     # leg also runs the member BFF's own typecheck (`tsc --noEmit -p server`: Node types, no DOM) — the server half of
     # `npm run typecheck`. Only root tsc ran before, and the server half reached 32 errors on main unseen until 981
@@ -408,6 +414,27 @@ repos:
       when: ["src/lib/release/member-access-policy.ts", "scripts/ensure-member-access-policy.ts",
              "scripts/dev-setup/seed-policy-canary.ts", "*member-access-policy*", "*member*policy*.json"]
       markers: ["member-sit-views", "Spectricom Member"]
+    # PREFIRE-MEMBER-POLICY-SIT-SWEEP-1 (L-847; George 2026-12-16 21:41 ET "agree with all recs"; RA-3): a patch changing
+    # the member policy source (these globs, or a non-test file holding `symbol` at main) shows in its DRY RUN a
+    # source-mode run (`mode`) naming every test file under `roots` that holds `symbol`. MPR1 eda5ce96 changed
+    # member-access-policy.ts + gen-member-allowlist.ts and member-revinclude-audit went red at main (ORF1, Kanban 1845).
+    # PREFIRE_MEMBER_POLICY_SWEEP=off skips it, said.
+    member_policy_sweep:
+      sources: ["src/lib/release/member-access-policy.ts", "src/lib/release/member-policy-map.generated.ts",
+                "scripts/ensure-member-access-policy.ts", "scripts/gen-member-release-map.ts",
+                "scripts/gen-member-allowlist.ts"]
+      symbol: "buildMemberAccessPolicy"
+      roots: ["src", "scripts", "server", "sit"]
+      mode: "SIT_MEMBER_POLICY=source"
+    # PREFIRE-UI-FLOW-T1-DRIVER-1 (L-848; George 2026-12-16 21:41 ET "agree with all recs"; RA-3): a patch adding or
+    # removing a source line that holds a word or selector the pilot T1 driver clicks (derived from these two
+    # orchestrator files at each run) carries a '## T1 driver:' line naming the step it updates, or "no T1 step
+    # touched". f0720a86 (K4 c two-step Dismiss) left the driver stale; the pilot refresh rolled back 4x until PPS1.
+    # PREFIRE_T1_DRIVER_WATCH=off skips it, said.
+    t1_driver_watch:
+      journey: "scripts/pilot_t1.py"
+      driver: "scripts/pilot_t1_driver.mjs"
+      min_chars: 4
     # PREFIRE-PIN-GREP-1 (weekly retro 12-04→12-11 §6 fix 2; rule #8's grep half as code): at enqueue prefire greps the
     # test files under these folders at main for what the brief's patch changes; each hit is named under RULE #8.
     pin_grep_roots: ["src", "server", "scripts", "sit"]

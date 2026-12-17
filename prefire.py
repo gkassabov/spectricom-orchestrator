@@ -3893,6 +3893,336 @@ def dry_required_when_problems(filepath: Path) -> list[str]:
     return out
 
 
+# ── [PREFIRE-MEMBER-POLICY-SIT-SWEEP-1] L-847: a member-policy source change runs every policy-building test in source mode ─
+# MPR1 (clinical-mp d11ecf5f, merged eda5ce96 2026-12-16 16:49) changed src/lib/release/member-access-policy.ts and
+# scripts/gen-member-allowlist.ts; sit/integration/member-revinclude-audit.integration.test.ts builds a test copy of
+# buildMemberAccessPolicy() and went red at main (ORF1, Kanban 1845) — the dry run never ran it in source mode. A repo's
+# repos.yaml block may carry `member_policy_sweep` {sources: [globs], symbol: <name>, roots: [dirs], mode: <text>}. At
+# enqueue (and --draft) a brief whose patch changes a non-test file matching a `sources` glob, or a non-test file under
+# `roots` holding `symbol` at the merge target, must show in its '## DRY RUN (pasted)' block a line carrying `mode`
+# (the source-mode switch) and name every test file under `roots` that holds `symbol` — at the merge target or on a line
+# the patch adds — by path or file name. No readable patch ⇒ not judged, said. A malformed key or a git failure fails
+# closed. PREFIRE_MEMBER_POLICY_SWEEP=off skips it, said on every enqueue. RA-3: it only adds a refusal.
+MPSWEEP_ENV = "PREFIRE_MEMBER_POLICY_SWEEP"
+MPSWEEP_KEY = "member_policy_sweep"
+MPSWEEP_RULE = "PREFIRE-MEMBER-POLICY-SIT-SWEEP"
+MPSWEEP_RULING = ('L-847 (MPR1 eda5ce96 -> member-revinclude-audit red at main, ORF1 Kanban 1845); George 2026-12-16 '
+                  '21:41 ET "agree with all recs"; RA-3')
+MPSWEEP_SHOWN = 8
+_MPSWEEP_SYMBOL = re.compile(r'^[A-Za-z_$][\w$]*$')
+
+
+def mpsweep_off() -> bool:
+    return os.environ.get(MPSWEEP_ENV, "").strip().lower() == "off"
+
+
+def _mpsweep_cfg(raw) -> Optional[dict]:
+    """The `member_policy_sweep` block, stripped, or None when it is malformed."""
+    def strs(v) -> bool:
+        return isinstance(v, list) and bool(v) and all(isinstance(x, str) and x.strip() for x in v)
+    if not (isinstance(raw, dict) and strs(raw.get("sources")) and strs(raw.get("roots"))
+            and isinstance(raw.get("symbol"), str) and _MPSWEEP_SYMBOL.match(raw["symbol"].strip())
+            and isinstance(raw.get("mode"), str) and raw["mode"].strip()):
+        return None
+    return {"sources": [s.strip() for s in raw["sources"]], "roots": [r.strip().strip("/") for r in raw["roots"]],
+            "symbol": raw["symbol"].strip(), "mode": raw["mode"].strip()}
+
+
+def _mpsweep_source(path: str) -> bool:
+    return not is_test_path(path) and not _PIN_TEST_FILE.search(path)
+
+
+def _named_in(text: str, path: str) -> bool:
+    """`path` or its file name stands in `text` as a whole name."""
+    return any(re.search(r'(?<![\w.-])%s(?![\w.-])' % re.escape(t), text) for t in (path, path.rsplit("/", 1)[-1]))
+
+
+def member_policy_sweep_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
+    """MPSWEEP. (problems, said): ([], None) when off, when the repo has no `member_policy_sweep` or when the patch
+    touches no member policy source; a said line when no patch is readable or the rule is met; else 'MPSWEEP ❌ …'."""
+    if mpsweep_off():
+        return [], None
+    repo = queue_header(filepath).get("repo")
+    raw = _repo_entry(repo).get(MPSWEEP_KEY)
+    if raw is None:
+        return [], None
+    cfg = _mpsweep_cfg(raw)
+    if cfg is None:
+        return ["MPSWEEP ❌ %s — repos.yaml %s.%s is not {sources: [globs], symbol: <name>, roots: [dirs], mode: <text>} "
+                "(%r); the check cannot judge this brief (fails closed; %s=off skips it, said)"
+                % (MPSWEEP_RULE, repo, MPSWEEP_KEY, raw, MPSWEEP_ENV)], None
+    changes = _floor_changes(filepath)
+    if changes is None:
+        return [], "MPSWEEP — not judged: the brief names no readable patch (`~/_eos/….patch` or '## Apply patch:')"
+    q = queue_repo(repo)
+    if q is None:
+        return ["MPSWEEP ❌ %s — repo %s is not in repos.yaml `repos:`; the check cannot judge this brief (fails closed)"
+                % (MPSWEEP_RULE, repo)], None
+    sym, roots = cfg["symbol"], cfg["roots"]
+    try:
+        out = _floor_git(q.path, "grep", "-l", "-I", "-F", "-e", sym, q.merge_target, "--", *roots)
+    except Exception as e:   # noqa: BLE001 — git missing, a bad ref: fail closed, said
+        return ["MPSWEEP ❌ %s — git grep at %s's %s failed (%s: %s); the check cannot judge this brief (fails closed; "
+                "%s=off skips it, said)" % (MPSWEEP_RULE, repo, q.merge_target, type(e).__name__, e, MPSWEEP_ENV)], None
+    prefix = q.merge_target + ":"
+    held = {l[len(prefix):] if l.startswith(prefix) else l for l in out.splitlines() if l.strip()}
+    deleted = {p for p, c in changes.items() if c["kind"] == "deleted"}
+    touched = sorted(p for p in changes if _mpsweep_source(p)
+                     and (any(_pin_glob(p, g) for g in cfg["sources"]) or p in held))
+    if not touched:
+        return [], None
+
+    def under(p: str) -> bool:
+        return any(p == r or p.startswith(r + "/") for r in roots)
+
+    tests = {p for p in held if _PIN_TEST_FILE.search(p)}
+    tests |= {p for p, c in changes.items() if _PIN_TEST_FILE.search(p) and under(p) and c["kind"] != "deleted"
+              and any(sym in l for l in c["plus"])}
+    tests = sorted(tests - deleted)
+    text = _HTML_NOTE.sub(lambda m: "\n" * m.group(0).count("\n"), _read(filepath))
+    dry = "\n".join(l for block in dry_run_blocks(text) for _, l in block)
+    problems = []
+    if cfg["mode"] not in dry:
+        problems.append("MPSWEEP ❌ %s — the patch changes the member policy source (%s), so the '## DRY RUN (pasted)' "
+                        "block must show a source-mode run (a line carrying `%s`) of every test that builds from %s() "
+                        "(%d at %s) (%s; %s=off skips it, said)" % (MPSWEEP_RULE, _list(touched, 3), cfg["mode"], sym,
+                                                                    len(tests), q.merge_target, MPSWEEP_RULING,
+                                                                    MPSWEEP_ENV))
+    missing = [t for t in tests if not _named_in(dry, t)]
+    if missing:
+        problems.append("MPSWEEP ❌ %s — %d of %d test file(s) that build from %s() are not named in the '## DRY RUN "
+                        "(pasted)' block's source-mode run: %s (each by path or file name; `git grep -l %s %s -- %s`)"
+                        % (MPSWEEP_RULE, len(missing), len(tests), sym, _list(missing, MPSWEEP_SHOWN), sym,
+                           q.merge_target, " ".join(roots)))
+    if problems:
+        return problems, None
+    return [], ("✅ %s — policy source %s; the source-mode run (`%s`) names all %d test file(s) that build from %s()"
+                % (MPSWEEP_RULE, _list(touched, 3), cfg["mode"], len(tests), sym))
+
+
+# ── [PREFIRE-UI-FLOW-T1-DRIVER-1] L-848: a patch changing words or selectors the pilot T1 driver clicks names its step ──
+# f0720a86 (K4 c, 2026-12-12) made a proposal's Dismiss two-step ("Reason for dismissing" → "Confirm dismiss"); the
+# pilot T1 driver still pressed Dismiss once, the sign step stalled in the "Proposed, not answered" interstitial and the
+# pilot refresh rolled back 4× (12-14 … 12-16) until PPS1 (orchestrator 933cd20). A repo's repos.yaml block may carry
+# `t1_driver_watch` {journey: <orchestrator path of pilot_t1.py>, driver: <path of pilot_t1_driver.mjs>, min_chars: N}.
+# The watched terms are DERIVED at each run, never listed by hand: every constant `text` / `label` / `sel` an op dict in
+# the journey's step methods (and the helpers they call, and module-level op tables they read) hands the driver — a
+# selector read for its data-testid / placeholder / aria-label / has-text values — plus the data-testid and aria-label
+# values and button-name lists of each driver op (`case '<op>':`) a step issues; each term mapped to its STEPS names.
+# Terms with no letter, a template part (`${…}`) or fewer than `min_chars` characters are not watched; a term shorter
+# than 8 characters counts only quoted or between JSX tags. At enqueue (and --draft) a brief whose patch adds or removes
+# a non-test source line (.js/.ts/.jsx/.tsx/.json) holding a watched term gets a 'T1WATCH ⚠' warn line and is refused
+# READY unless it carries a '## T1 driver:' line naming one of the hit steps (the step its T1 update covers) or saying
+# "no T1 step touched". No readable patch ⇒ not judged, said. An unreadable journey / driver or a malformed key fails
+# closed. PREFIRE_T1_DRIVER_WATCH=off skips it, said on every enqueue. RA-3: it only adds a refusal.
+T1WATCH_ENV = "PREFIRE_T1_DRIVER_WATCH"
+T1WATCH_KEY = "t1_driver_watch"
+T1WATCH_RULE = "PREFIRE-UI-FLOW-T1-DRIVER"
+T1WATCH_RULING = ('L-848 (f0720a86 K4 c two-step Dismiss -> pilot refresh rolled back 4x 12-14..12-16 until PPS1 '
+                  '933cd20); George 2026-12-16 21:41 ET "agree with all recs"; RA-3')
+T1WATCH_NONE = "no T1 step touched"
+T1WATCH_SHOWN = 6
+T1WATCH_SHORT = 8
+ORCH_ROOT = Path(__file__).resolve().parent                     # where the journey / driver paths are read; tests patch it
+_T1_LINE = re.compile(r'^##[ \t]*T1 driver:[ \t]*(?P<text>.*?)[ \t]*$', re.MULTILINE | re.IGNORECASE)
+_T1_SEL_VALUE = re.compile(r'(?:data-testid|placeholder|aria-label)(?P<pre>[\^*$]?)=\\?["\']?(?P<v>[^"\'\]\\]+)'
+                           r'|:has-text\(\s*["\'](?P<t>[^"\']+)["\']\s*\)')
+_T1_DRIVER_CASE = re.compile(r"^\s*case\s+'(?P<op>[\w-]+)'\s*:", re.MULTILINE)
+_T1_DRIVER_ARRAY = re.compile(r"\bof\s*\[(?P<items>[^\]]*)\]")
+_T1_DRIVER_ITEM = re.compile(r"'([^'\n]+)'")
+_T1_TRAIL = re.compile(r'[\s→▸…›>]+$')
+_T1_TEMPLATE = re.compile(r'[${}]')
+_T1_JS = re.compile(r'\.(?:[cm]?[jt]sx?|json)$')
+_t1_cache: dict = {}
+
+
+def t1watch_off() -> bool:
+    return os.environ.get(T1WATCH_ENV, "").strip().lower() == "off"
+
+
+def _t1_sel_terms(sel: str) -> list[tuple[str, bool]]:
+    """[(term, is_prefix)] a selector names: its data-testid / placeholder / aria-label / has-text values; a generic
+    CSS selector (`main textarea`) names none."""
+    out = []
+    for m in _T1_SEL_VALUE.finditer(sel):
+        if m.group("t"):
+            out.append((m.group("t"), False))
+        else:
+            out.append((m.group("v"), m.group("pre") in ("^", "*")))
+    return out
+
+
+def _t1_driver_ops(text: str) -> dict:
+    """{op: [(term, is_prefix)]} — per `case '<op>':` of the driver, its data-testid / aria-label values and the
+    strings of its `of [ … ]` button-name lists."""
+    marks = list(_T1_DRIVER_CASE.finditer(text))
+    out: dict = {}
+    for i, m in enumerate(marks):
+        body = text[m.end(): marks[i + 1].start() if i + 1 < len(marks) else len(text)]
+        terms = _t1_sel_terms(body)
+        for a in _T1_DRIVER_ARRAY.finditer(body):
+            terms += [(s, False) for s in _T1_DRIVER_ITEM.findall(a.group("items"))]
+        out[m.group("op")] = terms
+    return out
+
+
+def t1_watch_terms(journey: Path, driver: Path) -> dict:
+    """{term: {"prefix": bool, "steps": set(step names)}} derived from the journey (python, read by ast) and the driver
+    (mjs); raises ValueError naming what cannot be read."""
+    import ast
+    try:
+        jtext = journey.read_text(encoding="utf-8")
+        dtext = driver.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as e:
+        raise ValueError("%s unreadable (%s)" % (getattr(e, "filename", None) or "the T1 journey / driver", e)) from None
+    try:
+        tree = ast.parse(jtext)
+    except SyntaxError as e:
+        raise ValueError("%s does not parse (%s)" % (journey.name, e)) from None
+    module: dict = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            module[node.targets[0].id] = node.value
+
+    def const(node, depth=0):
+        if depth > 8 or node is None:
+            return None
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in module:
+            return const(module[node.id], depth + 1)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            a, b = const(node.left, depth + 1), const(node.right, depth + 1)
+            return a + b if a is not None and b is not None else None
+        return None
+
+    steps = [s for s in (const(e) for e in getattr(module.get("STEPS"), "elts", None) or []) if s]
+    if not steps:
+        raise ValueError("%s has no STEPS list" % journey.name)
+    classes = [n for n in tree.body if isinstance(n, ast.ClassDef)]
+    cls = max(classes, key=lambda c: sum(isinstance(f, ast.FunctionDef) and f.name in steps for f in c.body),
+              default=None)
+    methods = {f.name: f for f in (cls.body if cls else []) if isinstance(f, ast.FunctionDef)}
+    if not any(s in methods for s in steps):
+        raise ValueError("%s defines no step method named in STEPS" % journey.name)
+    dops = _t1_driver_ops(dtext)
+
+    def own(node, seen: set) -> tuple[list, set]:
+        terms, calls = [], set()
+        for n in ast.walk(node):
+            if isinstance(n, ast.Dict):
+                for k, v in zip(n.keys, n.values):
+                    key = const(k)
+                    if key in ("text", "label"):
+                        s = const(v)
+                        if s:
+                            terms.append((s, False))
+                    elif key in ("sel", "within"):
+                        s = const(v)
+                        if s:
+                            terms += _t1_sel_terms(s)
+                    elif key == "op":
+                        terms += dops.get(const(v) or "", [])
+            elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name) \
+                    and n.func.value.id == "self" and n.func.attr in methods:
+                calls.add(n.func.attr)
+            elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id in module and n.id not in seen \
+                    and isinstance(module[n.id], (ast.Dict, ast.List, ast.Tuple)):
+                seen.add(n.id)
+                t, c = own(module[n.id], seen)
+                terms += t
+                calls |= c
+        return terms, calls
+
+    per = {name: own(fn, set()) for name, fn in methods.items()}
+    out: dict = {}
+    for step in steps:
+        if step not in methods:
+            continue
+        todo, done = [step], set()
+        while todo:
+            m = todo.pop()
+            if m in done:
+                continue
+            done.add(m)
+            terms, calls = per[m]
+            for term, prefix in terms:
+                core = _T1_TRAIL.sub("", term).strip()
+                if not core or _T1_TEMPLATE.search(core):
+                    continue
+                e = out.setdefault(core, {"prefix": False, "steps": set()})
+                e["prefix"] = e["prefix"] or prefix
+                e["steps"].add(step)
+            todo += [c for c in calls if c not in done]
+    return out
+
+
+def _t1_hit(line: str, term: str, prefix: bool) -> bool:
+    """`term` stands in `line` as the words or selector value a clinician's button or field shows."""
+    esc = re.escape(term)
+    if prefix:
+        return re.search(r'(?<![\w-])%s' % esc, line) is not None
+    if len(term) >= T1WATCH_SHORT:
+        return re.search(r'(?<![\w-])%s(?![\w-])' % esc, line) is not None
+    return re.search(r'''(?:['"`>]|^)\s*%s[\s→▸…]*(?:['"`<]|$)''' % esc, line) is not None
+
+
+def t1_driver_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
+    """T1WATCH. (problems, said): ([], None) when off, when the repo has no `t1_driver_watch` or when the patch touches
+    no watched term; a said line (the ⚠ warn line, when the brief's '## T1 driver:' line answers it) otherwise."""
+    if t1watch_off():
+        return [], None
+    repo = queue_header(filepath).get("repo")
+    raw = _repo_entry(repo).get(T1WATCH_KEY)
+    if raw is None:
+        return [], None
+    minc = raw.get("min_chars", 4) if isinstance(raw, dict) else None
+    if not (isinstance(raw, dict) and isinstance(raw.get("journey"), str) and raw["journey"].strip()
+            and isinstance(raw.get("driver"), str) and raw["driver"].strip()
+            and isinstance(minc, int) and not isinstance(minc, bool) and minc >= 1):
+        return ["T1WATCH ❌ %s — repos.yaml %s.%s is not {journey: <path>, driver: <path>, min_chars: N} (%r); the check "
+                "cannot judge this brief (fails closed; %s=off skips it, said)"
+                % (T1WATCH_RULE, repo, T1WATCH_KEY, raw, T1WATCH_ENV)], None
+    changes = _floor_changes(filepath)
+    if changes is None:
+        return [], "T1WATCH — not judged: the brief names no readable patch (`~/_eos/….patch` or '## Apply patch:')"
+    journey, driver = ORCH_ROOT / raw["journey"].strip(), ORCH_ROOT / raw["driver"].strip()
+    try:
+        key = (str(journey), journey.stat().st_mtime_ns, str(driver), driver.stat().st_mtime_ns)
+    except OSError:
+        key = None
+    try:
+        watched = _t1_cache[key] if key is not None and key in _t1_cache else t1_watch_terms(journey, driver)
+    except ValueError as e:
+        return ["T1WATCH ❌ %s — %s; the watched T1 steps cannot be derived (fails closed; %s=off skips it, said)"
+                % (T1WATCH_RULE, e, T1WATCH_ENV)], None
+    if key is not None:
+        _t1_cache[key] = watched
+    watched = {t: e for t, e in watched.items() if re.search(r'[A-Za-z]', t) and len(t) >= minc}
+    hits: dict = {}
+    for path, c in sorted(changes.items()):
+        if not _T1_JS.search(path) or is_test_path(path) or _PIN_TEST_FILE.search(path):
+            continue
+        for line in c["plus"] + c["minus"]:
+            for term, e in watched.items():
+                if _t1_hit(line, term, e["prefix"]):
+                    hits.setdefault(term, {"steps": e["steps"], "paths": set()})["paths"].add(path)
+    if not hits:
+        return [], None
+    steps = sorted({s for h in hits.values() for s in h["steps"]})
+    shown = ["'%s' (%s) in %s" % (t, "/".join(sorted(h["steps"])), _list(sorted(h["paths"]), 2))
+             for t, h in sorted(hits.items())]
+    warn = ("T1WATCH ⚠ %s — the patch changes words or selectors the pilot T1 driver clicks: %s"
+            % (T1WATCH_RULE, _list(shown, T1WATCH_SHOWN)))
+    lines = [m.group("text") for m in _T1_LINE.finditer(_HTML_NOTE.sub("", _read(filepath)))]
+    named = [s for s in steps for l in lines if re.search(r'(?<![\w-])%s(?![\w-])' % re.escape(s), l)]
+    if named or any(T1WATCH_NONE.lower() in l.lower() for l in lines):
+        return [], "%s; '## T1 driver:' %s" % (warn, " | ".join(lines))
+    return ["%s. Refused READY: no '## T1 driver:' line names the step the route's T1 update covers (one of: %s) or "
+            "says \"%s\" (%s; %s=off skips it, said)" % (warn, ", ".join(steps), T1WATCH_NONE, T1WATCH_RULING,
+                                                         T1WATCH_ENV)], None
+
+
 # ── FLOOR: three dry-run floor greps at enqueue (S7-CORE-82 retro "dry-run floor belongs in code, one miss at a time") ─
 # [PREFIRE-SIT-STRING-GREP-1] L-803: K6 printed "No allergies recorded" for an empty list; the route gate runs unit
 #   `related`, never SIT, and the nightly found finalize-summary-sync-1 counting "Allergies" twice. A non-test JS/TS
@@ -4825,6 +5155,8 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
         failures += pin_grep_judge(filepath)[0]                         # PIN [PREFIRE-PIN-GREP-1] at enqueue only
         failures += dry_required_problems(filepath)                     # DRYREQ [PREFIRE-DRY-TSC-SERVER-1] at enqueue only
         failures += dry_required_when_problems(filepath)                # DRYWHEN [PREFIRE-AGENT-GATE-RUN-1] at enqueue only
+        failures += member_policy_sweep_judge(filepath)[0]              # MPSWEEP [PREFIRE-MEMBER-POLICY-SIT-SWEEP-1]
+        failures += t1_driver_judge(filepath)[0]                        # T1WATCH [PREFIRE-UI-FLOW-T1-DRIVER-1]
         failures += dry_floor_judge(filepath)[0]                        # FLOOR [PREFIRE-SIT-STRING-GREP-1 …] at enqueue only
         failures += selection_replay_judge(filepath)[0]                 # SELECT [ORCH-SELECTION-REPLAY-LITE-1] at enqueue only
         failures += regate_enqueue_problems(filepath)                   # REGATE [REGATE-AT-ENQUEUE-1] at enqueue only
@@ -5389,6 +5721,12 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
     if enqueue and os.environ.get(FLOOR_ENV, "").strip().lower() == "off":   # [PREFIRE-SIT-STRING-GREP-1 …]
         print("  ⚠⚠ %s=off — FLOOR (%s: SIT strings, scan literals, mount-read pins) SKIPPED for %s. Unset it to "
               "turn it back on." % (FLOOR_ENV, FLOOR_RULING, filepath.name))
+    if enqueue and mpsweep_off():                                       # [PREFIRE-MEMBER-POLICY-SIT-SWEEP-1]
+        print("  ⚠⚠ %s=off — MPSWEEP (%s: a member policy source change runs every policy-building test in source "
+              "mode) SKIPPED for %s. Unset it to turn it back on." % (MPSWEEP_ENV, MPSWEEP_RULE, filepath.name))
+    if enqueue and t1watch_off():                                       # [PREFIRE-UI-FLOW-T1-DRIVER-1]
+        print("  ⚠⚠ %s=off — T1WATCH (%s: a change to what the pilot T1 driver clicks names its T1 step) SKIPPED "
+              "for %s. Unset it to turn it back on." % (T1WATCH_ENV, T1WATCH_RULE, filepath.name))
     opex = [v.line for v in check_opex(filepath) if v.ok]               # OPX-1/-2/-3: one line each; a ❌ is a failure
     opex += ["DEPCHANGE ✅ %s@%s (%s) — George go: '%s'" % (e["pkg"], e["version"], e["kind"],
                                                          q if len(q) <= 60 else q[:59] + "…")
@@ -5445,6 +5783,9 @@ def report(filepath: Path, timeout: Optional[tuple[int, str, int]] = None, enque
                 print("  SELECT %s" % sel)
             for said in dry_floor_judge(filepath)[1]:                   # [PREFIRE-SIT-STRING-GREP-1 …] FLOOR
                 print("  %s" % said)
+            for said in (member_policy_sweep_judge(filepath)[1], t1_driver_judge(filepath)[1]):   # MPSWEEP, T1WATCH
+                if said:
+                    print("  %s" % said)
             qovl = queue_overlap_judge(filepath)[1]                     # [QUEUE-OVERLAP-1]
             if qovl:
                 print("  QOVL %s" % qovl)

@@ -289,6 +289,13 @@ SIT_BATCH_PAUSE_KEY = "sit_batch_pause_s"
 # (the browser SITs) took 492.5 s on 2026-11-19 and passed 600 s on 11-20 and 11-21 — each time the suite's other 22
 # batches never ran (timeout-advisory ends the leg).
 SIT_BATCH_TIMEOUT_KEY = "sit_batch_timeout_s"
+# [NIGHTLY-SIT-ISOLATE-MEMBER-BFF-1] (S7-CORE-86 E-2; George 2026-12-16 21:41 ET "agree with all recs"): repos.yaml
+# `sit_batch_alone` — SIT files that run in a batch of their own, each alone and before the other batches, never beside
+# neighbours (member-portal-via-bff failed beside its batch-1 neighbours and passed alone in 5 gate runs 10-20 … 12-16).
+# Scheduling only: every file still runs, every assertion and every verdict rule is unchanged; a file the suite does not
+# enumerate is ignored; a malformed key is one warning and nothing moves. ORCH_SIT_BATCH_ALONE=off turns it off.
+SIT_BATCH_ALONE_KEY = "sit_batch_alone"
+SIT_BATCH_ALONE_ENV = "ORCH_SIT_BATCH_ALONE"
 SIT_TIMED_OUT_FILES_SHOWN = 3   # [SIT-BATCH-TIMEOUT-CONTINUES-1] files named per timed-out batch in its line
 # [ORCH-GATE-COST-1] D3 (D-S7CORE29-02): per merge, a repo with `sit_list_cmd` runs the SIT files RELATED to
 # the branch's diff, not the whole suite (~25 min per merge on clinical-mp, L-150). The related set is the
@@ -2631,11 +2638,30 @@ class SitPlan:
     error: Optional[str] = None
     detail: Optional[str] = None
     tests_per_file: dict = field(default_factory=dict)   # [ORCH-GATE-COST-1] D3: a related set's expected tests
+    alone: tuple = ()                      # [NIGHTLY-SIT-ISOLATE-MEMBER-BFF-1] files run in a batch of their own
 
     @property
     def batches(self) -> list:
         n = max(1, self.batch_files)
-        return [self.files[i:i + n] for i in range(0, len(self.files), n)]
+        # [NIGHTLY-SIT-ISOLATE-MEMBER-BFF-1] each `alone` file the plan holds is a batch of one, first; the rest as before
+        solo = [[f] for f in self.files if f in self.alone]
+        rest = [f for f in self.files if f not in self.alone]
+        return solo + [rest[i:i + n] for i in range(0, len(rest), n)]
+
+
+def _sit_batch_alone() -> tuple:
+    """[NIGHTLY-SIT-ISOLATE-MEMBER-BFF-1] the repo's `sit_batch_alone` files, () when absent, off or malformed (one
+    warning: nothing moves)."""
+    if os.environ.get(SIT_BATCH_ALONE_ENV, "").strip().lower() == "off":
+        return ()
+    raw = ACTIVE_REPO_CONFIG.get(SIT_BATCH_ALONE_KEY)
+    if raw is None:
+        return ()
+    if not (isinstance(raw, list) and all(isinstance(f, str) and f.strip() for f in raw)):
+        log.warning(f"⚠️  SIT gate: repos.yaml {SIT_BATCH_ALONE_KEY} is not a list of SIT file paths "
+                    f"(got {str(raw)[:120]!r}) — ignored; the batches are as before")
+        return ()
+    return tuple(f.strip() for f in raw)
 
 
 _LISTING_PROJECT_RE = re.compile(r"^\[[^\]\s]+\] ")
@@ -2705,6 +2731,10 @@ def _sit_plan(repo_path: Path, files_only: bool = False) -> Optional[SitPlan]:
                        f"{((r.stderr or r.stdout or '').strip()[-300:]) or 'no output'}")
         return plan
     plan.files, plan.tests_expected, plan.tests_per_file = files, (tests or None), per_file
+    plan.alone = _sit_batch_alone()                                       # [NIGHTLY-SIT-ISOLATE-MEMBER-BFF-1]
+    solo = [f for f in files if f in plan.alone]
+    if solo:
+        log.info(f"🧪 SIT plan: {', '.join(solo)} — a batch of its own ({SIT_BATCH_ALONE_KEY})")
     return plan
 
 
