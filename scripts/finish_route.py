@@ -42,10 +42,26 @@ appended as one JSON line to the spec's `stage_log` (default `<briefs_dir>/../fi
 sits in. The nightly full gate lists a (lane, brief) whose last stage is short of `enqueued` after 2 h (queue_daemon.py
 stranded). Best effort: a write that fails is one line, never a red. FINISH_STAGES=off writes neither.
 --rows N,…: the rows are already minted (a re-run after a step-7 red); step 5 is skipped, said.
+[FINISH-PREVIEW-1] S7-CORE-87 (dream DR-2026-12-17-1 (a)/(c); RA-3: only adds a check): on 12-16 11 of 12 routes went
+red at step 4 after their legs (26 finisher reds) on lines no leg can fix — OPX-1 / ASK-LINT reasons, a SMOKE P-4 line.
+Step 0 `preview` (spec `"preview": true`, or `--preview` alone = step 0 only, exit 0 / 1): the work copy is prepared
+and `prefire.py --draft` runs on it BEFORE the legs; its problem lines are split by class — a class in PREVIEW_TEXT
+(the brief's own words: header, sizing, operability, asks, A0 / counts, P-2 / P-4 lines, T1 driver line …) is a red
+listing every such line; every other class (DRY, PIN, DRYWHEN, SCANLIT …) is listed as what the legs and autofill must
+cover, never a red. FINISH_PREVIEW=off skips step 0, said.
+[FINISH-DRYWHEN-AUTOLEG-1] S7-CORE-87 (DR-2026-12-17-1 (a); L-668 to a check): with a spec `run_leg` {cmd with
+{FILES}, cwd = the patched dry tree}, step 2 asks prefire's own DRYWHEN predicate (`prefire.py --drywhen-due`) which
+configured runs the patch calls for; each one the DRY RUN block does not yet show passing is run by run_leg on the test
+files under cwd matching its pattern (`git ls-files --cached --others`), and one "- DRYWHEN `<name>` … exit 0" result
+line is written into the work copy's DRY RUN block — so step 4 can never refuse a run step 2 could have made. A due run
+with no matching test file, or a run_leg that fails, is a step-2 red. No run_leg: as before (step 4 judges).
+[FINISH-DRAFT-ALL-1] S7-CORE-87 (DR-2026-12-17-1 (c)): a step-4 (prefire --draft) or step-7 (prefire --enqueue) red
+says EVERY problem line, one per line, and names the full output file — the ✗ line keeps the first six as before.
 
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
-pin_leg {cmd, cwd}, repo_dir + merge_target (default: the brief's #!queue repo in config/repos.yaml), orch_dir,
+pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), preview
+(FINISH-PREVIEW-1), repo_dir + merge_target (default: the brief's #!queue repo in config/repos.yaml), orch_dir,
 kanban_dir, min_gap_s (never below 60), max_wait_s. Placeholders in the draft and the row files: {ROW1}…, {SHA},
 {SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry clean), 1 a red, 2 usage.
 """
@@ -76,6 +92,66 @@ HEADER_CHARS = 6000                 # prefire reads header lines in the first 60
 
 STAGES_NAME = "finish-stages.jsonl"          # == queue_daemon.FINISH_STAGES_NAME (test-asserted)
 STAGES_VAR = "FINISH_STAGES"
+PREVIEW_VAR = "FINISH_PREVIEW"               # [FINISH-PREVIEW-1] =off skips step 0, said
+# [FINISH-PREVIEW-1] prefire classes judged on the brief's own words — no leg or autofill can change them
+PREVIEW_TEXT = ("A2", "A8", "A9", "A10", "A11", "HDR", "OPX-1", "OPX-2", "OPX-3", "ASK", "MED", "SMOKE", "P2SCOPE",
+                "SELFCOUNT", "A0CHECK", "T1WATCH", "STEMCLASS", "TESTGUARD")
+_CLASS = re.compile(r"^\W*([A-Z][A-Z0-9#-]*)")
+# [FINISH-DRYWHEN-AUTOLEG-1] a test file, as prefire's PIN judge reads one (_PIN_TEST_FILE)
+_TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(?:test|spec)\.[cm]?[jt]sx?)$")
+_DRY_HEAD = re.compile(r"^##[ \t]+DRY RUN \(pasted\)[ \t]*$")
+_DRY_END = re.compile(r"^#{1,2}[ \t]")
+_FENCE = re.compile(r"^\s*(?:```|~~~)")
+
+
+def problem_lines(out: str) -> list:
+    """The '• ' problem lines of a prefire report (--draft or --enqueue), bullet stripped."""
+    return [l.strip()[2:] for l in out.splitlines() if l.strip().startswith("• ")]
+
+
+def problem_class(line: str) -> str:
+    m = _CLASS.match(line)
+    return m.group(1) if m else "OTHER"
+
+
+def preview_split(out: str) -> tuple:
+    """[FINISH-PREVIEW-1] (text problems, leg problems) of a `prefire.py --draft` report, by class."""
+    text, legs = [], []
+    for line in problem_lines(out):
+        (text if problem_class(line) in PREVIEW_TEXT else legs).append(line)
+    return text, legs
+
+
+def class_counts(lines: list) -> str:
+    seen: dict = {}
+    for line in lines:
+        seen[problem_class(line)] = seen.get(problem_class(line), 0) + 1
+    return ", ".join("%s %d" % kv for kv in seen.items())
+
+
+def with_dry_lines(text: str, lines: list) -> Optional[str]:
+    """[FINISH-DRYWHEN-AUTOLEG-1] the text with `lines` added at the end of its first '## DRY RUN (pasted)' block
+    outside a fence (the block runs to the next # / ## heading, as prefire reads it); None when there is no block."""
+    rows = text.split("\n")
+    fenced, start, end = False, None, None
+    for i, raw in enumerate(rows):
+        if _FENCE.match(raw):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        if start is None and _DRY_HEAD.match(raw):
+            start = i
+            continue
+        if start is not None and _DRY_END.match(raw):
+            end = i
+            break
+    if start is None:
+        return None
+    end = len(rows) if end is None else end
+    while end > start + 1 and not rows[end - 1].strip():
+        end -= 1
+    return "\n".join(rows[:end] + lines + rows[end:])
 
 
 def lane_of(spec: dict) -> str:
@@ -274,8 +350,9 @@ git apply --check "$last"
 
 class Finisher:
     def __init__(self, spec: dict, env: Env, dry: bool = False, no_legs: bool = False, rows: Optional[list] = None,
-                 say=print):
+                 say=print, preview_only: bool = False):
         self.s, self.env, self.dry, self.no_legs, self.given_rows, self.say = spec, env, dry, no_legs, rows, say
+        self.preview_only = preview_only                       # [FINISH-PREVIEW-1] --preview: step 0 only
         self.orch = Path(spec.get("orch_dir") or ROOT)
         self.work = Path(spec["work"])
         self.copy = self.work / "pf" / spec["brief"]           # the work copy, under the enqueue name
@@ -404,9 +481,80 @@ class Finisher:
                 self.say("  %s" % l)
         return [l.split(" — ")[0][len("TO REVIEW: "):] for l in out.splitlines() if l.startswith("TO REVIEW: ")]
 
+    def step_preview(self) -> None:
+        """[FINISH-PREVIEW-1] step 0: `prefire.py --draft` on the prepared work copy before any leg runs."""
+        if os.environ.get(PREVIEW_VAR, "").strip().lower() == "off":
+            self.say("· step 0 preview: skipped (%s=off), said" % PREVIEW_VAR)
+            return
+        self.prepare()
+        self.stacked_check("0 preview")
+        rc, out = self.py("preview", "prefire.py", "--draft", str(self.copy), log="preview.out")
+        if "=== " not in out:
+            raise Red("0 preview", "prefire --draft gave no report (exit %d) — %s" % (rc, out.strip()[-200:]))
+        text, legs = preview_split(out)
+        if legs:
+            self.say("· step 0 preview: the legs and autofill must cover %d line(s) — %s"
+                     % (len(legs), class_counts(legs)))
+            for line in legs:
+                self.say("    · %s" % line[:240])
+        if text:
+            for line in text:
+                self.say("    • %s" % line[:240])
+            raise Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
+                      "legs run (full report %s)" % (len(text), class_counts(text), self.work / "preview.out"))
+        self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
+
+    def drywhen_legs(self, step: str) -> None:
+        """[FINISH-DRYWHEN-AUTOLEG-1] each due DRYWHEN run the DRY RUN block does not show yet, run by run_leg and
+        written into the work copy's DRY RUN block. Only with a spec `run_leg`."""
+        leg = self.s.get("run_leg")
+        if not leg:
+            return
+        rc, out = self.py("drywhen-due", "prefire.py", "--drywhen-due", str(self.copy), log="drywhen-due.out")
+        try:
+            got = json.loads(out[out.index("{"):])
+        except ValueError:
+            raise Red(step, "prefire --drywhen-due gave no answer (exit %d) — %s" % (rc, out.strip()[-200:]))
+        if rc != 0 or got.get("errors"):
+            raise Red(step, "DRYWHEN config — %s" % " | ".join(got.get("errors") or ["exit %d" % rc])[:400])
+        todo = [r for r in got.get("due") or [] if not r.get("shown")]
+        if not todo:
+            return
+        cwd = leg.get("cwd")
+        rc, listing = self.env.run("ls-files", ["git", "-C", str(cwd), "ls-files", "--cached", "--others",
+                                                "--exclude-standard"])
+        if rc != 0:
+            raise Red(step, "git ls-files in run_leg cwd %s exit %d — %s" % (cwd, rc, listing.strip()[-160:]))
+        add = []
+        for i, r in enumerate(todo, 1):
+            pat = re.compile(r["pattern"], re.IGNORECASE)
+            files = sorted(f for f in listing.split() if _TEST_FILE.search(f) and pat.search(f))
+            if not files:
+                raise Red(step, "DRYWHEN run `%s` is due (the patch changes %s) and no test file under %s matches /%s/ "
+                          "— give the spec a leg that shows it" % (r["name"], ", ".join(r.get("why") or [])[:160], cwd,
+                                                                   r["pattern"]))
+            log = self.work / "legs" / ("drywhen-%d.log" % i)
+            rc, o = self.env.run("drywhen-leg", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(files))],
+                                 cwd=cwd, timeout=leg.get("timeout_s", 3600), log=log)
+            summary = (leg_summary(log) or (o.strip().splitlines() or [""])[-1][:160]).replace(";", ",")
+            summary = summary.replace(" · ", ", ")
+            if rc != 0:
+                raise Red(step, "run_leg for DRYWHEN `%s` exit %d on %s — %s (log %s)"
+                          % (r["name"], rc, ", ".join(files), summary, log))
+            add.append("- DRYWHEN `%s` (finish_route run_leg on %s): %s — exit 0" % (r["name"], ", ".join(files),
+                                                                                     summary))
+            with self.ran.open("a", encoding="utf-8") as f:
+                f.write("\n".join(files) + "\n")
+            self.say("· %s: DRYWHEN `%s` due — run_leg ran %s: %s" % (step, r["name"], ", ".join(files), summary))
+        text = with_dry_lines(self.copy.read_text(encoding="utf-8"), add)
+        if text is None:
+            raise Red(step, "DRYWHEN runs ran, but the brief has no '## DRY RUN (pasted)' block to write them into")
+        self.copy.write_text(text, encoding="utf-8")
+
     def step_autofill(self) -> None:
         self.prepare()
         self.stacked_check("2 autofill")
+        self.drywhen_legs("2 autofill")                         # [FINISH-DRYWHEN-AUTOLEG-1]
         review = self.autofill("2 autofill")
         if review and not self.s.get("pin_leg"):
             raise Red("2 autofill", "%d PIN hit(s) no leg ran: %s — run them unedited on the patched tree and add them "
@@ -476,8 +624,17 @@ class Finisher:
         head = (out.strip().splitlines() or [""])[0]
         if rc != 0:
             probs = [l.strip()[2:] for l in out.splitlines() if l.strip().startswith("• ")]
+            self.say_all("4 draft", probs, self.work / "draft.out")              # [FINISH-DRAFT-ALL-1]
             raise Red("4 draft", "%s — %s" % (head[:200], " | ".join(p[:160] for p in probs[:6])))
         self.say("· step 4 draft: %s" % head[:200])
+
+    def say_all(self, step: str, probs: list, full: Path) -> None:
+        """[FINISH-DRAFT-ALL-1] every problem line, one per line, and where the full report is."""
+        if not probs:
+            return
+        self.say("· step %s: %d problem(s) — %s (full report %s)" % (step, len(probs), class_counts(probs), full))
+        for p in probs:
+            self.say("    • %s" % p)
 
     def quiet_mint_ready(self) -> None:
         """Quiet window, then steps 3-4 at mint time; again when an enqueue / fire landed while they ran."""
@@ -560,6 +717,7 @@ class Finisher:
         rc, out = self.py("prefire-enqueue", "prefire.py", "--enqueue", str(dest), log="prefire.out")
         if rc != 0:
             bad = [l.strip()[2:] for l in out.splitlines() if l.strip().startswith("• ")]
+            self.say_all("7 enqueue", bad, self.work / "prefire.out")            # [FINISH-DRAFT-ALL-1]
             raise Red("7 enqueue", "prefire --enqueue exit %d — %s (rows %s stay READY; fix, then re-run with --rows "
                       "%s)" % (rc, " | ".join(b[:160] for b in bad[:6]), ", ".join(nums), ",".join(nums)))
         rc, out = self.py("enqueue", "queue_daemon.py", "enqueue", str(dest), log="enqueue.out")
@@ -573,6 +731,12 @@ class Finisher:
         self.stage(pre + "started")                       # [LANE-STRANDED-LINE-1]
         try:
             self.stop_check("0 stop")
+            if self.s.get("preview") or self.preview_only:         # [FINISH-PREVIEW-1]
+                self.step_preview()
+                if self.preview_only:
+                    self.say("PREVIEW: nothing run, minted, written or enqueued")
+                    self.stage("preview PASS")
+                    return 0
             self.step_legs()
             self.step_autofill()
             if self.dry:
@@ -609,6 +773,8 @@ def main(argv=None, env: Optional[Env] = None) -> int:
     ap.add_argument("--dry", action="store_true", help="steps 1-4 only; nothing minted, written to briefs/ or enqueued")
     ap.add_argument("--no-legs", action="store_true", help="skip step 1 (the legs ran already), said")
     ap.add_argument("--rows", help="rows already minted, comma-separated (a re-run after a step-7 red)")
+    ap.add_argument("--preview", action="store_true", help="step 0 only: prefire --draft on the draft before any leg "
+                    "(FINISH-PREVIEW-1)")
     try:
         a = ap.parse_args(argv)
         spec = load_spec(Path(a.spec).expanduser())
@@ -618,7 +784,7 @@ def main(argv=None, env: Optional[Env] = None) -> int:
         print("✗ spec: %s" % e)
         return 2
     rows = [r.strip() for r in a.rows.split(",") if r.strip()] if a.rows else None
-    return Finisher(spec, env or Env(), dry=a.dry, no_legs=a.no_legs, rows=rows).run()
+    return Finisher(spec, env or Env(), dry=a.dry, no_legs=a.no_legs, rows=rows, preview_only=a.preview).run()
 
 
 if __name__ == "__main__":

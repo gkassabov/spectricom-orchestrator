@@ -3854,25 +3854,35 @@ def _floor_changes(filepath: Path) -> Optional[dict]:
 def dry_required_when_problems(filepath: Path) -> list[str]:
     """DRYWHEN. [] when off, when the repo has no `dry_required_runs_when`, when no patch is readable, or when every
     run the patch's paths call for shows passing in the DRY RUN block; else one 'DRYWHEN ❌ …' line per missing run."""
+    return dry_required_when_due(filepath)[1]
+
+
+def dry_required_when_due(filepath: Path) -> tuple[list[dict], list[str], list[str]]:
+    """[FINISH-DRYWHEN-AUTOLEG-1] the one DRYWHEN predicate: (due, problems, errors). `due`: one {name, pattern, why,
+    shown} per configured run the patch's paths call for (`shown`: the DRY RUN block already shows it passing);
+    `problems`: the 'DRYWHEN ❌ …' lines `dry_required_when_problems` returns (unchanged); `errors`: the config lines
+    among them (malformed key, a pattern that does not compile). `scripts/finish_route.py` reads it through
+    `prefire.py --drywhen-due <brief>` and runs a due run itself before step 4 — one predicate for both."""
     if dry_required_off() or os.environ.get(DRYWHEN_ENV, "").strip().lower() == "off":
-        return []
+        return [], [], []
     repo = queue_header(filepath).get("repo")
     runs = _repo_entry(repo).get(DRYWHEN_KEY)
     if runs is None:
-        return []
+        return [], [], []
     if not (isinstance(runs, list) and runs and all(
             isinstance(r, dict) and isinstance(r.get("name"), str) and r["name"].strip()
             and isinstance(r.get("pattern"), str) and r["pattern"].strip()
             and isinstance(r.get("paths"), list) and r["paths"]
             and all(isinstance(p, str) and p.strip() for p in r["paths"]) for r in runs)):
-        return ["DRYWHEN ❌ %s — repos.yaml %s.%s is not a list of {name, pattern, paths} (%r); the check cannot judge "
-                "this brief (fails closed; %s=off skips it, said)" % (DRYWHEN_RULE, repo, DRYWHEN_KEY, runs, DRYWHEN_ENV)]
+        bad = ("DRYWHEN ❌ %s — repos.yaml %s.%s is not a list of {name, pattern, paths} (%r); the check cannot judge "
+               "this brief (fails closed; %s=off skips it, said)" % (DRYWHEN_RULE, repo, DRYWHEN_KEY, runs, DRYWHEN_ENV))
+        return [], [bad], [bad]
     changes = _floor_changes(filepath)
     if changes is None:
-        return []
+        return [], [], []
     touched = sorted(p for p in changes if not is_test_path(p) and not _PIN_TEST_FILE.search(p))
     lines = [l for block in dry_run_blocks(_read(filepath)) for _, l in block]
-    out = []
+    out, due, errors = [], [], []
     for r in runs:
         why = [p for p in touched if any(_pin_glob(p, g) for g in r["paths"])]
         if not why:
@@ -3880,17 +3890,20 @@ def dry_required_when_problems(filepath: Path) -> list[str]:
         try:
             pat = re.compile(r["pattern"], re.IGNORECASE)
         except re.error as e:
-            out.append("DRYWHEN ❌ %s — repos.yaml %s.%s pattern for %r does not compile (%s); fails closed"
-                       % (DRYWHEN_RULE, repo, DRYWHEN_KEY, r["name"], e))
+            bad = ("DRYWHEN ❌ %s — repos.yaml %s.%s pattern for %r does not compile (%s); fails closed"
+                   % (DRYWHEN_RULE, repo, DRYWHEN_KEY, r["name"], e))
+            out.append(bad)
+            errors.append(bad)
             continue
         ok = any(_DRYREQ_PASS.search(_DRYREQ_STOP.split(l[m.end():], maxsplit=1)[0])
                  for l in lines for m in pat.finditer(l))
+        due.append({"name": r["name"], "pattern": r["pattern"], "why": why, "shown": ok})
         if not ok:
             out.append("DRYWHEN ❌ %s — the patch changes %s (under %s), so the '## DRY RUN (pasted)' block must show "
                        "a passing `%s` run (a line matching /%s/ and then exit 0 / rc 0 / 0 errors) (%s; %s=off skips "
                        "it, said)" % (DRYWHEN_RULE, _list(why, 3), ", ".join(r["paths"]), r["name"], r["pattern"],
                                       DRYWHEN_RULING, DRYWHEN_ENV))
-    return out
+    return due, out, errors
 
 
 # ── [PREFIRE-MEMBER-POLICY-SIT-SWEEP-1] L-847: a member-policy source change runs every policy-building test in source mode ─
@@ -5844,6 +5857,13 @@ if __name__ == "__main__":
                 print("  · expected before mint: %s" % line)
             ok = ok and not problems
         raise SystemExit(0 if ok else 1)
+    if sys.argv[1:2] == ["--drywhen-due"]:                              # [FINISH-DRYWHEN-AUTOLEG-1] read-only
+        if len(sys.argv) != 3:
+            print("usage: prefire.py --drywhen-due <brief>")
+            raise SystemExit(2)
+        due, problems, errors = dry_required_when_due(Path(sys.argv[2]))
+        print(json.dumps({"due": due, "problems": problems, "errors": errors}))
+        raise SystemExit(1 if errors else 0)
     if sys.argv[1:2] == ["--stems"]:                                    # [QUEUE-STEM-CLASS-CENSUS-1] read-only
         lines = stem_census([Path(a) for a in sys.argv[2:]] or [QUEUE_DIR, QUEUE_DIR / "done"])
         for line in lines:
