@@ -26,6 +26,15 @@ stuck on (or for) George that either names the pool (pool, queue, everything, th
 to author …) or names no single item (no Kanban row 1NNN, no ID like TEN-8 / SD-1 / LANE-PROC-REAPER-1). Text in
 backticks or quotes is a citation and is not read; a line saying never / not / no longer before the phrase cites the
 rule. Each such line is refused with the census command (scripts/kanban_census.py). ASK_LINT_POOL=off skips only it.
+
+[ASK-OWNER-READY-1] S7-CORE-87 (dream DR-2026-12-17-3, L-842 broken again: the NV1 owner-apply guard reached the apply
+with a stale path; RA-3: only adds a check). scripts/owner_ready.py (OWN1, Kanban 1856 OWNER-READY-CHECK-1) prints
+`READY owner step <name> — dry run <at> at <head8>, rc 0 (<record>)`; nothing made an ask quote it. An ask that names
+an owner script (a file name holding "owner" ending .sh / .py / .ts / .js — not owner_ready.py, owner_flow.sh,
+owner_alert.py) must quote that READY line for each such script; an ask that says "owner step" and names no script
+must quote one. Each one without is refused (OWNER); a `NOT READY …` line is no quote. OWNER_READY=off skips it (the
+same switch as owner_ready.py's check). A `Rec:` whose text holds a TODO-REASON stub (brief_autofill --stubs) is a rec
+with no reason.
 """
 
 import os
@@ -62,6 +71,33 @@ _NOT_ITEMS = re.compile(r"\bD-S7CORE\d+-\d+\b|\bS7-CORE-\d+\b|\b\d{4}-\d{2}-\d{2
 _ITEM_ID = re.compile(r"\b(?:1\d{3}[a-z]?|[A-Z]{2,}[A-Z0-9]*(?:-[A-Z0-9]+)+)\b")
 _CITED = re.compile(r"`[^`]*`|\"[^\"\n]*\"|\u201c[^\u201d\n]*\u201d")
 _NEGATED = re.compile(r"\b(?:never|not|no\s+longer|don't|do\s+not|isn't|is\s+not)\b", re.IGNORECASE)
+
+
+OWNER_OFF_VAR = "OWNER_READY"
+OWNER_RULE = ("ASK-OWNER-READY-1 (dream DR-2026-12-17-3, L-842: an owner step is dry-run at the current sha before it goes "
+              "to George)")
+OWNER_TOOLS = frozenset(("owner_ready.py", "owner_flow.sh", "owner_alert.py"))
+_OWNER_SCRIPT = re.compile(r"(?<![\w.-])([\w.-]*owner[\w.-]*\.(?:sh|py|[cm]?[jt]s))(?![\w-])", re.IGNORECASE)
+_OWNER_STEP = re.compile(r"\bowner[- ]steps?\b", re.IGNORECASE)
+_READY_QUOTE = re.compile(r"(?<!NOT )\bREADY owner step (\S+) — dry run \S+ at [0-9a-f]{7,40}\b")
+STUB_WORD = "TODO-REASON"
+
+
+def owner_off(env=None) -> bool:
+    return "".join(str((os.environ if env is None else env).get(OWNER_OFF_VAR, "")).split()).lower() == "off"
+
+
+def owner_missing(item: str) -> Optional[str]:
+    """[ASK-OWNER-READY-1] None when the ask names no owner step, or quotes a READY line for each owner script it names
+    (one for an owner step that names none); else what is missing."""
+    quoted = {m.group(1) for m in _READY_QUOTE.finditer(item)}
+    scripts = sorted({m.group(1) for m in _OWNER_SCRIPT.finditer(item)} - OWNER_TOOLS)
+    if scripts:
+        miss = [s for s in scripts if s not in quoted]
+        return "no READY line for %s" % ", ".join(miss) if miss else None
+    if _OWNER_STEP.search(item) and not quoted:
+        return "an owner step with no READY line"
+    return None
 
 
 def pool_off(env=None) -> bool:
@@ -144,6 +180,8 @@ def missing_rec(item: str) -> Optional[str]:
     m = _REC.search(item)
     if not m:
         return "no `Rec:`"
+    if STUB_WORD in m.group("rest"):                                   # [ASK-OWNER-READY-1] a stub is no reason
+        return "`Rec:` holds a %s stub" % STUB_WORD
     words = _WORD.findall(m.group("rest"))
     if len(words) < REASON_MIN_WORDS:
         return "`Rec:` with no reason (%d word%s after it; the call and its one-line why)" % (
@@ -159,6 +197,15 @@ def problems(text: str, name: str = "") -> list[str]:
             out.append("ASK ❌ ASK-LINT — %s:%d an ask without a recommendation and its reason (%s): \"%s\" — write "
                        "`Rec: <the call> — <why>` (%s; ASK_LINT=off skips it)" % (name or "<text>", n, why,
                                                                                    item[:100], RULE))
+    if not owner_off():                                                  # [ASK-OWNER-READY-1]
+        for n, item in asks(text):
+            why = owner_missing(item)
+            if why:
+                out.append("OWNER ❌ ASK-OWNER-READY — %s:%d an owner-step ask without its dry-run READY line (%s): "
+                           "\"%s\" — dry-run it at the current sha (`python3 scripts/owner_ready.py run <script> --repo <dir> "
+                           "-- <its dry-run command>`) and quote the READY line `python3 scripts/owner_ready.py check "
+                           "<script> --repo <dir>` prints (%s; OWNER_READY=off skips it)" % (name or "<text>", n, why, item[:100],
+                                                                             OWNER_RULE))
     if not pool_off():                                                   # [ASK-LINT-POOL-BLOCKED-1]
         for n, line in pool_blocked(text):
             out.append("POOL ❌ ASK-LINT-POOL — %s:%d reports the pool as waiting on George: \"%s\" — name the one item "
@@ -199,8 +246,10 @@ def main(argv: Optional[list] = None) -> int:
         for line in bad:
             print(line)
         pool = sum(1 for b in bad if b.startswith("POOL "))
-        print("%s %s — %d ask(s), %d without a rec%s" % ("❌" if bad else "✅", f, len(found), len(bad) - pool,
-                                                           ", %d pool line(s)" % pool if pool else ""))
+        owner = sum(1 for b in bad if b.startswith("OWNER "))             # [ASK-OWNER-READY-1]
+        print("%s %s — %d ask(s), %d without a rec%s%s" % ("❌" if bad else "✅", f, len(found), len(bad) - pool - owner,
+                                                             ", %d pool line(s)" % pool if pool else "",
+                                                             ", %d owner line(s)" % owner if owner else ""))
         if bad and code == EXIT_OK:
             code = EXIT_REFUSED
     return code

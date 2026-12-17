@@ -95,7 +95,9 @@ STAGES_VAR = "FINISH_STAGES"
 PREVIEW_VAR = "FINISH_PREVIEW"               # [FINISH-PREVIEW-1] =off skips step 0, said
 # [FINISH-PREVIEW-1] prefire classes judged on the brief's own words — no leg or autofill can change them
 PREVIEW_TEXT = ("A2", "A8", "A9", "A10", "A11", "HDR", "OPX-1", "OPX-2", "OPX-3", "ASK", "MED", "SMOKE", "P2SCOPE",
-                "SELFCOUNT", "A0CHECK", "T1WATCH", "STEMCLASS", "TESTGUARD")
+                "SELFCOUNT", "A0CHECK", "T1WATCH", "STEMCLASS", "TESTGUARD", "STUB", "OWNER")
+# [FINISH-STUB-HINT-1] S7-CORE-87 (DR-2026-12-17-1 (b)): a step-0 red on these classes names the stub writer
+STUB_CLASSES = ("OPX-1", "ASK", "SMOKE")
 _CLASS = re.compile(r"^\W*([A-Z][A-Z0-9#-]*)")
 # [FINISH-DRYWHEN-AUTOLEG-1] a test file, as prefire's PIN judge reads one (_PIN_TEST_FILE)
 _TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(?:test|spec)\.[cm]?[jt]sx?)$")
@@ -500,6 +502,9 @@ class Finisher:
         if text:
             for line in text:
                 self.say("    • %s" % line[:240])
+            if {problem_class(l) for l in text} & set(STUB_CLASSES):           # [FINISH-STUB-HINT-1]
+                self.say("    → `python3 scripts/brief_autofill.py %s --stubs --write` writes a TODO-REASON stub where "
+                         "each OPX-1 / ASK / SMOKE line is owed; fill each, then re-run" % self.s["draft"])
             raise Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
                       "legs run (full report %s)" % (len(text), class_counts(text), self.work / "preview.out"))
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))

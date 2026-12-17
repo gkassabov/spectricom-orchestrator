@@ -5063,6 +5063,31 @@ def draft_check(filepath: Path) -> tuple[list[str], list[str]]:
     return draft_split(check(filepath, enqueue=True, draft=True), filepath)
 
 
+# ── [PREFIRE-REASON-STUB-1] S7-CORE-87 (dream DR-2026-12-17-1 (b); RA-3: only adds a refusal) ─────────────────────────
+# scripts/brief_autofill.py --stubs writes a TODO-REASON stub where an OPX-1 reason, an ask's Rec or a SMOKE P-4 line is
+# owed. A stub line can satisfy its own reader (a P-4 stub names the script, --dry-run and :8103), so a brief is refused
+# at the fire, the enqueue and --draft while any line outside a code fence holds the word outside a `code span` (a span
+# cites it). PREFIRE_REASON_STUB=off skips it.
+STUB_ENV = "PREFIRE_REASON_STUB"
+STUB_WORD = "TODO-REASON"
+_STUB_CITED = re.compile(r"`[^`\n]*`")
+STUB_SHOWN = 4
+
+
+def stub_problems(filepath: Path) -> list[str]:
+    """STUB. [] when off or when no unfenced line holds TODO-REASON outside a code span; else one refusal line."""
+    if os.environ.get(STUB_ENV, "").strip().lower() == "off":
+        return []
+    hits = [(n, raw.strip()) for n, raw in _unfenced(_read(filepath)) if STUB_WORD in _STUB_CITED.sub(" ", raw)]
+    if not hits:
+        return []
+    more = " (+%d more)" % (len(hits) - STUB_SHOWN) if len(hits) > STUB_SHOWN else ""
+    return ["STUB ❌ PREFIRE-REASON-STUB — %d line(s) still hold a %s stub (scripts/brief_autofill.py --stubs): %s%s — "
+            "write the reason in its place (dream DR-2026-12-17-1 (b); %s=off skips it)"
+            % (len(hits), STUB_WORD, " | ".join('line %d "%s"' % (n, l[:90]) for n, l in hits[:STUB_SHOWN]), more,
+               STUB_ENV)]
+
+
 def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[str]:
     """Return a list of assertion failures. Empty list == all checks pass. `enqueue` (the CLI's --enqueue,
     A11-QUEUED-ENQUEUE-1): a dependency still in queue/ is a wait the daemon keeps, not an A11 failure.
@@ -5156,6 +5181,7 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
                                                                  if d.stem in hints)))
 
     failures += [v.line for v in check_opex(filepath) if not v.ok]     # OPX-1/-2/-3 [ORCH-OPEX-PREFIRE-1]
+    failures += stub_problems(filepath)                                 # STUB [PREFIRE-REASON-STUB-1]
     failures += dependency_changes(filepath)[1]                         # DEPCHANGE [ORCH-NPM-FROZEN-1]
     failures += isodeps_problems(filepath)                              # ISODEPS [PREFIRE-ISOLATED-DEPS-REQUIRED-1]
     failures += testguard_problems(filepath)                            # TESTGUARD [PREFIRE-TEST-GUARD-1] HX-3
