@@ -47,12 +47,14 @@ async function run(c) {
     case 'uilogin': return await uiLogin(c.path, c.email);
     case 'goto': await page.goto(APP + c.path); await page.waitForTimeout(c.ms ?? 3000); return { url: page.url() };
     case 'reload': await page.reload(); await page.waitForTimeout(c.ms ?? 5000); return { url: page.url() };
+    // [PILOT-T1-SIGN-PROPOSALS-1] c.within: a by-text / by-label op looks only inside that selector's first match
     case 'click': {
-      const loc = c.sel ? page.locator(c.sel) : page.getByRole(c.role ?? 'button', { name: c.text, exact: !!c.exact });
+      const scope = c.within ? page.locator(c.within).first() : page;
+      const loc = c.sel ? page.locator(c.sel) : scope.getByRole(c.role ?? 'button', { name: c.text, exact: !!c.exact });
       await loc.nth(c.nth ?? 0).click({ timeout: t }); await page.waitForTimeout(c.ms ?? 1500); return { ok: true, url: page.url() };
     }
     case 'clicktext': await page.getByText(c.text, { exact: !!c.exact }).nth(c.nth ?? 0).click({ timeout: t }); await page.waitForTimeout(c.ms ?? 1500); return { ok: true, url: page.url() };
-    case 'fill': { const loc = c.sel ? page.locator(c.sel) : page.getByLabel(c.label, { exact: !!c.exact }); await loc.nth(c.nth ?? 0).fill(c.value, { timeout: t }); await page.waitForTimeout(c.ms ?? 500); return { ok: true }; }
+    case 'fill': { const loc = c.sel ? page.locator(c.sel) : (c.within ? page.locator(c.within).first() : page).getByLabel(c.label, { exact: !!c.exact }); await loc.nth(c.nth ?? 0).fill(c.value, { timeout: t }); await page.waitForTimeout(c.ms ?? 500); return { ok: true }; }
     case 'select': { const r = await page.locator(c.sel).nth(c.nth ?? 0).selectOption(c.value, { timeout: t }); await page.waitForTimeout(c.ms ?? 800); return { ok: true, r }; }
     case 'check': { const loc = c.sel ? page.locator(c.sel) : page.getByLabel(c.label, { exact: !!c.exact }); await loc.nth(c.nth ?? 0).check({ timeout: t }); await page.waitForTimeout(c.ms ?? 800); return { ok: true }; }
     // [PILOT-T1-SIGN-STEP-1] wait until c.sel's first match is c.state (visible | hidden | attached | detached) within c.ms
@@ -118,6 +120,14 @@ async function run(c) {
         checkAckLabel: ackLabel.replace(/Required before Sign and submit$/, '').trim(),
         attest: box('ai-attest-checkbox'),
         restore: !!q('[data-testid="ai-marks-restore-reviewed"]'),
+        // [PILOT-T1-SIGN-PROPOSALS-1] the Sign step's interstitial: shown?, its "Proposed, not answered" rows (id = the
+        // row's test id after sign-proposal-; the buttons inside are not rows), its force button's words
+        warning: !!q('[data-testid="sign-icd-warning"]'),
+        proposals: all('[data-testid="sign-proposals"] [data-testid^="sign-proposal-"]:not(button)').map((e) => ({
+          id: e.getAttribute('data-testid').slice(14),
+          label: txt(e.firstElementChild).replace(/^Proposed, not answered:\s*/, ''),
+        })),
+        force: txt(q('[data-testid="force-submit-btn"]')),
       };
     });
     case 'errors': return { e: consoleErrors.splice(0) };

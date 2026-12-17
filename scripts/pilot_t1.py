@@ -130,6 +130,20 @@ SIGN_BTN_SEL = '[data-testid="encounter-sign-button"]'
 SIGN_READY_SEL = SIGN_BTN_SEL + ":not([disabled])"
 CHECK_ACK_SEL = '[data-testid="soap-check-ack-checkbox"]'   # checkAckLabel: "I have reviewed the flag" / "… all N flags" / …
 RESTORE_SEL = '[data-testid="ai-marks-restore-reviewed"]'   # AiMarksRestoreBanner's "I reviewed them"
+# [PILOT-T1-SIGN-PROPOSALS-1] (S7-CORE-86 Lane PR2) a press on Sign while a proposed problem stands unanswered opens the
+# Sign step's interstitial and signs nothing (FinalizePage handleSubmit → sign-blockers.ts pressOutcome 'confirm' →
+# FinalizeBottomBar `sign-icd-warning`: "Proposed, not answered: <label>" with Add / Dismiss / Keep under General, then
+# "Sign anyway"). Since clinical-mp f0720a86 (K4 c, 12-12) a proposal's Dismiss asks a reason (ProposalDismiss.tsx:
+# Dismiss → "Reason for dismissing" → "Confirm dismiss"), so the AI-line loop's one Dismiss press no longer dismisses it:
+# the refreshes to 776afff3 (16:12 ET) and 73c9ccdc (18:34 ET 12-16) pressed Sign into the interstitial and signed nothing
+# (Encounter/e6bef403 in progress, its draft's proposedProblems 3 unanswered; the 5d7490b6 PASS dismissed all 3). T1
+# answers each proposal there as that PASS did — Dismiss — now with a reason its visit transcript supports
+# (pilot_t1_notes.txt: "I'll go through the plan with you on screen, the baseline tests, the blood pressure options we
+# talked about, and the sleep question, and we'll decide the next steps together"), reads each dismissal back by the
+# draft's id, and presses Sign again. Never "Sign anyway" (K9 a, SAFETY) nor "Continue without codes".
+SIGN_WARNING_SEL = '[data-testid="sign-icd-warning"]'
+PROPOSAL_REASON_LABEL = "Reason for dismissing"   # proposal-dismiss-words.json reasonLabel
+PROPOSAL_DISMISS_REASON = "Discussed in the visit; next steps to decide with the patient at the plan review"
 # the safety holds T1 never clears: standing at Sign they are a product or journey fault, named as such (the journey
 # completes the reconciliation on the visit page; its intake has no C-SSRS item 9; it stages no Longevity suggestion)
 SAFETY_HOLDS = {"cssrs": "C-SSRS item 9 assessment", "med-rec": "medication reconciliation",
@@ -224,9 +238,8 @@ class LaneBusy(StepFail):
         self.runs = runs
 
 
-def note_ai(doc: dict) -> dict:
-    """[PILOT-T1-SIGN-STEP-1] what the AI whole-note draft left in an encounter-draft-v2 DocumentReference (its base64
-    JSON attachment): {spans: AI span count, sections: their section ids, plan: any Plan text}. Unreadable → nothing."""
+def note_json(doc: dict) -> dict:
+    """An encounter-draft-v2 DocumentReference's note (its first readable base64 JSON attachment); unreadable → {}."""
     note = {}
     for c in doc.get("content") or []:
         try:
@@ -234,7 +247,18 @@ def note_ai(doc: dict) -> dict:
             break
         except (ValueError, TypeError):
             continue
-    note = note if isinstance(note, dict) else {}
+    return note if isinstance(note, dict) else {}
+
+
+def css_attr(v) -> str:
+    """[PILOT-T1-SIGN-PROPOSALS-1] a value inside a CSS attribute selector's double quotes (a proposal id is its label)."""
+    return str(v).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def note_ai(doc: dict) -> dict:
+    """[PILOT-T1-SIGN-STEP-1] what the AI whole-note draft left in an encounter-draft-v2 DocumentReference (its base64
+    JSON attachment): {spans: AI span count, sections: their section ids, plan: any Plan text}. Unreadable → nothing."""
+    note = note_json(doc)
     spans = [s for s in note.get("aiSpans") or [] if isinstance(s, dict)]
     plan = any(str(p.get("content") or "").strip() for p in note.get("plan") or [] if isinstance(p, dict)) \
         or bool(str(note.get("planNotes") or "").strip())
@@ -829,6 +853,7 @@ class Journey:
         self.summary_ready()
         self.sign_ready()
         self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
+        self.answer_proposals()
         self.readback_sign()
 
     def sign_ready(self) -> None:
@@ -846,6 +871,66 @@ class Journey:
             msg = self.held_message(self.do({"op": "signstate"}, optional=True), s)
             self.log(f"t1: {msg}")   # whole here; the report's error is cut at 500 characters
             raise StepFail(msg)
+
+    def answer_proposals(self) -> None:
+        """[PILOT-T1-SIGN-PROPOSALS-1] the press opened the Sign step's interstitial: each proposed problem the visit left
+        unanswered is answered as the clinician does on that row — Dismiss, the reason (PROPOSAL_DISMISS_REASON, from the
+        visit transcript), Confirm dismiss — each dismissal read back in the draft by id, then Sign is pressed again. No
+        interstitial: nothing to answer. An interstitial with no proposal (no diagnosis codes), one that stays after the
+        answers, or one that comes back FAILS with what it names — never "Sign anyway" / "Continue without codes"."""
+        st = self.do({"op": "signstate"}, optional=True)
+        if not st.get("warning"):
+            return
+        props = [p for p in st.get("proposals") or [] if p.get("id")]
+        if not props:
+            raise StepFail(f"Sign and submit opened the Sign step's interstitial ({SIGN_WARNING_SEL}) with no proposed "
+                           f"problem on it — it offers “{st.get('force') or '?'}” (the visit has no diagnosis code): T1 "
+                           f"never presses it; the visit was not signed")
+        for p in props:
+            row = f'[data-testid="sign-proposal-{css_attr(p["id"])}"]'
+            self.do({"op": "click", "text": "Dismiss", "exact": True, "within": row, "ms": 800})
+            self.do({"op": "fill", "label": PROPOSAL_REASON_LABEL, "exact": True, "within": row,
+                     "value": PROPOSAL_DISMISS_REASON})
+            self.do({"op": "click", "text": "Confirm dismiss", "exact": True, "within": row, "ms": 2500})
+        ids = [str(p["id"]) for p in props]
+        self.readback_dismissed(ids)
+        r = self.do({"op": "waitsel", "sel": SIGN_WARNING_SEL, "state": "hidden", "ms": 15000}, optional=True)
+        if r.get("error"):
+            left = self.do({"op": "signstate"}, optional=True)
+            raise StepFail(f"the Sign step's interstitial ({SIGN_WARNING_SEL}) still stands 15 s after T1 dismissed "
+                           f"{', '.join(ids)} with a reason (read back in the draft) — it names: "
+                           f"{', '.join(str(p.get('label') or p.get('id')) for p in left.get('proposals') or []) or 'no proposal'}"
+                           f"; T1 never presses “{left.get('force') or 'Sign anyway'}”; the visit was not signed")
+        self.ev["proposals"] = (f"{len(ids)} proposed problem(s) dismissed at the Sign step with the reason "
+                                f"“{PROPOSAL_DISMISS_REASON}”: {', '.join(str(p.get('label') or p['id']) for p in props)}")
+        self.sign_ready()
+        self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
+        again = self.do({"op": "signstate"}, optional=True)
+        if again.get("warning"):
+            raise StepFail(f"Sign and submit opened the Sign step's interstitial ({SIGN_WARNING_SEL}) again after T1 "
+                           f"dismissed {', '.join(ids)} — it names: "
+                           f"{', '.join(str(p.get('label') or p.get('id')) for p in again.get('proposals') or []) or 'no proposal'}"
+                           f"; T1 never presses “{again.get('force') or 'Sign anyway'}”; the visit was not signed")
+
+    def readback_dismissed(self, ids: list) -> None:
+        """[PILOT-T1-SIGN-PROPOSALS-1] each answered proposal left the draft's proposedProblems and sits in its
+        dismissedProposals with T1's reason (encounterReducer DISMISS_PROPOSED_PROBLEM → `dismissal`), read back by id."""
+        enc = self.ctx["enc"]
+
+        def done():
+            for d in self.fhir.search("DocumentReference", subject=f"Patient/{self.pid}", type="encounter-draft-v2",
+                                      _sort="-_lastUpdated", _count="5"):
+                if not any(t.get("code") == f"encounter-{enc}" for t in (d.get("meta") or {}).get("tag") or []):
+                    continue
+                note = note_json(d)
+                still = {str(p.get("id")) for p in note.get("proposedProblems") or [] if isinstance(p, dict)}
+                gone = {str(p.get("id")): p for p in note.get("dismissedProposals") or [] if isinstance(p, dict)}
+                ok = all(i not in still and (gone.get(i) or {}).get("dismissal") == PROPOSAL_DISMISS_REASON for i in ids)
+                return d if ok else None
+            return None
+        d = self.poll(f"each answered proposal ({', '.join(ids)}) dismissed with T1's reason in Encounter/{enc}'s "
+                      f"encounter-draft-v2", done, self.cfg["draft_land_s"])
+        self.read(f"DocumentReference/{d['id']}")
 
     def answer_holds(self, st: dict) -> bool:
         """The holds a clinician answers on Finalize, as the bar shows them: the note check's acknowledgement box (its flags
