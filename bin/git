@@ -1,0 +1,26 @@
+#!/bin/bash
+# filename: bin/git
+# [LIVE-GIT-GUARD-1] (bundle LGG1; D-S7CORE40-13; RA-3) — the `git` on PATH once `scripts/live_git_guard.py install`
+# links ~/bin/git here. A call that does not name the live checkout (cwd, an argument, GIT_DIR / GIT_WORK_TREE) runs the
+# real git at once; one that may is judged by scripts/live_git_guard.py check (stdin closed, so git's own stdin is kept):
+# its exit 3 = refused (exit 2 here, git never runs); any other exit, a crash included, runs git (an added check never
+# breaks the pipeline). The arguments, stdin and git's exit code pass through untouched (exec).
+REAL=${LIVE_GIT_GUARD_REAL_GIT:-/usr/bin/git}
+LIVE=${LIVE_GIT_GUARD_LIVE_DIR:-/home/gkassa/spectricom-clinical-mp}
+hit=0
+case "$PWD/" in "$LIVE"/*) hit=1 ;; esac
+if [ "$hit" = 0 ]; then
+  for a in "$@"; do
+    case "$a" in *"${LIVE##*/}"*) hit=1; break ;; esac
+  done
+fi
+[ -n "${GIT_DIR:-}${GIT_WORK_TREE:-}" ] && hit=1
+if [ "$hit" = 1 ]; then
+  H="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.."
+  # no route marker at all: nothing to judge (no python start); a marker present is judged (pid, unreadable) there.
+  [ -e "${LIVE_GIT_GUARD_STATE_DIR:-$H/state}/running-clinical-mp.json" ] || exec "$REAL" "$@"
+  G="$H/scripts/live_git_guard.py"
+  python3 -I "$G" check -- "$@" </dev/null
+  [ "$?" = 3 ] && exit 2
+fi
+exec "$REAL" "$@"
