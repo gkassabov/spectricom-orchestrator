@@ -18,6 +18,12 @@ one waits) and one Windows desktop toast (powershell.exe through WSL interop; th
   python3 owner_alert.py pending [--json]       Gemma's tick: the alerts not yet acknowledged; exit 1 when any, 0 none
   python3 owner_alert.py ack (ID … | --all) --by <who>   moves each into state/owner-alerts/acked/ (said; exit 0)
   python3 owner_alert.py test                   one test toast + record (George's go: it shows on his desktop)
+  python3 owner_alert.py wait [--kinds K,K] [--timeout-min N] [--poll-s S]
+                                                [QUEUE-FEED-WAKE-1] block until an alert of those kinds (any, when
+                                                none named) is pending, print it, exit 1; none by --timeout-min: one
+                                                line, exit 0. A live session runs it in the background: its exit is the
+                                                wake (S7-CORE-88 Lane OR2; retro 12-11 → 12-18 fix 2, dream
+                                                DR-2026-12-18-3).
 Switches: OWNER_ALERT=off — nothing recorded or shown (said); OWNER_ALERT_TOAST=off — the record only;
 OWNER_ALERT_DIR — where the records go (default <orch>/state/owner-alerts); OWNER_ALERT_POWERSHELL — the toast's
 powershell.exe. Under pytest no real toast is shown (a test passes its own `toast`).
@@ -50,6 +56,8 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "nightly-missed": "Spectricom: a nightly full gate window passed with no daemon running (Gemma's step)",
          "clock-step": "Spectricom: the wall clock stepped back (Gemma's step: a gate red then is environment)",
          "safety-parked": "Spectricom: a SAFETY route was parked, the queue keeps firing (Gemma's re-cut)",
+         "queue-dry": "Spectricom: the queue is dry with authorable work on the Kanban (Gemma's step)",
+         "finish-red": "Spectricom: a lane's finish stopped red and nothing re-ran it (Gemma's step)",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
@@ -58,7 +66,11 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
 # [DAEMON-CLOCK-STEP-WATCH-1] a wall-clock step back: evidence for Gemma's read of a red, recorded, not toasted.
 # [SAFETY-RED-PARK-1] QS-1: a SAFETY route parked on a red it caused — the queue keeps firing, the re-cut is Gemma's
 # (RA-5); recorded for her tick, not toasted (status line 1 and qstat say it too).
-RECORD_ONLY_KINDS = frozenset({"gemma-step", "gate-new-kind", "nightly-missed", "clock-step", "safety-parked"})
+# [QUEUE-FEED-WAKE-1] S7-CORE-88 Lane OR2: queue-dry (QUEUE-DRY-AUTHOR-ALERT-1) and finish-red (FINISH-RED-WAKE-1) are
+# Gemma's to act on (rule #11) — recorded for her tick / `wait`, never toasted on George's desktop.
+RECORD_ONLY_KINDS = frozenset({"gemma-step", "gate-new-kind", "nightly-missed", "clock-step", "safety-parked",
+                               "queue-dry", "finish-red"})
+WAIT_TIMEOUT_MIN, WAIT_POLL_S = 90.0, 30.0
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
 EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2
 TEXT_MAX = 2000
@@ -182,7 +194,23 @@ def ack(ids: list, by: str, orch_dir=None, all_: bool = False, now: Optional[dat
     return out
 
 
-def main(argv: Optional[list] = None, orch_dir=None) -> int:
+def wait(kinds: Optional[set] = None, timeout_min: float = WAIT_TIMEOUT_MIN, poll_s: float = WAIT_POLL_S,
+         orch_dir=None, sleep: Callable = None, clock: Callable = None) -> list[dict]:
+    """[QUEUE-FEED-WAKE-1] the pending alerts of `kinds` (every kind when None) as soon as there are any; [] when none
+    came within timeout_min. Read-only (it acks nothing)."""
+    import time as _time
+    sleep, clock = sleep or _time.sleep, clock or _time.monotonic
+    end = clock() + max(0.0, float(timeout_min)) * 60
+    while True:
+        rs = [r for r in pending(orch_dir) if not kinds or r.get("kind") in kinds]
+        if rs:
+            return rs
+        if clock() >= end:
+            return []
+        sleep(max(0.01, min(float(poll_s), end - clock())))
+
+
+def main(argv: Optional[list] = None, orch_dir=None, sleep: Callable = None, clock: Callable = None) -> int:
     ap = argparse.ArgumentParser(prog="owner_alert.py", description="George-only stops, pushed at once, alone")
     sub = ap.add_subparsers(dest="cmd")
     p1 = sub.add_parser("pending")
@@ -192,6 +220,10 @@ def main(argv: Optional[list] = None, orch_dir=None) -> int:
     p2.add_argument("--all", action="store_true")
     p2.add_argument("--by", required=True)
     sub.add_parser("test")
+    p3 = sub.add_parser("wait")                                          # [QUEUE-FEED-WAKE-1]
+    p3.add_argument("--kinds", default="")
+    p3.add_argument("--timeout-min", type=float, default=WAIT_TIMEOUT_MIN)
+    p3.add_argument("--poll-s", type=float, default=WAIT_POLL_S)
     try:
         a = ap.parse_args(argv)
     except SystemExit:
@@ -213,6 +245,21 @@ def main(argv: Optional[list] = None, orch_dir=None) -> int:
         lines = ack(a.ids, a.by, orch_dir, all_=a.all)
         print("\n".join(lines) if lines else "nothing pending matched — nothing acked")
         return EXIT_OK
+    if a.cmd == "wait":                                                  # [QUEUE-FEED-WAKE-1]
+        kinds = {k.strip() for k in a.kinds.split(",") if k.strip()}
+        unknown = sorted(k for k in kinds if k not in KINDS)
+        if unknown or a.timeout_min < 0 or a.poll_s <= 0:
+            print("wait: unknown kind(s) %s (known: %s)" % (", ".join(unknown), ", ".join(sorted(KINDS)))
+                  if unknown else "wait: --timeout-min must be >= 0 and --poll-s > 0")
+            return EXIT_USAGE
+        rs = wait(kinds or None, a.timeout_min, a.poll_s, orch_dir, sleep=sleep, clock=clock)
+        for r in rs:
+            print("🚨 %s %s — %s [%s]" % (r.get("id"), r.get("kind"), r.get("text"), r.get("toast")))
+        print("%d owner alert(s) pending%s in %s" % (len(rs), " of %s" % ",".join(sorted(kinds)) if kinds else "",
+                                                    alert_dir(orch_dir))
+              if rs else "no owner alert%s pending within %g min — nothing to wake for"
+              % (" of %s" % ",".join(sorted(kinds)) if kinds else "", a.timeout_min))
+        return EXIT_PENDING if rs else EXIT_OK
     if a.cmd == "test":
         print(push("test", "Owner alert test from %s — if you read this, George-only stops reach your desktop."
                    % HERE, key="test:%s" % datetime.now().isoformat(), orch_dir=orch_dir))

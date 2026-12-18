@@ -1011,6 +1011,28 @@ QUEUE_DRY_SPELLS_NAME = "queue-dry-spells.json"
 QUEUE_DRY_KEEP = 200
 QUEUE_DRY_SLIP_MIN = 30
 QUEUE_DRY_CENSUS_TIMEOUT_S = 120
+# [QUEUE-DRY-AUTHOR-ALERT-1] S7-CORE-88 Lane OR2 (weekly retro 12-11 → 12-18 fix 2, ~10.6 idle h; L-791, L-800, L-808,
+# L-846): the status line said "author now" and nobody read it. When the census at QUEUE_DRY_SLIP_MIN finds authorable
+# work while the same spell is still open, one owner alert (kind queue-dry, record only — Gemma's step, never a toast
+# for George), keyed on the spell, names the next row; `owner_alert.py pending` exits 1 and `owner_alert.py wait`
+# returns on it. ORCH_QUEUE_DRY_ALERT=off: no alert (the line and the record stay).
+QUEUE_DRY_ALERT_VAR = "ORCH_QUEUE_DRY_ALERT"
+QUEUE_DRY_ALERT_KIND = "queue-dry"
+
+
+def queue_dry_alert_on() -> bool:
+    return os.environ.get(QUEUE_DRY_ALERT_VAR, "").strip().lower() != "off"
+
+
+def queue_dry_alert_text(since: str, now: datetime, census: dict) -> str:
+    """[QUEUE-DRY-AUTHOR-ALERT-1] one line: how long dry, how much is authorable, the next row, what to do."""
+    try:
+        mins = max(0, int((now - datetime.fromisoformat(since)).total_seconds() // 60))
+    except (TypeError, ValueError):
+        mins = "?"
+    return (f"Queue dry since {str(since)[11:16]} ({mins} min) with {census.get('authorable')} authorable on the "
+            f"Kanban; next {census.get('next') or '?'} — author and enqueue now (rule #11; "
+            f"`python3 scripts/kanban_census.py`)")
 
 
 def queue_dry_on() -> bool:
@@ -1119,6 +1141,39 @@ def _brief_in_queue(name: str) -> bool:
     return (QUEUE_DIR / name).exists() or any(QUEUE_DIR.glob(f"**/{name}"))
 
 
+# [FINISH-RED-WAKE-1] S7-CORE-88 Lane OR2 (dream DR-2026-12-18-3, L-680; retro 12-11 → 12-18 §4 4.7 h): PSV2T's chained
+# finish went red at step 1 21:43 and was seen at the 22:08 tick; PSV4T's at 00:31, seen 00:41 — the queue sat dry
+# 45 + 20 min. A last stage `red at step N` / `dry red at step N` / `blocked at step N` with no later stage for
+# FINISH_RED_AFTER_MIN minutes is stranded (other stages keep STRANDED_AFTER_H). The daemon scans every
+# FINISH_RED_SCAN_EVERY_S (first scan one period after it starts), writes state/stranded-lanes.json (status line 1
+# leads with it) and pushes one record-only owner alert (kind finish-red) per red, keyed on its stage line.
+# Nothing is re-run or enqueued: Gemma fixes or re-cuts it. ORCH_FINISH_RED_WAKE=off: none of it (reds wait 2 h).
+FINISH_RED_WAKE_VAR = "ORCH_FINISH_RED_WAKE"
+FINISH_RED_AFTER_MIN = 15
+FINISH_RED_SCAN_EVERY_S = 300
+FINISH_RED_KIND = "finish-red"
+FINISH_RED_STAGE = re.compile(r"^(?:dry )?(?:red|blocked) at step ")
+_FINISH_RED_CLOCK = time.monotonic       # bound at import: tests swap queue_daemon.time for a stub with sleep only
+
+
+def finish_red_wake_on() -> bool:
+    return os.environ.get(FINISH_RED_WAKE_VAR, "").strip().lower() != "off"
+
+
+def finish_red_key(e: dict) -> str:
+    return f"{FINISH_RED_KIND}:{e.get('session')}:{e.get('lane')}:{e.get('brief')}:{e.get('at')}"
+
+
+def finish_red_text(e: dict, now: datetime) -> str:
+    """[FINISH-RED-WAKE-1] one line: which lane's finish stopped where, how long ago, what to do."""
+    try:
+        mins = max(0, int((now - datetime.fromisoformat(str(e.get("at")))).total_seconds() // 60))
+    except (TypeError, ValueError):
+        mins = "?"
+    return (f"Finish stopped {mins} min ago with no later stage: {stranded_text(e)} (session {e.get('session')}) — "
+            f"read its finish log, fix or re-cut, and re-run scripts/finish_route.py (rule #11)")
+
+
 def stranded_scan(now: Optional[datetime] = None) -> list:
     """[LANE-STRANDED-LINE-1] [{session, lane, brief, stage, at}] — read-only."""
     now = now or datetime.now()
@@ -1148,7 +1203,9 @@ def stranded_scan(now: Optional[datetime] = None) -> list:
                 age_h = (now - datetime.fromisoformat(str(e.get("at")))).total_seconds() / 3600
             except (TypeError, ValueError):
                 continue
-            if age_h < STRANDED_AFTER_H or age_h > STRANDED_MAX_AGE_H or _brief_in_queue(brief):
+            after_h = (FINISH_RED_AFTER_MIN / 60 if finish_red_wake_on()          # [FINISH-RED-WAKE-1]
+                       and FINISH_RED_STAGE.match(str(e.get("stage") or "")) else STRANDED_AFTER_H)
+            if age_h < after_h or age_h > STRANDED_MAX_AGE_H or _brief_in_queue(brief):
                 continue
             out.append({"session": f.parent.name, "lane": lane, "brief": brief, "stage": e.get("stage"),
                         "at": e.get("at")})
@@ -2614,9 +2671,11 @@ class QueueDaemon:
         self.side_process = None
         self.side_thread = None
         self._side_said = None
-        self.idle_since = None           # [QUEUE-DRY-LINE-1] set by the daemon's own loop, never loaded
-        self.dry_census = None
+        self.idle_since = None           # [QUEUE-DRY-LINE-1] set by the daemon's own loop; a saved one is carried by
+        self.dry_census = None           # [DRY-SPELL-RESTART-1] at the first dry step, not loaded here
         self._dry_census_live = False
+        self._saved_dry = None           # [DRY-SPELL-RESTART-1] {since, census} from the state file at load
+        self._finish_red_at = None       # [FINISH-RED-WAKE-1] monotonic time of the last finish-red scan
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -2649,6 +2708,10 @@ class QueueDaemon:
                 self.red_on_main = rom if isinstance(rom, dict) else None
                 ors = data.get("owner_resumes")                  # [ORCH-RESUME-GUARD-1]
                 self.owner_resumes = ors if isinstance(ors, list) else []
+                since = data.get("idle_since")                   # [DRY-SPELL-RESTART-1]
+                if isinstance(since, str) and since:
+                    cen = data.get("dry_census")
+                    self._saved_dry = {"since": since, "census": cen if isinstance(cen, dict) else None}
             except Exception:
                 pass
 
@@ -3613,6 +3676,7 @@ class QueueDaemon:
             self._poll_control()
             self._send_pause_notice()
             self._dry_step()                                         # [QUEUE-DRY-LINE-1]
+            self._finish_red_step()                                  # [FINISH-RED-WAKE-1]
             if self.status == "paused" and not self._red_lane_step():   # [RED-MAIN-LANE-1]
                 self._full_gate_step()   # [ORCH-GATE-COST-1] D4: says a window missed while paused; never runs one
                 time.sleep(PAUSED_POLL_S)
@@ -3916,6 +3980,17 @@ class QueueDaemon:
         queued = QUEUE_DIR.is_dir() and any(f.is_file() for f in QUEUE_DIR.glob("*.md"))
         dry = not self.current_batch and not getattr(self, "side_batch", None) and not queued
         since = getattr(self, "idle_since", None)
+        saved = getattr(self, "_saved_dry", None)
+        if saved and since is None:                  # [DRY-SPELL-RESTART-1] the spell open when the last daemon stopped
+            self._saved_dry = None
+            if dry:
+                with self.lock:
+                    self.idle_since, self.dry_census = saved["since"], saved.get("census")
+                    self._save_state()
+                print(f"[QUEUE] 🏜 queue dry spell carried across the daemon restart: dry since "
+                      f"{str(saved['since'])[11:16]}")
+                return
+            self._end_dry_spell(saved["since"], now, census=saved.get("census"), reason="daemon-restart")
         if dry and since is None:
             with self.lock:
                 self.idle_since, self.dry_census = now.isoformat(timespec="seconds"), None
@@ -3938,25 +4013,34 @@ class QueueDaemon:
 
     def _dry_census(self, since: str) -> None:
         got = dry_census_run()
+        same = False
         with self.lock:
             self._dry_census_live = False
             if self.idle_since == since:              # still the same spell
                 self.dry_census = got
                 self._save_state()
+                same = True
+        if same and queue_dry_alert_on() and isinstance(got.get("authorable"), int) and got["authorable"] > 0:
+            said = owner_push(QUEUE_DRY_ALERT_KIND, queue_dry_alert_text(since, datetime.now(), got),
+                              key=f"{QUEUE_DRY_ALERT_KIND}:{since}")      # [QUEUE-DRY-AUTHOR-ALERT-1]
+            print(f"[QUEUE] 🏜 queue dry with authorable work: {said}")
         print(f"[QUEUE] 🏜 queue dry since {since[11:16]}: census — "
               + (f"{got['authorable']} authorable, next {got.get('next') or '-'}" if got.get("authorable") is not None
                  else f"not measured ({got.get('why')})"))
 
-    def _end_dry_spell(self, since: str, now: datetime) -> None:
+    def _end_dry_spell(self, since: str, now: datetime, census: Optional[dict] = None,
+                       reason: Optional[str] = None) -> None:
         try:
             mins = round((now - datetime.fromisoformat(since)).total_seconds() / 60, 1)
-        except ValueError:
+        except (TypeError, ValueError):
             return
         if mins < 1:
             return
-        c = self.dry_census if isinstance(self.dry_census, dict) else {}
+        c = census if isinstance(census, dict) else (self.dry_census if isinstance(self.dry_census, dict) else {})
         rec = {"start": since, "end": now.isoformat(timespec="seconds"), "min": mins,
                "authorable": c.get("authorable"), "next": c.get("next"), "census_at": c.get("at")}
+        if reason:                                    # [DRY-SPELL-RESTART-1] closed by a daemon restart
+            rec["end_reason"] = reason
         print(f"[QUEUE] 🏜 queue dry spell ended: {mins} min since {since[11:16]}"
               + (f" ({c.get('authorable')} authorable on the Kanban)" if c.get("authorable") is not None else ""))
         try:
@@ -3965,6 +4049,28 @@ class QueueDaemon:
             _write_json_atomic(queue_dry_spells_file(), spells[-QUEUE_DRY_KEEP:])
         except OSError as e:
             print(f"[QUEUE] could not write {queue_dry_spells_file()}: {e}")
+
+    def _finish_red_step(self, mono: Optional[float] = None, now: Optional[datetime] = None) -> None:
+        """[FINISH-RED-WAKE-1] every FINISH_RED_SCAN_EVERY_S: the stranded scan, its record, one alert per red."""
+        if not (stranded_on() and finish_red_wake_on()):
+            return
+        mono = _FINISH_RED_CLOCK() if mono is None else mono
+        if self._finish_red_at is None:
+            self._finish_red_at = mono                # the first scan one period after the daemon starts
+            return
+        if mono - self._finish_red_at < FINISH_RED_SCAN_EVERY_S:
+            return
+        self._finish_red_at = mono
+        try:
+            found = write_stranded(now)
+        except Exception as e:                      # a scan never takes the loop down
+            print(f"[QUEUE] ⛔ finish-red scan failed: {e}")
+            return
+        for e in found:
+            if FINISH_RED_STAGE.match(str(e.get("stage") or "")):
+                said = owner_push(FINISH_RED_KIND, finish_red_text(e, now or datetime.now()), key=finish_red_key(e))
+                if "already pushed" not in said:
+                    print(f"[QUEUE] ⛔ finish red: {stranded_text(e)} — {said}")
 
     def _stranded_prestep(self) -> None:
         """[LANE-STRANDED-LINE-1] the nightly full gate's pre-step: scan, record, one line. Never raises."""
