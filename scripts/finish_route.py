@@ -58,9 +58,17 @@ with no matching test file, or a run_leg that fails, is a step-2 red. No run_leg
 [FINISH-DRAFT-ALL-1] S7-CORE-87 (DR-2026-12-17-1 (c)): a step-4 (prefire --draft) or step-7 (prefire --enqueue) red
 says EVERY problem line, one per line, and names the full output file — the ✗ line keeps the first six as before.
 
+[FINISH-DEPS-1] S7-CORE-87 Lane AXE (RA-3: only adds a check; Kanban 1889 parked 12-17 for want of it): a lane's dry
+tree links the live node_modules, so the legs of a route that adds an npm package ran without it. Step 1 now begins
+with a dependency check: a draft carrying a `## Dependency change:` line (outside a code fence) needs the spec's
+`deps_tree` — the dry tree scripts/lane_deps.py built — and `lane_deps.py verify <deps_tree> --brief <draft>` exit 0
+(its own node_modules, the approved packages installed, the lock diff approved), log <work>/legs/deps.log; a patch
+that changes a lockfile (package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock) with no such line is a
+red. It runs with --no-legs too (it installs nothing). A draft with neither runs nothing new. FINISH_DEPS=off skips
+it, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
-pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), preview
+pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
 (FINISH-PREVIEW-1), repo_dir + merge_target (default: the brief's #!queue repo in config/repos.yaml), orch_dir,
 kanban_dir, min_gap_s (never below 60), max_wait_s. Placeholders in the draft and the row files: {ROW1}…, {SHA},
 {SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry clean), 1 a red, 2 usage.
@@ -104,6 +112,11 @@ _TEST_FILE = re.compile(r"(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(?:test
 _DRY_HEAD = re.compile(r"^##[ \t]+DRY RUN \(pasted\)[ \t]*$")
 _DRY_END = re.compile(r"^#{1,2}[ \t]")
 _FENCE = re.compile(r"^\s*(?:```|~~~)")
+# [FINISH-DEPS-1] the dependency check at the start of step 1
+DEPS_VAR = "FINISH_DEPS"
+LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
+_DEP_LINE = re.compile(r"^##[ \t]*Dependency change[ \t]*:", re.IGNORECASE)
+_DIFF_PATHS = re.compile(r"^diff --git a/(\S+) b/(\S+)", re.MULTILINE)
 
 
 def problem_lines(out: str) -> list:
@@ -154,6 +167,26 @@ def with_dry_lines(text: str, lines: list) -> Optional[str]:
     while end > start + 1 and not rows[end - 1].strip():
         end -= 1
     return "\n".join(rows[:end] + lines + rows[end:])
+
+
+def declares_dependency(text: str) -> bool:
+    """[FINISH-DEPS-1] a '## Dependency change:' line outside a code fence (prefire reads the same lines)."""
+    fenced = False
+    for line in text.splitlines():
+        if _FENCE.match(line):
+            fenced = not fenced
+        elif not fenced and _DEP_LINE.match(line):
+            return True
+    return False
+
+
+def patch_paths(path: str) -> list:
+    """[FINISH-DEPS-1] the paths a readable patch changes (both sides of each 'diff --git' line); [] if unreadable."""
+    try:
+        text = Path(os.path.expanduser(str(path))).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    return sorted({p for m in _DIFF_PATHS.finditer(text) for p in m.groups()})
 
 
 def lane_of(spec: dict) -> str:
@@ -256,7 +289,7 @@ def load_spec(path: Path) -> dict:
     need = [k for k in ("brief", "draft", "rows", "patch", "briefs_dir", "by") if not spec.get(k)]
     if need:
         raise ValueError("spec %s lacks %s" % (path, ", ".join(need)))
-    for k in ("draft", "patch", "briefs_dir", "work", "ran", "repo_dir", "orch_dir", "kanban_dir"):
+    for k in ("draft", "patch", "briefs_dir", "work", "ran", "repo_dir", "orch_dir", "kanban_dir", "deps_tree"):
         if spec.get(k):
             spec[k] = os.path.expanduser(spec[k])
     spec["rows"] = [os.path.expanduser(r) for r in spec["rows"]]
@@ -389,7 +422,35 @@ class Finisher:
         return {"ROW%d" % i: str(DUMMY_BASE + i) for i in range(1, len(self.s["rows"]) + 1)}
 
     # -- steps -----------------------------------------------------------------------------------------------------
+    def step_deps(self) -> None:
+        """[FINISH-DEPS-1] a dependency route's legs run on the dry tree's own, verified node_modules."""
+        if os.environ.get(DEPS_VAR, "").strip().lower() == "off":
+            self.say("· step 1 deps: %s=off — the dependency check skipped, said" % DEPS_VAR)
+            return
+        draft = self.s["draft"]
+        declared = declares_dependency(Path(draft).read_text(encoding="utf-8"))
+        locks = [p for p in patch_paths(self.s["patch"]) if p.rsplit("/", 1)[-1] in LOCKFILES]
+        if not declared:
+            if locks:
+                raise Red("1 legs", "the patch changes %s but the draft carries no '## Dependency change:' line — a "
+                          "dependency enters only by a George-approved exact line (OC-3, D-S7CORE51-18)"
+                          % ", ".join(locks))
+            return
+        tree = self.s.get("deps_tree")
+        if not tree:
+            raise Red("1 legs", "the draft carries a '## Dependency change:' line but the spec names no deps_tree — the "
+                      "legs would run on a linked node_modules without the package; build the dry tree's own with "
+                      "`python3 scripts/lane_deps.py build <tree> --brief <draft>` and name it as deps_tree")
+        log = self.work / "legs" / "deps.log"
+        rc, out = self.py("deps", "scripts/lane_deps.py", "verify", str(tree), "--brief", draft, log="legs/deps.log")
+        last = (out.strip().splitlines() or [""])[-1][:300]
+        if rc != 0:
+            raise Red("1 legs", "deps_tree %s not verified (lane_deps.py verify exit %d) — %s (log %s)"
+                      % (tree, rc, last, log))
+        self.say("· step 1 deps: %s" % last)
+
     def step_legs(self) -> None:
+        self.step_deps()                                            # [FINISH-DEPS-1]
         legs = self.s.get("legs") or []
         if self.no_legs or not legs:
             self.say("· step 1 legs: skipped (%s), said" % ("--no-legs" if self.no_legs else "the spec names no leg"))
