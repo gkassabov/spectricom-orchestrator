@@ -66,12 +66,24 @@ with a dependency check: a draft carrying a `## Dependency change:` line (outsid
 that changes a lockfile (package-lock.json, npm-shrinkwrap.json, pnpm-lock.yaml, yarn.lock) with no such line is a
 red. It runs with --no-legs too (it installs nothing). A draft with neither runs nothing new. FINISH_DEPS=off skips
 it, said.
+[FINISH-FRESH-TREE-1] S7-CORE-87 Lane FR1 (FR-1, George 2026-12-18 12:15 ET "yes on both"; L-861): step 3's pin_leg ran
+the PIN hits new on live main in the route's dry tree as it was cut — PSV3M 12-17 23:46 (tree b7cad27c, main d878a5b9)
+and PSV4T attempt 3 12-18 09:15 (tree 8370cc15, main 1493956b): the hit file did not exist there ("No test files
+found"), a false red that cost each an attempt. Before pin_leg runs, its tree's base is read — pin_leg's cwd: an
+archive copy's `main <sha>` commit subject, else its HEAD when that commit is in the target repo (a detached
+worktree), else the spec's `base` — and must equal live main; else step 3 stops BLOCKED(environment) "stale tree: base
+<sha> ≠ main <sha> — re-cut …": exit 3, stage `blocked at step 3 (environment)` (never `red at step`: not a product
+attempt; nothing minted). A base that cannot be told is the same BLOCKED; a pin_leg with no cwd and no spec `base` runs
+as before, said. A pin_leg that fails because a PIN-named file is absent from its tree ("No test files found" (vitest),
+"file or directory not found" (pytest), or the file missing under cwd) is BLOCKED(environment) too, not a red.
+FINISH_FRESH_TREE=off skips the base check, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
 (FINISH-PREVIEW-1), repo_dir + merge_target (default: the brief's #!queue repo in config/repos.yaml), orch_dir,
 kanban_dir, min_gap_s (never below 60), max_wait_s. Placeholders in the draft and the row files: {ROW1}…, {SHA},
-{SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry clean), 1 a red, 2 usage.
+{SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry clean), 1 a red, 2 usage,
+3 BLOCKED(environment) (FINISH-FRESH-TREE-1: not a product attempt).
 """
 import argparse
 import json
@@ -117,6 +129,17 @@ DEPS_VAR = "FINISH_DEPS"
 LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock")
 _DEP_LINE = re.compile(r"^##[ \t]*Dependency change[ \t]*:", re.IGNORECASE)
 _DIFF_PATHS = re.compile(r"^diff --git a/(\S+) b/(\S+)", re.MULTILINE)
+# [FINISH-FRESH-TREE-1] the pin_leg tree's base must be live main; a PIN-named file absent from it is BLOCKED
+FRESH_VAR = "FINISH_FRESH_TREE"
+_ARCHIVE_SUBJECT = re.compile(r"^main ([0-9a-f]{7,40})$")
+_SHA40 = re.compile(r"^[0-9a-f]{40}$")
+_NO_TEST_FILES = re.compile(r"No test files found|file or directory not found|ERROR: not found:")
+
+
+def same_sha(a: str, b: str) -> bool:
+    """[FINISH-FRESH-TREE-1] two shas name one commit: both >= 7 hex, one a prefix of the other."""
+    a, b = str(a or "").strip().lower(), str(b or "").strip().lower()
+    return len(a) >= 7 and len(b) >= 7 and (a.startswith(b) or b.startswith(a))
 
 
 def problem_lines(out: str) -> list:
@@ -204,6 +227,14 @@ class Red(Exception):
 
     def __init__(self, step: str, words: str):
         super().__init__("✗ step %s: %s" % (step, words))
+
+
+class Blocked(Red):
+    """[FINISH-FRESH-TREE-1] BLOCKED(environment): the run stops (exit 3), but it is not a product red — the tree, not
+    the patch, is wrong. Staged `blocked at step <n> (environment)`, never `red at step`."""
+
+    def __init__(self, step: str, words: str):
+        Exception.__init__(self, "⊘ step %s: BLOCKED(environment) — %s" % (step, words))
 
 
 class Env:
@@ -651,10 +682,12 @@ class Finisher:
                           "patch and add them to `ran`, or give the spec a pin_leg" % (len(review), ref,
                                                                                        self.main_sha[:8],
                                                                                        ", ".join(review[:6])))
+            self.fresh_tree_check(leg, repo, ref, review)                    # [FINISH-FRESH-TREE-1]
             log = self.work / "legs" / "pin_leg.log"
             rc, out = self.env.run("pin-leg", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(review))],
                                    cwd=leg.get("cwd"), timeout=leg.get("timeout_s", 3600), log=log)
             if rc != 0:
+                self.absent_pin_files(leg, ref, review, rc, out, log)       # [FINISH-FRESH-TREE-1]
                 raise Red("3 pin", "pin_leg exit %d on %s — %s (log %s)" % (rc, ", ".join(review[:6]),
                                                                             leg_summary(log), log))
             with self.ran.open("a", encoding="utf-8") as f:
@@ -666,6 +699,63 @@ class Finisher:
             self.say("· step 3 pin: pin_leg ran %d new hit(s) — %s" % (len(review), leg_summary(log)))
         self.say("· step 3 pin: ok at live %s (patch applies; PIN refreshed)"
                  % (ref if self.main_sha.startswith(ref) else "%s %s" % (ref, self.main_sha[:8])))
+
+    def tree_base(self, cwd, repo: Path) -> tuple:
+        """[FINISH-FRESH-TREE-1] (base sha, how it was read) of pin_leg's tree; ("", why) when it cannot be told.
+        An archive copy's `main <sha>` commit subject; else HEAD when the commit is in the target repo (a detached
+        worktree); else the spec's `base`."""
+        why = "pin_leg names no cwd"
+        if cwd:
+            rc, head = self.env.run("git", ["git", "-C", str(cwd), "rev-parse", "HEAD"])
+            head = head.strip().lower()
+            why = "%s is not a git tree (rev-parse HEAD exit %d)" % (cwd, rc)
+            if rc == 0 and _SHA40.match(head):
+                if same_sha(head, self.main_sha):
+                    return head, "tree HEAD"
+                rc, subj = self.env.run("git", ["git", "-C", str(cwd), "log", "-1", "--format=%s"])
+                m = _ARCHIVE_SUBJECT.match(subj.strip()) if rc == 0 else None
+                if m:
+                    return m.group(1), "tree commit 'main <sha>'"
+                rc, _ = self.env.run("git", ["git", "-C", str(repo), "cat-file", "-e", head + "^{commit}"])
+                if rc == 0:
+                    return head, "tree HEAD"
+                why = "%s HEAD %s is not a commit of %s and has no 'main <sha>' subject" % (cwd, head[:8], repo)
+        if self.s.get("base"):
+            return str(self.s["base"]).strip(), "spec base"
+        return "", why
+
+    def fresh_tree_check(self, leg: dict, repo: Path, ref: str, review: list) -> None:
+        """[FINISH-FRESH-TREE-1] pin_leg runs only on a tree at live main; else BLOCKED(environment), nothing run."""
+        if os.environ.get(FRESH_VAR, "").strip().lower() == "off":
+            self.say("· step 3 pin: %s=off — pin_leg's tree base not checked, said" % FRESH_VAR)
+            return
+        cwd = leg.get("cwd")
+        base, how = self.tree_base(cwd, repo)
+        hits = ", ".join(review[:6])
+        if not base:
+            if not cwd:
+                self.say("· step 3 pin: pin_leg names no cwd and the spec no base — its tree's base not checked, said")
+                return
+            raise Blocked("3 pin", "cannot tell the base of pin_leg's tree: %s — cut the tree at live %s %s (or give "
+                          "the spec `base`) and re-run; the PIN hit(s) %s were not run; not a product attempt, nothing "
+                          "minted" % (how, ref, self.main_sha[:8], hits))
+        if not same_sha(base, self.main_sha):
+            raise Blocked("3 pin", "stale tree: base %s ≠ %s %s — re-cut %s at live %s (patch unchanged) and re-run; "
+                          "the PIN hit(s) %s were not run there (%s); not a product attempt, nothing minted"
+                          % (base[:8], ref, self.main_sha[:8], cwd or "the tree", ref, hits, how))
+        self.say("· step 3 pin: pin_leg's tree %s is at live %s %s (%s)" % (cwd or "-", ref, self.main_sha[:8], how))
+
+    def absent_pin_files(self, leg: dict, ref: str, review: list, rc: int, out: str, log: Path) -> None:
+        """[FINISH-FRESH-TREE-1] a pin_leg red because a PIN-named file is absent from its tree is BLOCKED, not FAIL."""
+        cwd = leg.get("cwd")
+        gone = [f for f in review if cwd and not self.env.is_file(os.path.join(str(cwd), f))]
+        said = _NO_TEST_FILES.search(_ANSI.sub("", out or ""))
+        if not gone and not said:
+            return
+        raise Blocked("3 pin", "pin_leg exit %d found no test file for %s in %s (%s) — the PIN-named file is not in the "
+                      "tree: re-cut at live %s %s and re-run; not a product attempt, nothing minted (log %s)"
+                      % (rc, ", ".join((gone or review)[:6]), cwd or "its tree",
+                         said.group(0) if said else "absent under cwd", ref, self.main_sha[:8], log))
 
     def stacked_check(self, step: str) -> None:
         """A stacked base is `## Depends-on: <stem>`, never its patch path: prefire reads every named patch as this
@@ -824,6 +914,11 @@ class Finisher:
             self.stop_check("7 enqueue")
             self.step_enqueue(nums)
             self.stage("enqueued")
+        except Blocked as e:                                # [FINISH-FRESH-TREE-1] not a product red
+            self.say(str(e))
+            m = re.match(r"⊘ step (\d+)", str(e))
+            self.stage("%sblocked at step %s (environment)" % (pre, m.group(1) if m else "?"))
+            return 3
         except Red as e:
             self.say(str(e))
             m = re.match(r"✗ step (\d+)", str(e))
