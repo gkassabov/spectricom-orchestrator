@@ -1263,6 +1263,8 @@ def depends_on_line(waiting, held) -> str:
 # D-S7CORE34-06). The route's own verdict — state.json's record of it, as `orchestrator.py run` wrote it — decides:
 #   FAIL(product), SAFETY    → a SAFETY-tier brief (7 leading zeros, D-S7CORE54-74) is NOT parked: the queue stops, as
 #                              today — the conservative reading of SD-2 until George widens it (verifier M-1).
+#                              George widened it 2026-12-18 08:19 ET (QS-1, SAFETY-RED-PARK-1 below): a SAFETY red
+#                              its own record shows route-caused parks; every other SAFETY red still stops.
 #   FAIL(product), a killed  → an error naming `exit -<n>` (a leg killed, e.g. 626b's `build: exit -1` under load,
 #     leg                      2026-11-16) is a machine fault the gate mislabelled: "other", the queue stops (m-6).
 #   FAIL(product)            → the brief is PARKED in queue/held/parked/ with `<stem>.reason`; the queue keeps firing
@@ -1291,6 +1293,132 @@ KILLED_LEG = re.compile(r"\bexit -\d+")    # a leg killed (signal, timeout), not
 
 def park_off() -> bool:
     return os.environ.get(PARK_ENV, "").strip().lower() == "off"
+
+
+# ── [SAFETY-RED-PARK-1] QS-1 (George 2026-12-18 08:19 ET "Yes"; S7-CORE-87 Lane QS1) ───────────────────────────────
+# RWQ1 (0000000rwq1-clinician-wait-release-bundle-1) went red at its unit gate 2026-12-18 06:02 on a regression the
+# route caused (newly failing against merge-base a6ee6cf, green there) and the daemon paused everything
+# `safety-red:…` until George's owner-resume at 08:18 (2 h 16 min idle): "WHY WOULD U STOP THE ENTIRE QUEUE BUILD
+# JUST FOR ONE ISSUE WITH ONE BRIEF!". A SAFETY-tier FAIL(product) is now PARKED like any product red (queue/held/
+# parked/ with `<stem>.reason`, nothing merged, the route branch kept, independent work keeps firing) when, and only
+# when, the route's own recorded verdict shows the red is the route's (safety_red_judgement):
+#   · the unit gate's `regression` verdict "REGRESSED against merge-base <sha>", naming what newly fails
+#     ("newly-failing file(s): …" or "still failing alone: …"), and
+#   · green on main: the baseline was measured / cached AT that merge base, or (a known-reds baseline) the gate's
+#     already-red check ran there and says "red there too: none", and
+#   · no newly-failing file is a safety scan (SAFETY_SCAN_GLOBS, plus a repo's `safety_scan_globs` in repos.yaml).
+# Everything else keeps the full stop, unchanged: red on main (already-red-on-main → red-on-main:), a failed safety scan,
+# a SIT / build / lint FAIL(product) (its record shows no merge-base comparison), a verdict that cannot be read (no
+# record, tampered, an error not in the shape above → safety-red:), a killed leg, executor-auth, a red re-check, and two
+# product reds in a row (a parked SAFETY red counts as one). A parked SAFETY route counts toward H-2 (prefire
+# failed_attempts reads queue/held/parked/). Never silent: its reason starts "SAFETY-tier route PARKED (QS-1)", `status`
+# line 1 leads with "⚠ SAFETY route parked (QS-1): …", `status --json` carries `safety_parked`, qstat.sh prints
+# "⚠ SAFETY PARKED …", and one record-only owner alert (kind safety-parked) waits for Gemma's tick (re-cut, RA-5).
+# Kill switch (George's): ORCH_SAFETY_PARK=off in the daemon's environment, or the file state/safety-park.off (read at
+# every red, no restart) ⇒ every SAFETY-tier FAIL(product) stops the queue `safety-red:<brief>`, as before.
+SAFETY_PARK_ENV = "ORCH_SAFETY_PARK"
+SAFETY_PARK_OFF_FILE = "safety-park.off"
+SAFETY_PARK_RULING = 'QS-1, George 2026-12-18 08:19 ET "Yes"'
+SAFETY_PARK_KIND = "safety-parked"            # owner_alert kind: record only (a Gemma step — the re-cut, RA-5)
+SAFETY_PARKED_PREFIX = "SAFETY-tier route PARKED (QS-1)"
+SAFETY_SCAN_GLOBS = ("*safety*", "*crisis*", "src/lib/crisis/**", "*item9*", "*item-9*", "*red-flag*",
+                     "*critical-result*", "*HardStop*", "src/lib/cds/__tests__/interrupt-floor-guard.test.ts",
+                     "src/components/encounter/rooming/__tests__/before-this-visit.test.tsx",
+                     "src/components/encounter/rooming/__tests__/rooming-tied-responses.test.tsx")
+MERGE_BASE_SOURCES = ("measured", "cache")    # the unit baseline measured / cached at the merge base itself
+_QS1_REGRESSION = "unit: regression ("
+_QS1_REGRESSED_AT = re.compile(r"\bREGRESSED against merge-base ([0-9a-f]{7,40})\b")
+_QS1_NEWLY = re.compile(r"newly-failing file\(s\): ([^;()]+)")
+_QS1_STILL = re.compile(r"still failing alone: (.+?)(?:; flaky in isolation| \(baseline |$)")
+_QS1_SOURCE = re.compile(r"\(baseline ([\w-]+)\)\)?\s*$")
+_QS1_ALREADY = re.compile(r"already-red check: merge-base [0-9a-f]{7,40} run of \d+ file\(s\) in [\d.]+s — red there "
+                          r"too: ([^;]+);")
+
+
+def safety_park_off() -> Optional[str]:
+    """[SAFETY-RED-PARK-1] why the QS-1 park is off (George's kill switch), or None when it is on."""
+    if os.environ.get(SAFETY_PARK_ENV, "").strip().lower() == "off":
+        return f"{SAFETY_PARK_ENV}=off"
+    off = ORCH_DIR / "state" / SAFETY_PARK_OFF_FILE
+    if off.exists():
+        return f"{off} exists"
+    return None
+
+
+def safety_scan_globs(repo: Optional[str] = None) -> tuple:
+    """SAFETY_SCAN_GLOBS plus the repo's own `safety_scan_globs` (config/repos.yaml), when it lists any."""
+    extra = _repo_config(repo).get("safety_scan_globs") if repo else None
+    return SAFETY_SCAN_GLOBS + tuple(str(g) for g in extra or () if str(g).strip())
+
+
+def _qs1_names(text: str) -> list:
+    """The test files a regression clause names: `a, b` (files) or `a > t1; b > t2` (tests → their files)."""
+    out = []
+    for part in re.split(r"[;,]\s*", text.strip()):
+        name = re.split(r"\s+>\s+|::", part.strip(), maxsplit=1)[0].strip().strip("`")
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def safety_red_judgement(record: Optional[dict], repo: Optional[str] = None) -> tuple:
+    """[SAFETY-RED-PARK-1] (True, why) when a SAFETY-tier FAIL(product)'s own record shows the red is the route's —
+    a unit regression newly failing against the merge base, green on main there, no safety scan among the files —
+    so the brief parks; else (False, why not) and the queue stops as before. Pure; reads only the record."""
+    if not record or record.get("tampered"):
+        return False, "no readable verdict was recorded"
+    error = " ".join(str(record.get("error") or "").split())
+    if record.get("status") != "failed" or record.get("gate_outcome") != OUTCOME_PRODUCT:
+        return False, "the verdict is not FAIL(product)"
+    if KILLED_LEG.search(error):
+        return False, "a leg was killed (exit -<n>) — a machine fault, not a verdict"
+    if ALREADY_RED_SIGNAL in error:
+        return False, "the red is already on main"
+    if _QS1_REGRESSION not in error:
+        gate = error.split(" — ", 1)[1].split(":", 1)[0] if " — " in error else "?"
+        return False, (f"the {gate} gate's FAIL(product) is not a unit regression measured against the merge base — "
+                       f"route-caused not shown")
+    at = _QS1_REGRESSED_AT.search(error)
+    if not at:
+        return False, "the unit verdict names no merge base it regressed against — unreadable"
+    names = []
+    for rx in (_QS1_NEWLY, _QS1_STILL):
+        m = rx.search(error)
+        if m:
+            names += [n for n in _qs1_names(m.group(1)) if n not in names]
+    if not names:
+        return False, "the unit verdict names no newly-failing file or test — unreadable"
+    src = _QS1_SOURCE.search(error)
+    source = src.group(1) if src else None
+    already = _QS1_ALREADY.search(error)
+    if already:
+        red_there = already.group(1).strip()
+        if red_there != "none":
+            return False, f"red at merge-base {at.group(1)} too ({red_there}) — main is red, not only the route"
+        green = f"its already-red check at merge-base {at.group(1)}: red there too: none"
+    elif source in MERGE_BASE_SOURCES:
+        green = f"baseline {source} at merge-base {at.group(1)}"
+    else:
+        return False, (f"baseline {source or 'unnamed'} with no already-red check at merge-base {at.group(1)} — green "
+                       f"on main not shown")
+    scans = [n for n in names if any(prefire.path_matches(n, g) for g in safety_scan_globs(repo))]
+    if scans:
+        return False, f"a safety scan failed: {', '.join(scans)}"
+    return True, (f"route-caused: {', '.join(names)} newly failing against merge-base {at.group(1)}, green there "
+                  f"({green}); no safety scan among them")
+
+
+def safety_parked_files(parked: list) -> list:
+    """The SAFETY-tier briefs in the parked tray (parked_briefs())."""
+    return [p["file"] for p in parked or () if SAFETY_TIER.match(str(p.get("file") or ""))]
+
+
+def safety_parked_line(files: list) -> str:
+    """[SAFETY-RED-PARK-1] status line 1's lead segment while a SAFETY route sits parked; '' when none."""
+    if not files:
+        return ""
+    return (f"⚠ SAFETY route parked (QS-1): {', '.join(files)} — route-caused red, nothing merged, the queue keeps "
+            f"firing; the re-cut is Gemma's (RA-5), a third attempt George's (H-2)")
 
 
 # ── [RED-MAIN-LANE-1] (retro S7-CORE-77 P3; LESSONS L-752; George 2026-12-09 19:18 ET "Yes to P1–P5") ─────────────────
@@ -2590,6 +2718,7 @@ class QueueDaemon:
                 "depends_waiting": self.depends_waiting,   # [ORCH-DEPENDS-ON-1] D4
                 "depends_held": depends_held(),
                 "parked": parked_briefs(),                # [ORCH-QUEUE-PARK-RED-1]
+                "safety_parked": safety_parked_files(parked_briefs()),   # [SAFETY-RED-PARK-1] QS-1
                 "park_waiting": dict(self.park_waiting),
                 "started_at": self.started_at,
                 "current_batch": self.current_batch,
@@ -2926,8 +3055,9 @@ class QueueDaemon:
                 return f"shares {', '.join(shared[:4])}{' …' if len(shared) > 4 else ''} with parked {p.name}"
         return None
 
-    def _park(self, brief: Path, record: Optional[dict]) -> bool:
-        """(a): move a FAIL(product) brief to queue/held/parked/ with `<stem>.reason`. False when it would not move."""
+    def _park(self, brief: Path, record: Optional[dict], safety: Optional[str] = None) -> bool:
+        """(a): move a FAIL(product) brief to queue/held/parked/ with `<stem>.reason`. False when it would not move.
+        [SAFETY-RED-PARK-1] `safety`: the QS-1 judgement of a SAFETY-tier brief — its reason and line say so first."""
         tray = parked_dir()
         repo = _parse_batch_header(brief).get("repo")
         r = repo_route(repo) if repo else None
@@ -2936,6 +3066,12 @@ class QueueDaemon:
         reason = (f"PARKED after FAIL(product) — {error}. Route branch {branch} is kept. Briefs that neither depend on "
                   f"this one nor share its ALLOWED paths keep firing; those that do wait. Landing it is George's go "
                   f"(a re-fire or re-land); moving this brief out of queue/held/parked/ releases the waiters.")
+        if safety:                                 # [SAFETY-RED-PARK-1]
+            reason = (f"{SAFETY_PARKED_PREFIX} after a route-caused FAIL(product) — {safety}; {SAFETY_PARK_RULING}. "
+                      f"Gate: {error}. Route branch {branch} is kept. Briefs that neither depend on this one nor share "
+                      f"its ALLOWED paths keep firing; those that do wait. The re-cut of a red the route caused is "
+                      f"Gemma's (RA-5); a third attempt at its row is George's (H-2); moving this brief out of "
+                      f"queue/held/parked/ releases the waiters.")
         if not _safe_move(brief, tray / brief.name):
             return False
         try:
@@ -2944,7 +3080,7 @@ class QueueDaemon:
         except OSError as e:
             print(f"[QUEUE] could not write {brief.stem}.reason in {tray}: {e}")
         print(f"[QUEUE] 🅿 PARKED: {brief.name} — FAIL(product); {branch} kept → {tray}/ — independent work keeps "
-              f"firing (SD-2)")
+              f"firing (SD-2)" + (f" ⚠ {SAFETY_PARKED_PREFIX}: {safety}" if safety else ""))
         return True
 
     def _queue_recheck(self, src: Path, name: str) -> Optional[str]:
@@ -2996,15 +3132,29 @@ class QueueDaemon:
         if kind == RED_PREFIRE:
             return self._set_aside_prefire(brief, name, stop_all)
         if kind == RED_PRODUCT:
-            if SAFETY_TIER.match(name):            # SAFETY tier, 7 zeros (D-S7CORE54-74) — verifier M-1
-                _safe_move(brief, QUEUE_FAILED / name)
-                print(f"[QUEUE] ⛔ {name}: FAIL(product) on a SAFETY-tier brief — not parked; the queue stops")
-                return f"safety-red:{name}"
             record = route_record(name, entry.get("started_at"))
-            if not self._park(brief, record):
+            safety = None
+            if SAFETY_TIER.match(name):            # SAFETY tier, 7 zeros (D-S7CORE54-74) — verifier M-1
+                off = safety_park_off()            # [SAFETY-RED-PARK-1] QS-1
+                ok, why = (False, f"the QS-1 park is off ({off})") if off else safety_red_judgement(
+                    record, _parse_batch_header(brief).get("repo"))
+                entry["safety_park"] = why
+                if not ok:
+                    _safe_move(brief, QUEUE_FAILED / name)
+                    print(f"[QUEUE] ⛔ {name}: FAIL(product) on a SAFETY-tier brief — not parked; the queue stops")
+                    print(f"[QUEUE]    ↳ QS-1 not parked: {why} (SAFETY-RED-PARK-1)")
+                    return f"safety-red:{name}"
+                safety = why
+            if not self._park(brief, record, safety=safety):
                 _safe_move(brief, QUEUE_FAILED / name)
                 print(f"[QUEUE] {name} could not be parked — the queue stops (fail closed)")
                 return stop_all
+            if safety:                             # [SAFETY-RED-PARK-1] never silent: one record for Gemma's tick
+                said = owner_push(SAFETY_PARK_KIND, f"{name}: {SAFETY_PARKED_PREFIX} — {safety}. The queue keeps "
+                                  f"firing; the re-cut is Gemma's (RA-5), a third attempt George's (H-2). Kill "
+                                  f"switch: {SAFETY_PARK_ENV}=off or state/{SAFETY_PARK_OFF_FILE}",
+                                  key=f"{SAFETY_PARK_KIND}:{name}:{entry.get('started_at')}")
+                print(f"[QUEUE] 🔔 {said}")
             self.product_reds.append(name)
             if len(self.product_reds) >= 2:
                 print(f"[QUEUE] ⛔ two product reds in a row ({', '.join(self.product_reds[-2:])}) — the queue stops")
@@ -4554,7 +4704,8 @@ def main(argv: list) -> int:
         ovl_sum = overload_summary(overload_runs())   # [GATE-OVERLOAD-STATUS-1]
         ovl_seg = overload_line(ovl_sum)
         strand = stranded_record()                 # [LANE-STRANDED-LINE-1]
-        lead = " | ".join(s for s in (stranded_line(strand), queue_dry_line(st)) if s)   # [QUEUE-DRY-LINE-1]
+        lead = " | ".join(s for s in (safety_parked_line(safety_parked_files(parked)),   # [SAFETY-RED-PARK-1]
+                                      stranded_line(strand), queue_dry_line(st)) if s)   # [QUEUE-DRY-LINE-1]
         if not argv[1:]:
             print((f"{lead} | " if lead else "") + status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")

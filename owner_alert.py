@@ -49,13 +49,16 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "gate-new-kind": "Spectricom: a gate failed in a way the archive has not seen (Gemma's step)",
          "nightly-missed": "Spectricom: a nightly full gate window passed with no daemon running (Gemma's step)",
          "clock-step": "Spectricom: the wall clock stepped back (Gemma's step: a gate red then is environment)",
+         "safety-parked": "Spectricom: a SAFETY route was parked, the queue keeps firing (Gemma's re-cut)",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
 # [GATE-FAILURE-FINGERPRINT-1] HX-2: a new gate failure kind is Gemma's to read (rule #17), recorded, not toasted.
 # [NIGHTLY-MISSED-FLAG-1] a missed nightly window: the daemon catches it up itself; Gemma reads it, recorded, not toasted.
 # [DAEMON-CLOCK-STEP-WATCH-1] a wall-clock step back: evidence for Gemma's read of a red, recorded, not toasted.
-RECORD_ONLY_KINDS = frozenset({"gemma-step", "gate-new-kind", "nightly-missed", "clock-step"})
+# [SAFETY-RED-PARK-1] QS-1: a SAFETY route parked on a red it caused — the queue keeps firing, the re-cut is Gemma's
+# (RA-5); recorded for her tick, not toasted (status line 1 and qstat say it too).
+RECORD_ONLY_KINDS = frozenset({"gemma-step", "gate-new-kind", "nightly-missed", "clock-step", "safety-parked"})
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
 EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2
 TEXT_MAX = 2000

@@ -11,7 +11,7 @@ echo "=========================================="
 # Daemon — its own state, as it last wrote it to queue-state.json (ORCH-YORSIE-SAFETY-1 Y3). The fire
 # lock below is a ROUTE, not the daemon: a paused daemon holds none, and must never read as idle.
 python3 - "$ORCH" <<'PY'
-import json, os, sys
+import json, os, re, sys
 from pathlib import Path
 orch = Path(sys.argv[1])
 
@@ -60,6 +60,10 @@ for f in sorted(parked.glob("*.md")) if parked.is_dir() else []:
         why = (parked / f"{f.stem}.reason").read_text(errors="replace").strip()
     except OSError:
         why = "(no reason file)"
+    if re.match(r"0{7}(?!0)", f.name):   # SAFETY-RED-PARK-1 (QS-1): a SAFETY route parked, the queue keeps firing
+        print(f"⚠ SAFETY PARKED {f.name} | route-caused red, nothing merged, the queue keeps firing; re-cut is Gemma's "
+              f"(RA-5) | {why[:160]}")
+        continue
     print(f"🅿 PARKED {f.name} | waiting for George | {why[:160]}")
 if current.get("file"):
     print(f"▶️  RUNNING {current['file']} | since {current.get('started_at') or '-'}")
