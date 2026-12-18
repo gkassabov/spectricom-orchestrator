@@ -77,6 +77,14 @@ attempt; nothing minted). A base that cannot be told is the same BLOCKED; a pin_
 as before, said. A pin_leg that fails because a PIN-named file is absent from its tree ("No test files found" (vitest),
 "file or directory not found" (pytest), or the file missing under cwd) is BLOCKED(environment) too, not a red.
 FINISH_FRESH_TREE=off skips the base check, said.
+[FINISH-PREVIEW-INPUTS-1] S7-CORE-88 Lane OR (RA-3: only adds a check): PSV4D 12-18 — step 0 at 13:50 and 14:09 listed
+"INPUTS ❌ '~/_eos/s7core87/dry/psv4df' does not exist" as a line "for the legs and autofill to cover", the legs ran
+~70 min, and step 4 went red on it at 15:20 (no leg or autofill writes an INPUTS path in another session's folder; the
+re-cut lived in s7core88). Step 0 now judges each INPUTS "does not exist" line whose path is under `~/_eos/<session>/`
+for a session other than the route's own (the folder holding `briefs_dir`) as a text red, unless a spec leg / pin_leg
+/ run_leg names that session's folder (a leg could write there); when the same tail exists under the route's own
+session it says so. A missing path in the route's own session stays a leg line, as before. FINISH_PREVIEW_INPUTS=off
+keeps every INPUTS line a leg line, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -134,6 +142,31 @@ FRESH_VAR = "FINISH_FRESH_TREE"
 _ARCHIVE_SUBJECT = re.compile(r"^main ([0-9a-f]{7,40})$")
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _NO_TEST_FILES = re.compile(r"No test files found|file or directory not found|ERROR: not found:")
+# [FINISH-PREVIEW-INPUTS-1] an INPUTS path in another session's ~/_eos folder is a step-0 text red
+PREVIEW_INPUTS_VAR = "FINISH_PREVIEW_INPUTS"
+_INPUTS_MISSING = re.compile(r"^INPUTS ❌ — '([^']+)' \(line \d+\) does not exist")
+_EOS_PATH = re.compile(r"^(?:~|/home/[^/\s]+)/_eos/([^/\s]+)/(.*)$")
+
+
+def foreign_input(line: str, session_dir: str, leg_text: str = "", exists=os.path.exists) -> Optional[str]:
+    """[FINISH-PREVIEW-INPUTS-1] the step-0 red text for an INPUTS 'does not exist' line whose path lies in another
+    session's ~/_eos folder than `session_dir` (the folder holding briefs_dir); None when the line is not such a line,
+    names the route's own session, or a leg's text names that session's folder (a leg could write there)."""
+    m = _INPUTS_MISSING.match(line)
+    if not m:
+        return None
+    e = _EOS_PATH.match(m.group(1))
+    if not e:
+        return None
+    sess, tail = e.group(1), e.group(2)
+    own = os.path.basename(str(session_dir).rstrip("/"))
+    if sess == own or ("/_eos/%s/" % sess) in leg_text or ("~/_eos/%s/" % sess) in leg_text:
+        return None
+    hint = ""
+    if tail and exists(os.path.join(str(session_dir), tail)):
+        hint = "; cite ~/_eos/%s/%s (it exists)" % (own, tail)
+    return ("%s — session %s's folder, not this route's %s: no leg writes there%s"
+            % (line.replace(" (retro fix 6, L-404)", ""), sess, own, hint))
 
 
 def same_sha(a: str, b: str) -> bool:
@@ -586,6 +619,7 @@ class Finisher:
         if "=== " not in out:
             raise Red("0 preview", "prefire --draft gave no report (exit %d) — %s" % (rc, out.strip()[-200:]))
         text, legs = preview_split(out)
+        text, legs = self.preview_inputs(text, legs)                  # [FINISH-PREVIEW-INPUTS-1]
         if legs:
             self.say("· step 0 preview: the legs and autofill must cover %d line(s) — %s"
                      % (len(legs), class_counts(legs)))
@@ -600,6 +634,22 @@ class Finisher:
             raise Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
                       "legs run (full report %s)" % (len(text), class_counts(text), self.work / "preview.out"))
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
+
+    def preview_inputs(self, text: list, legs: list) -> tuple:
+        """[FINISH-PREVIEW-INPUTS-1] (text, legs) with each INPUTS line naming another session's missing path moved
+        from the leg lines to the text reds, annotated."""
+        if os.environ.get(PREVIEW_INPUTS_VAR, "").strip().lower() == "off":
+            if any(problem_class(l) == "INPUTS" for l in legs):
+                self.say("· step 0 preview: %s=off — INPUTS lines stay leg lines, said" % PREVIEW_INPUTS_VAR)
+            return text, legs
+        session = os.path.dirname(self.s["briefs_dir"].rstrip("/"))
+        leg_text = json.dumps([self.s.get("legs") or [], self.s.get("pin_leg") or {}, self.s.get("run_leg") or {}])
+        leg_text = leg_text + " " + leg_text.replace(os.path.expanduser("~"), "~")
+        keep, moved = [], []
+        for line in legs:
+            red = foreign_input(line, session, leg_text)
+            (moved if red else keep).append(red or line)
+        return text + moved, keep
 
     def drywhen_legs(self, step: str) -> None:
         """[FINISH-DRYWHEN-AUTOLEG-1] each due DRYWHEN run the DRY RUN block does not show yet, run by run_leg and
