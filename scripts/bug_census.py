@@ -76,6 +76,15 @@ read as status tables — the column had to be exactly "status", "now" or "state
 Measured on SCA_Bug_Registry v1-731 + SCP_Kanban v0-2458 (no git check): 261 IDs read differently — 198 no state line
 → closed, 41 routed → closed, 9 no state line → open, 9 no state line → routed, 4 open → closed (SCA-RFV-01, SCA-RFV-02,
 SCA-WND-38, SCA-290C-FOLLOWUPS); open 47 → 52, closed 761 → 1004, no state line 318 → 102.
+[BUG-CENSUS-GEORGE-WAIT-1] (S7-CORE-89 Lane OF; Lane OC2's hand check): an open state followed by a dash and "George"
+(`OPEN — George`, `OPEN — George (saved)`) or the words "needs George" waits on George, like "George's" — the
+registry writes the owner after the dash with no apostrophe (BUG-S7CORE9-GROQ-KEY-CLIENT-EXPOSED "Rotation is his",
+SCA-UIR-24); both had been listed buildable.
+[BUG-CENSUS-SUMMARY-LABEL-1] (S7-CORE-89 Lane OF; OCT2's replay named BUG-S6S33-CONDSEARCH-NO-RESULTS the P0 `next`): a
+bold label that names a count or a summary (`**Open bug count post-S6S36**: 3 P0 (<ID> + 2 carried) …`) gives no state
+— its first word "Open" describes the count, not the ID; the ID reads its state from its own lines, as any other.
+Measured on SCA_Bug_Registry v1-731 + SCP_Kanban v0-2465 (no git check): exactly 3 IDs move — the two above, buildable
+→ waiting, and BUG-S6S33-CONDSEARCH-NO-RESULTS buildable (P0) → no state line; buildable 21 → 18, waiting 18 → 20.
 """
 import argparse
 import json
@@ -137,8 +146,11 @@ _VERIFY = re.compile(r"\bFIX MERGED\b|(?<!not )\bfixed (?:in|by|at)\b|\bclose[sd
                      re.IGNORECASE)
 _WAITING = re.compile(r"\bGeorge's\b|\bDr\.? K\b|\bpending\b|\bwaits? (?:for|on)\b|\bwaiting (?:for|on)\b|"
                       r"→\s*\**\s*Roadmap\b|\bquestion for\b|\bowner step\b|\bdeferred to\b|\bheld (?:for|until)\b|\bon hold\b|\bblocked on\b|"
-                      r"\bpre-patient\b|→\s*after\b|\bby ruling\b|\bnot a product defect\b",
+                      r"\bpre-patient\b|→\s*after\b|\bby ruling\b|\bnot a product defect\b|"
+                      r"\bneeds George\b(?!')|\b(?:OPEN|NEW|REOPENED)\s*[—–:-]+\s*George\b(?!')",  # GEORGE-WAIT-1
                       re.IGNORECASE)
+# [BUG-CENSUS-SUMMARY-LABEL-1] a bold label that names a count or a summary ("Open bug count post-S6S36") is no state
+_SUMMARY_LABEL = re.compile(r"\b(?:counts?|totals?|tally|metrics?|summary)\b", re.IGNORECASE)
 _KROW = re.compile(r"^\| (\d{3,5}) \|")
 # [BUG-CENSUS-CLOSED-READS-1]
 _WAS = re.compile(r"\bwas:", re.IGNORECASE)
@@ -164,6 +176,8 @@ def _label_state(text: str) -> Optional[str]:
     a = re.findall(r"→\s*\**\s*(%s)\b" % _WORDS, text)     # "**Lane R2 checked …, no defect → CLOSED (…):**"
     if a:
         return a[-1]
+    if _SUMMARY_LABEL.search(text):                          # [BUG-CENSUS-SUMMARY-LABEL-1] a count, not a state
+        return None
     s = re.sub(r"^[\W_]+", "", text).strip().lower()
     if re.match(r"(?:routed|queued)\b", s):
         return "ROUTED"

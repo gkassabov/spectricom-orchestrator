@@ -85,6 +85,19 @@ for a session other than the route's own (the folder holding `briefs_dir`) as a 
 / run_leg names that session's folder (a leg could write there); when the same tail exists under the route's own
 session it says so. A missing path in the route's own session stays a leg line, as before. FINISH_PREVIEW_INPUTS=off
 keeps every INPUTS line a leg line, said.
+[FINISH-RECUT-1] S7-CORE-89 Lane OF (RA-3: no check skipped — pin_leg still never runs on a stale tree): FLK1 stopped
+three times at step 3 "stale tree" on 12-19 (02:00, 05:31 dry, 05:58) because another route merged while its legs
+waited; each time a lane re-cut the archive copy by hand (lane-FX/recut-flk1.sh) and re-ran. Now, when pin_leg's tree
+is stale and it is an archive copy (`main <sha>` commit subject) on disk under a `~/_eos/` folder, with no own
+node_modules (a lane_deps.py tree is never re-cut), the finisher re-cuts it itself: the files live main changed since
+the tree's base (`git log --format= --name-only <base>..<main>`) must share none with the patch (or a base patch) — else
+BLOCKED as before, "the legs ran on other code"; RECUT then archives live main into `<tree>.recut-<sha8>`, commits it
+`main <sha>`, carries the old tree's links (node_modules, .env — never their contents), applies the base patches and the
+patch verbatim (`git apply`; a failure is BLOCKED), keeps the old tree at `<tree>.stale-<base8>` and moves the new one
+into place; its base is read again and must be live main. pin_leg then runs the new PIN hits AND every `ran` test file
+main changed since the base (the legs' inputs that moved); every spec leg not re-run is named on one line with the base
+its log ran at — never silently. A patch that no longer applies at live main stays the step-3 red it was.
+FINISH_RECUT=off keeps the BLOCKED stop, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -147,6 +160,37 @@ _NO_TEST_FILES = re.compile(r"No test files found|file or directory not found|ER
 PREVIEW_INPUTS_VAR = "FINISH_PREVIEW_INPUTS"
 _INPUTS_MISSING = re.compile(r"^INPUTS ❌ — '([^']+)' \(line \d+\) does not exist")
 _EOS_PATH = re.compile(r"^(?:~|/home/[^/\s]+)/_eos/([^/\s]+)/(.*)$")
+# [FINISH-RECUT-1] a stale archive-copy tree is re-cut at live main by the finisher itself
+RECUT_VAR = "FINISH_RECUT"
+RECUT = r'''set -e
+D=$1; R=$2; S=$3; OLD=$4; shift 4
+N="$D.recut-${S:0:8}"
+rm -rf "$N"; mkdir -p "$N"
+git -C "$R" archive "$S" | tar -x -C "$N"
+cd "$N"; git init -q; git add -A
+git -c user.email=finish@local -c user.name=finish_route commit -q -m "main $S"
+git branch -M main
+(cd "$D" && find . -maxdepth 2 -type l -print) | while IFS= read -r l; do
+  [ -e "$N/$l" ] || [ -L "$N/$l" ] || { mkdir -p "$N/$(dirname "$l")"; ln -s "$(readlink "$D/$l")" "$N/$l"; }
+done
+echo "$S" > .sha
+for p in "$@"; do git apply "$p"; done
+cd /
+T="$OLD"; [ -e "$T" ] && T="$T.$$"
+mv "$D" "$T"; mv "$N" "$D"
+echo "re-cut $D at $S; old tree kept at $T"
+'''
+
+
+def own_node_modules(tree) -> list:
+    """[FINISH-RECUT-1] node_modules folders in `tree` (top or server/) that are real folders, not links — a
+    lane_deps.py tree with its own installed packages, which a re-cut cannot carry."""
+    out = []
+    for rel in ("node_modules", os.path.join("server", "node_modules")):
+        p = os.path.join(str(tree), rel)
+        if os.path.isdir(p) and not os.path.islink(p):
+            out.append(rel)
+    return out
 
 
 def foreign_input(line: str, session_dir: str, leg_text: str = "", exists=os.path.exists) -> Optional[str]:
@@ -791,10 +835,96 @@ class Finisher:
                           "the spec `base`) and re-run; the PIN hit(s) %s were not run; not a product attempt, nothing "
                           "minted" % (how, ref, self.main_sha[:8], hits))
         if not same_sha(base, self.main_sha):
+            if self.recut(leg, repo, ref, base, how, review):                  # [FINISH-RECUT-1]
+                return
             raise Blocked("3 pin", "stale tree: base %s ≠ %s %s — re-cut %s at live %s (patch unchanged) and re-run; "
                           "the PIN hit(s) %s were not run there (%s); not a product attempt, nothing minted"
                           % (base[:8], ref, self.main_sha[:8], cwd or "the tree", ref, hits, how))
         self.say("· step 3 pin: pin_leg's tree %s is at live %s %s (%s)" % (cwd or "-", ref, self.main_sha[:8], how))
+
+    def recut_refusal(self, cwd, how: str) -> Optional[str]:
+        """[FINISH-RECUT-1] why pin_leg's stale tree is not re-cut by the finisher; None when it may be."""
+        if not cwd:
+            return "pin_leg names no cwd"
+        if how != "tree commit 'main <sha>'":
+            return "%s is not an archive copy (its base was read from the %s) — only a tree whose commit reads " \
+                   "'main <sha>' is re-cut" % (cwd, how)
+        if not self.env.exists(str(cwd)):
+            return "%s is not on disk" % cwd
+        real = os.path.realpath(os.path.expanduser(str(cwd)))
+        if "/_eos/" not in real + "/":
+            return "%s is not under a ~/_eos/ folder — only a lane's own tree is re-cut" % cwd
+        deps = self.s.get("deps_tree")
+        own = own_node_modules(real)
+        if own or (deps and os.path.realpath(deps) == real):
+            return "%s has its own %s (a lane_deps.py tree, FINISH-DEPS-1) — re-build it with lane_deps.py" \
+                   % (cwd, ", ".join(own) or "node_modules")
+        return None
+
+    def recut(self, leg: dict, repo: Path, ref: str, base: str, how: str, review: list) -> bool:
+        """[FINISH-RECUT-1] re-cut pin_leg's stale archive-copy tree at live main with the patch applied verbatim, and
+        add to `review` every `ran` test file main changed since the tree's base; False (said) when it may not."""
+        cwd = str(leg.get("cwd") or "").rstrip("/")
+        if os.environ.get(RECUT_VAR, "").strip().lower() == "off":
+            self.say("· step 3 pin: %s=off — the stale tree is not re-cut, said" % RECUT_VAR)
+            return False
+        why = self.recut_refusal(cwd, how)
+        if why:
+            self.say("· step 3 pin: not re-cut — %s" % why)
+            return False
+        rc, out = self.env.run("git", ["git", "-C", str(repo), "log", "--format=", "--name-only",
+                                       "%s..%s" % (base, self.main_sha)])
+        if rc != 0:
+            self.say("· step 3 pin: not re-cut — cannot read what %s changed since %s (git log exit %d)"
+                     % (ref, base[:8], rc))
+            return False
+        moved = sorted({l.strip() for l in out.splitlines() if l.strip()})
+        mine = set(patch_paths(self.s["patch"]))
+        for p in self.s["base_patches"]:
+            mine |= set(patch_paths(p))
+        both = sorted(mine & set(moved))
+        if both:
+            self.say("· step 3 pin: not re-cut — %s changed %d file(s) since %s that the patch changes too (%s): the "
+                     "legs ran on other code; re-cut and run the legs" % (ref, len(both), base[:8], ", ".join(both[:6])))
+            return False
+        stale = "%s.stale-%s" % (cwd, base[:8])
+        rc, out = self.env.run("recut", ["bash", "-c", RECUT, "recut", cwd, str(repo), self.main_sha, stale,
+                                         *self.s["base_patches"], self.s["patch"]],
+                               timeout=1800, log=self.work / "legs" / "recut.log")
+        hits = ", ".join(review[:6])
+        if rc != 0:
+            raise Blocked("3 pin", "stale tree: base %s ≠ %s %s — the finisher's re-cut of %s at live %s failed (exit "
+                          "%d: %s; log %s) — re-cut it by hand and re-run; the PIN hit(s) %s were not run; not a "
+                          "product attempt, nothing minted" % (base[:8], ref, self.main_sha[:8], cwd, ref, rc,
+                                                               (out.strip().splitlines() or [""])[-1][:160],
+                                                               self.work / "legs" / "recut.log", hits))
+        now, how2 = self.tree_base(cwd, repo)
+        if not same_sha(now, self.main_sha):
+            raise Blocked("3 pin", "stale tree: the re-cut %s reads base %s (%s), not live %s %s; the PIN hit(s) %s "
+                          "were not run; not a product attempt, nothing minted"
+                          % (cwd, now[:8] or "?", how2, ref, self.main_sha[:8], hits))
+        try:
+            ran = set(self.ran.read_text(encoding="utf-8").split())
+        except OSError:
+            ran = set()
+        again = [f for f in moved if f in ran and _TEST_FILE.search(f) and f not in review]
+        review.extend(again)
+        last = (out.strip().splitlines() or [""])[-1]
+        kept = last.split("old tree kept at ", 1)[1] if "old tree kept at " in last else stale
+        self.say("· step 3 pin: re-cut %s at live %s %s (was %s; patch%s applied verbatim; old tree kept at %s; %s "
+                 "changed %d file(s) since, none the patch changes)"
+                 % (cwd, ref, self.main_sha[:8], base[:8], " + %d base patch(es)" % len(self.s["base_patches"])
+                    if self.s["base_patches"] else "", kept, ref, len(moved)))
+        fresh = review[:len(review) - len(again)]
+        self.say("· step 3 pin: pin_leg runs %d new PIN hit(s) (%s) + %d `ran` test file(s) %s changed since %s%s"
+                 % (len(fresh), ", ".join(fresh[:6]), len(again), ref, base[:8],
+                    (": " + ", ".join(again[:6])) if again else ""))
+        names = [l["name"] for l in self.s.get("legs") or []]
+        if names:
+            self.say("· step 3 pin: legs not re-run — their logs stand from base %s (main changed none of the "
+                     "patch's files; a leg's own tree other than %s is not re-cut): %s"
+                     % (base[:8], cwd, ", ".join(names)))
+        return True
 
     def absent_pin_files(self, leg: dict, ref: str, review: list, rc: int, out: str, log: Path) -> None:
         """[FINISH-FRESH-TREE-1] a pin_leg red because a PIN-named file is absent from its tree is BLOCKED, not FAIL."""
