@@ -414,6 +414,22 @@ repos:
       when: ["src/lib/release/member-access-policy.ts", "scripts/ensure-member-access-policy.ts",
              "scripts/dev-setup/seed-policy-canary.ts", "*member-access-policy*", "*member*policy*.json"]
       markers: ["member-sit-views", "Spectricom Member"]
+    # MEMBER-SIT-SWEEP-ON-1 (S7-CORE-88 Lane OR3, route 00000or3b; the code is MEMBER-SIT-SWEEP-GATE-1, (g) in
+    # _sit_related_files; rule #21 "policy-changing routes sweep every member-token SIT + src/lib/release, never capped"):
+    # a route touching the member READ path runs every member-token SIT (its SIT set grows 0 -> ~116 files, ~15 min;
+    # enabled on George's go past SELECTION-REPLAY — the route brief's George go line).
+    # MFT1 fc587e30 (server/fhir-proxy.ts, src/lib/fhir/member-free-text.ts) and C31G a9c7c0c4 (member-free-text.ts,
+    # src/lib/release/release-wait-queue.ts) gated "no SIT file relates" and member-vitals-read-1 went red in the 12-18
+    # nightly. `when`: the read proxy, its allowlists, the member guards / projections in server/, the read-map and
+    # release-map docs the generated maps come from and their generators, src/lib/release, the src/lib/fhir member
+    # filters; `from`: a changed non-test file the read proxy imports directly (read from the branch each route);
+    # `markers`: (f)'s two plus a member probe built from buildMemberAccessPolicy. ORCH_MEMBER_READ_LINKS=off turns it off.
+    sit_member_read_links:
+      when: ["server/fhir-proxy.ts", "server/allowlist*.ts", "server/member-*.ts", "src/lib/release/**",
+             "src/lib/fhir/member-*.ts", "docs/portal-read-map.md", "docs/portal-release-map.md",
+             "scripts/gen-member-allowlist.ts", "scripts/gen-member-release-map.ts"]
+      from: ["server/fhir-proxy.ts"]
+      markers: ["member-sit-views", "Spectricom Member", "buildMemberAccessPolicy"]
     # PREFIRE-MEMBER-POLICY-SIT-SWEEP-1 (L-847; George 2026-12-16 21:41 ET "agree with all recs"; RA-3): a patch changing
     # the member policy source (these globs, or a non-test file holding `symbol` at main) shows in its DRY RUN a
     # source-mode run (`mode`) naming every test file under `roots` that holds `symbol`. MPR1 eda5ce96 changed
