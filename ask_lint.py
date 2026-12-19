@@ -35,6 +35,19 @@ owner_alert.py) must quote that READY line for each such script; an ask that say
 must quote one. Each one without is refused (OWNER); a `NOT READY …` line is no quote. OWNER_READY=off skips it (the
 same switch as owner_ready.py's check). A `Rec:` whose text holds a TODO-REASON stub (brief_autofill --stubs) is a rec
 with no reason.
+
+[ASK-LINT-PLAIN-1] S7-CORE-89 Lane OC (L-809, boot card v0-26 §1 "no internal ID without a plain description"; weekly
+retro 12-11 → 12-18 STATUS-TRUTH remainder; RA-3: a report-only check). REPORT-ONLY — never refused: it is not in
+problems(), so prefire and brief_problems never see it; the CLI prints its lines and its count and keeps its exit.
+The definition, for every ask (as above):
+  · an internal ID is a token holding a digit that is either upper-case and hyphenated (TEN-8, K-88-1,
+    SCA-T2A-HOME-GAPS-LEGIBLE-1, BUG-S7CORE8-HRT-GU-ORACLE), or 2-6 letters then 1-3 digits (mt2, BRT1, OR3b, psv5c),
+    or `Kanban NNNN` / `row NNNN`; not judged: decision / lesson / session cites (D-S7CORE…, L-NNN, S7-CORE-N, DR-…,
+    SB-N) and common technical words (sha256, utf8, i18n, …);
+  · it is described when, beside it, two plain words (lower-case, 3+ letters) follow `(`, `—`, `–`, `:`, `=` or ` - `
+    right after it (before the next ID, a `)` or the sentence end), or stand right before `(<ID>`; an ID described once
+    in the ask is described everywhere in it;
+  · each ask with an undescribed ID gets one `PLAIN ⚠` line naming them. ASK_LINT_PLAIN=off skips it.
 """
 
 import os
@@ -226,6 +239,98 @@ def brief_problems(filepath) -> list[str]:
     return problems(text, Path(filepath).name)
 
 
+PLAIN_OFF_VAR = "ASK_LINT_PLAIN"
+PLAIN_RULE = ("ASK-LINT-PLAIN-1 (L-809, boot card §1: no internal ID without a plain description; report-only)")
+_PLAIN_ID = re.compile(r"(?<![\w./#@-])(?:[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+|[A-Za-z]{2,6}\d{1,3}[a-z]{0,2}|"
+                       r"(?:Kanban|rows?)\s+\d{3,5}[a-z]?)(?![\w-])")
+_PLAIN_CITE = re.compile(r"^(?:D-S7CORE\d+-\d+|L-\d{3,4}|S7-CORE-\d+|DR-[\d-]+|SB-?\d+)$")
+_PLAIN_COMMON = frozenset(("sha1", "sha256", "md5", "utf8", "ipv4", "ipv6", "http2", "oauth2", "py3", "k8s", "i18n",
+                           "a11y", "wcag21", "wcag22", "x86", "mp3", "mp4", "h264", "es2022", "es2020", "base64",
+                           "utf16", "win32", "x64", "arm64", "python3", "r4", "hl7", "icd-10", "icd-9", "icd-10-cm",
+                           "fhir-r4", "utf-8", "iso-8601", "phq-9", "gad-7", "c-ssrs", "a1c", "covid-19", "sars-cov-2",
+                           "hba1c", "b12", "co2", "o2", "spo2", "vo2", "d3", "t3", "t4", "k2", "cd4", "fev1"))
+_PLAIN_WORD = re.compile(r"\b[A-Za-z][a-z'’]{2,}(?:-[a-z]+)*\b")
+_PLAIN_AFTER = re.compile(r"^[`*_)\]]*(?:['’]s\s+|\s*(?:\(|—|–|:|=|\s-\s))")
+_PLAIN_STOP = re.compile(r"[)]|[.;](?:\s|$)")
+_PLAIN_JOIN = re.compile(r"^(?:[\s,/·&+*`_]|\band\b)*$")
+
+
+def plain_off(env=None) -> bool:
+    return "".join(str((os.environ if env is None else env).get(PLAIN_OFF_VAR, "")).split()).lower() == "off"
+
+
+def _is_plain_id(tok: str) -> bool:
+    if _PLAIN_CITE.match(tok) or tok.lower() in _PLAIN_COMMON:
+        return False
+    return bool(re.search(r"\d", tok))
+
+
+def _plain_after(item: str, e: int) -> bool:
+    """Two plain words right after the ID, behind `'s`, `(`, `—`, `–`, `:`, `=` or ` - `, before the next ID, a `)`
+    or the sentence end."""
+    m = _PLAIN_AFTER.match(item[e:])
+    if not m:
+        return False
+    rest = item[e + m.end():e + m.end() + 160]
+    nxt = _PLAIN_ID.search(rest)
+    stop = _PLAIN_STOP.search(rest)
+    cut = min([x.start() for x in (nxt, stop) if x] + [len(rest)])
+    return len(_PLAIN_WORD.findall(rest[:cut])) >= 2
+
+
+def _plain_before(item: str, s: int) -> bool:
+    """Two plain words among the four words right before `(<ID>`."""
+    before = item[:s].rstrip(" `*_")
+    if not before.endswith("("):
+        return False
+    words = re.findall(r"\S+", before[:-1])[-4:]
+    return sum(1 for w in words if _PLAIN_WORD.fullmatch(w.strip(",.;:*`_\"'"))) >= 2
+
+
+def plain_missing(item: str) -> list:
+    """[ID] for each internal ID in the ask with no plain description beside it anywhere in the ask. IDs joined only by
+    `,` `/` `·` `&` `+` `and` or markup are one group (`VL-8, PP-R-79 (…)`, `row 687 HARDSTOP-CLONE-PATHS-1 (…)`): the
+    group is described when its first ID has a description before it or any of its IDs one after it. An ID described
+    once is described everywhere in the ask. Text in backticks is read too — "mt2" in backticks is still a bare label."""
+    ms = [m for m in _PLAIN_ID.finditer(item) if _is_plain_id(m.group(0))]
+    groups, cur = [], []
+    for m in ms:
+        if cur and _PLAIN_JOIN.match(item[cur[-1].end():m.start()]):
+            cur.append(m)
+        else:
+            if cur:
+                groups.append(cur)
+            cur = [m]
+    if cur:
+        groups.append(cur)
+    seen = set()
+    for g in groups:
+        if _plain_before(item, g[0].start()) or any(_plain_after(item, m.end()) for m in g):
+            seen.update(m.group(0) for m in g)
+    bare = []
+    for m in ms:
+        tok = m.group(0)
+        if tok not in seen and tok not in bare:
+            bare.append(tok)
+    return bare
+
+
+def plain_problems(text: str, name: str = "") -> list:
+    """[ASK-LINT-PLAIN-1] report-only lines (never refused, never in problems()): one per ask holding an internal ID
+    with no plain description beside it."""
+    if plain_off():
+        return []
+    out = []
+    for n, item in asks(text):
+        miss = plain_missing(item)
+        if miss:
+            out.append("PLAIN ⚠ ASK-LINT-PLAIN — %s:%d an ask names %s with no plain description beside it: \"%s\" — "
+                       "write what each is in plain words beside it, e.g. `<ID> (<what it is>)` (%s; ASK_LINT_PLAIN=off "
+                       "skips it)" % (name or "<text>", n, ", ".join(miss[:6]) + (" …" if len(miss) > 6 else ""),
+                                      item[:100], PLAIN_RULE))
+    return out
+
+
 def main(argv: Optional[list] = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if not args:
@@ -243,13 +348,16 @@ def main(argv: Optional[list] = None) -> int:
             code = EXIT_UNREADABLE
             continue
         found, bad = asks(text), problems(text, f)
-        for line in bad:
+        plain = plain_problems(text, f)                                  # [ASK-LINT-PLAIN-1] report-only
+        for line in bad + plain:
             print(line)
         pool = sum(1 for b in bad if b.startswith("POOL "))
         owner = sum(1 for b in bad if b.startswith("OWNER "))             # [ASK-OWNER-READY-1]
-        print("%s %s — %d ask(s), %d without a rec%s%s" % ("❌" if bad else "✅", f, len(found), len(bad) - pool - owner,
-                                                             ", %d pool line(s)" % pool if pool else "",
-                                                             ", %d owner line(s)" % owner if owner else ""))
+        print("%s %s — %d ask(s), %d without a rec%s%s%s" % ("❌" if bad else "✅", f, len(found), len(bad) - pool - owner,
+                                                               ", %d pool line(s)" % pool if pool else "",
+                                                               ", %d owner line(s)" % owner if owner else "",
+                                                               ", %d plain-name warning(s) (report-only)" % len(plain)
+                                                               if plain else ""))
         if bad and code == EXIT_OK:
             code = EXIT_REFUSED
     return code

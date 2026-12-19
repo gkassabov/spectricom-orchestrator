@@ -11,7 +11,8 @@ one reader, so it can be cached the way `kanban_census.py --cache` is.
 
 How a row's state is read (the registry is append-only; new blocks go under its first two lines, so the TOPMOST line
 that gives an ID a state is its current state — the rule bug_registry_write.close_edit already reads):
-  - an ID is `SCA-…-<n>` / `BUG-…-<n|Ynn>` as bug_registry_write's ID pattern spells it;
+  - an ID is `SCA-…` / `BUG-…` with at least two hyphenated upper-case parts after the prefix, a trailing number
+    or not (`SCA-T2-24-70`, `BUG-S7CORE8-HRT-GU-ORACLE`) [BUG-CENSUS-NO-NUMBER-1];
   - on a line, an ID's own text runs to the next ID; the LAST `→ <STATE>` in it is the state (`→ OPEN → ROUTED` is
     ROUTED; `→ OPEN → fix in flight` is ROUTED; `→ OPEN → to route …` stays OPEN); with no arrow, a short run that is
     only a list separator takes the next ID's state (`NEW A (P4) · NEW B (P4) → OPEN → ROUTED`), else a state word
@@ -59,6 +60,10 @@ design, as waiting on Dr K, and SCA-FLAKY-SIG-DOSE-TRUTH-1, whose file HB-9 `758
   - an open SCA-FLAKY-… row whose own text names its test file (`…/x.test.tsx`) is "fix landed — re-check and close"
     when a commit on a configured repo's merge target changed that file after the day of the block that wrote the row
     (its `## v1-N — … (YYYY-MM-DD …` head); the words name the commit. --no-git-check skips it (no git read).
+[BUG-CENSUS-NO-NUMBER-1] (S7-CORE-89 Lane OC; L-883 — HRTO1's `## Bug rows:` named BUG-S7CORE8-HRT-GU-ORACLE, an ID
+with no trailing number; BRT1 OPEN ITEMS 2): the ID pattern no longer needs a trailing number. Measured on
+SCA_Bug_Registry v1-730: 1,122 IDs read before, 1,251 after (129 gained — 60 BUG-…, 69 SCA-…; none lost), open 41 → 48.
+A newly read ID also ends the text of the ID before it on the same line, so that ID reads its own words only.
 """
 import argparse
 import json
@@ -87,7 +92,7 @@ CLASS_OF = {"NEW": "open", "OPEN": "open", "ROUTED": "routed", "QUEUED": "routed
             "DUPLICATE": "closed", "REJECTED": "closed", "RESOLVED": "closed", "RETIRED": "closed",
             "WITHDRAWN": "closed", "REOPENED": "open"}  # [BUG-CENSUS-STATUS-1] "→ WITHDRAWN as a new row"
 CLASSES = ("open", "routed", "held", "closed", "none")
-_ID = re.compile(r"(?<![A-Za-z0-9-])(?:SCA|BUG)-[A-Z0-9]+(?:-[A-Z0-9]+)*-(?:\d+|Y\d+|R\d+)(?![A-Za-z0-9-])")
+_ID = re.compile(r"(?<![A-Za-z0-9-])(?:SCA|BUG)-[A-Z0-9]+(?:-[A-Z0-9]+)+(?![A-Za-z0-9-])")  # [BUG-CENSUS-NO-NUMBER-1]
 _WORDS = "|".join(CLASS_OF)
 # a state word after an arrow, not the first word of a longer upper-case phrase ("→ NEW FAILURES" is not a state);
 # an arrow to a route, a Kanban row or a bare row number, or "fix in flight", is ROUTED
