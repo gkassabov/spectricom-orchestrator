@@ -5205,8 +5205,77 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
         failures += a0check_problems(filepath)                          # A0CHECK [BRIEF-SELF-CONSISTENCY-1]
         failures += smoke_problems(filepath)                            # SMOKE [PREFIRE-SCRIPT-SMOKE-1]
         failures += p2scope_problems(filepath)                          # P2SCOPE [BRIEF-P2-SCOPE-1]
+        failures += bug_rows_problems(filepath)                         # BUGROWS [BUG-ROWS-PREFIRE-1] at enqueue only
 
     return failures
+
+
+# ── [BUG-ROWS-PREFIRE-1] a brief's `## Bug rows:` line names rows the daemon's auto-close can close ──────────────────────
+# S7-CORE-89 Lane L (L-883; RA-3: only adds a refusal). HRTO1's line `## Bug rows: BUG-S7CORE8-HRT-GU-ORACLE (P2;
+# AI-USER-001 only since 19ba8ed4)` was enqueued clean; at its merge the daemon closed `AI-USER-001` and left the real row
+# (SCA_Bug_Registry v1-729, closed by hand in v1-730). Of the daemon's 51 auto-closes to v1-730, four named no row
+# (AI-USER-001, TEN-1, E-2, CD-12). At enqueue (and `--draft`, so finish_route step 0 / 4) the line is read by the
+# daemon's own reader (scripts/bug_registry_write.ids_in — the line's own list, `(…)` notes dropped) and each ID is judged
+# against the newest SCA_Bug_Registry_v1-N in the Kanban dir with the daemon's own judge (row_head): an ID not in it, or
+# named there only inside other rows, is refused; a line whose own list holds words but no ID is refused (write the IDs,
+# or `none (<why>)`). Not judged: no such line, a `none …` line, a brief whose `#!queue repo=` is not clinical-mp or
+# orchestrator (the daemon closes SCA rows only), no readable registry. PREFIRE_BUG_ROWS=off skips it.
+BUGROWS_ENV = "PREFIRE_BUG_ROWS"
+BUGROWS_REPOS = ("clinical-mp", "orchestrator")
+_BUGROWS_TAIL = " (BUG-ROWS-PREFIRE-1, L-883)"
+
+
+def _bug_writer():
+    """scripts/bug_registry_write.py — the daemon's reader and judge, imported from this file's scripts folder."""
+    import sys
+    here = str(Path(__file__).resolve().parent / "scripts")
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import bug_registry_write
+    return bug_registry_write
+
+
+def bug_rows_problems_in(text: Optional[str], lines: list, name: str) -> list[str]:
+    """BUGROWS lines for a `## Bug rows:` text against a registry's lines (`name` for the words); [] when clean."""
+    if text is None:
+        return []
+    brw = _bug_writer()
+    ids = brw.ids_in(text)
+    if not ids:
+        if brw.own_list(text).strip(" \t`*_:;,.·—–-"):
+            return ["BUGROWS ❌ the `## Bug rows:` line names no Bug Registry ID outside its (…) notes: '%s' — write the "
+                    "row IDs, comma-separated, or `none (<why>)`%s" % (text.strip()[:80], _BUGROWS_TAIL)]
+        return []
+    out = []
+    for i in ids:
+        if not brw._mentions(lines, i):
+            out.append("BUGROWS ❌ '%s' is not in %s — the daemon's auto-close would leave it: name the row's own ID, or "
+                       "put the word in a (…) note%s" % (i, name, _BUGROWS_TAIL))
+        elif not brw.row_head(lines, i):
+            out.append("BUGROWS ❌ '%s' is named only inside other rows of %s, never a row of its own — the daemon's "
+                       "auto-close would close a word, not a row: name the row's own ID, or put it in a (…) note%s"
+                       % (i, name, _BUGROWS_TAIL))
+    return out
+
+
+def bug_rows_problems(filepath: Path) -> list[str]:
+    """[BUG-ROWS-PREFIRE-1] at enqueue (and --draft): the `## Bug rows:` line against the newest SCA Bug Registry."""
+    if os.environ.get(BUGROWS_ENV, "").strip().lower() == "off":
+        return []
+    try:
+        if queue_header(filepath).get("repo") not in BUGROWS_REPOS:
+            return []
+        brw = _bug_writer()
+        text = brw.bug_line(filepath)
+        if text is None:
+            return []
+        found = brw.newest(kanban_dir())
+        if not found:
+            return []
+        lines = found[1].read_text(encoding="utf-8", errors="replace").split("\n")
+    except Exception:   # an unreadable registry or brief is not judged here (A1 / HDR say what is unreadable)
+        return []
+    return bug_rows_problems_in(text, lines, found[1].name)
 
 
 # ── [BRIEF-SELF-CONSISTENCY-1] a brief's counts and A0 anchors are read from the source, never typed ─────────────────────

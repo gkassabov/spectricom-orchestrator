@@ -123,7 +123,8 @@ STAGES_VAR = "FINISH_STAGES"
 PREVIEW_VAR = "FINISH_PREVIEW"               # [FINISH-PREVIEW-1] =off skips step 0, said
 # [FINISH-PREVIEW-1] prefire classes judged on the brief's own words — no leg or autofill can change them
 PREVIEW_TEXT = ("A2", "A8", "A9", "A10", "A11", "HDR", "OPX-1", "OPX-2", "OPX-3", "ASK", "MED", "SMOKE", "P2SCOPE",
-                "SELFCOUNT", "A0CHECK", "T1WATCH", "STEMCLASS", "TESTGUARD", "STUB", "OWNER")
+                "SELFCOUNT", "A0CHECK", "T1WATCH", "STEMCLASS", "TESTGUARD", "STUB", "OWNER",
+                "BUGROWS")                   # [BUG-ROWS-PREFIRE-1] the brief's own `## Bug rows:` line
 # [FINISH-STUB-HINT-1] S7-CORE-87 (DR-2026-12-17-1 (b)): a step-0 red on these classes names the stub writer
 STUB_CLASSES = ("OPX-1", "ASK", "SMOKE")
 _CLASS = re.compile(r"^\W*([A-Z][A-Z0-9#-]*)")

@@ -20,6 +20,20 @@ registry's close-out blocks go); no other line changes:
 A row not in the registry, or whose newest mention already says → FIXED / → CLOSED, is said and left; none closable ⇒
 nothing written. ORCH_BUG_AUTO_CLOSE=off (the daemon's switch) writes nothing.
 
+[BUG-ROWS-OWN-LIST-1] S7-CORE-89 Lane L (L-883; RA-3 for the checks, a reader defect fix for the list): HRTO1's line
+`## Bug rows: BUG-S7CORE8-HRT-GU-ORACLE (P2; AI-USER-001 only since 19ba8ed4)` closed `AI-USER-001` (a scenario name in
+the parenthesis) and missed the real row (no trailing number) — SCA_Bug_Registry v1-729. Of the daemon's 51 auto-closes
+to v1-730, four named a token from a parenthesis or a `none (…)` note (AI-USER-001, TEN-1, E-2, CD-12). bug_ids now reads
+the line's own list only: every `(…)` span is commentary and dropped first; a list that starts with `none` names no row;
+an ID is an upper-case token with at least one hyphen (`SCA-X-1`, `BUG-S7CORE8-HRT-GU-ORACLE`), a trailing number no
+longer required.
+[BUG-ROW-HEAD-ONLY-1] (L-883): close_edit closes only an ID the registry carries as a row of its own — on some line
+(i) it comes first (`- **<ID> → …`, `| <ID> |`, `| **NEW — `<ID>`** |`; only markup and the words NEW / WIDEN / CLOSED /
+FIXED / REOPENED / RECONFIRMED / ref / NOTE before it), or (ii) a state word stands right before it (`· NEW <ID>`,
+`- **NEW (P3):** <ID>`), or (iii) its own severity follows it (`Same family: <ID> (P3 — …`). An ID the registry only
+mentions inside other rows is said ("named only inside other rows — left") and never closed. row_head(lines, bug) is
+the one judge (prefire's BUGROWS check reads it too).
+
   python3 scripts/bug_registry_write.py close --bug ID [--bug ID …] --sha SHA --route STEM --by "<who>" [--row N …]
   common: [--kanban-dir D] [--config config/repos.yaml] [--lock-wait S]
 Exit: 0 written · 1 refused (nothing closable) · 2 usage, unreadable registry, a lock not taken in time, or the next
@@ -44,22 +58,49 @@ EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 HEADER_CHARS = 6000                       # prefire._HEADER_CHARS: a header line is read in the brief's first 6000 chars
 _VERSION = re.compile(rf"^{FAMILY}_v1-(\d+)\.md$")
 _BUG_LINE = re.compile(r"^##[ \t]*Bug(?:[ \t]+Registry)?[ \t]+rows?[ \t]*:(?P<text>.*)$", re.MULTILINE | re.IGNORECASE)
-_BUG_ID = re.compile(r"(?<![A-Za-z0-9-])[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-\d+(?![A-Za-z0-9-])")
+_BUG_ID = re.compile(r"(?<![A-Za-z0-9-])[A-Z][A-Z0-9]*(?:-[A-Z0-9]+)+(?![A-Za-z0-9-])")   # [BUG-ROWS-OWN-LIST-1]
+_PAREN = re.compile(r"\([^()]*\)")                                    # innermost first; dropped until none is left
+_NONE = re.compile(r"^[\s`*_:;,.·—–-]*none\b", re.IGNORECASE)
+# [BUG-ROW-HEAD-ONLY-1] what may stand before an ID on the line that names it as its own row
+_HEAD_PREFIX = re.compile(r"^[\s\-*|>`_—–:]*(?:(?:NEW|WIDEN(?:ED)?|CLOSED|FIXED|REOPENED|RECONFIRMED|ref|NOTE)\b"
+                          r"[\s\-*|>`_—–:]*)*$")
+_STATE_BEFORE = re.compile(r"\b(?:NEW|WIDEN(?:ED)?|CLOSED|FIXED|REOPENED|RECONFIRMED)\b(?:\s*\(P[0-4][^()]*\))?"
+                           r"[\s*`_:—–-]*$")
+_SEV_AFTER = re.compile(r"^[`*\s]*\(\s*P[0-4]\b")
 _CLOSED = re.compile(r"→\s*\**\s*(?:FIXED|CLOSED)\b")
 Refused = kanban_write.Refused
 
 
-def bug_ids(brief: Path) -> list:
-    """Every Bug Registry ID the brief's `## Bug rows:` line names, in order, once each; [] when none / unreadable."""
+def bug_line(brief: Path) -> Optional[str]:
+    """The text after `## Bug rows:` (also `## Bug row:` / `## Bug Registry rows:`) in the brief's header window; None
+    when there is no such line or the brief cannot be read."""
     try:
         m = _BUG_LINE.search(Path(brief).read_text(encoding="utf-8", errors="replace")[:HEADER_CHARS])
     except OSError:
-        return []
+        return None
+    return m.group("text") if m else None
+
+
+def own_list(text: str) -> str:
+    """[BUG-ROWS-OWN-LIST-1] the line's own list: every `(…)` span dropped (innermost first); '' for `none …`."""
+    prev = None
+    while prev != text:
+        prev, text = text, _PAREN.sub(" ", text)
+    return "" if _NONE.match(text) else text
+
+
+def ids_in(text: str) -> list:
+    """Every ID of a `## Bug rows:` line's text, in order, once each — the line's own list only."""
     out = []
-    for i in _BUG_ID.findall(m.group("text")) if m else []:
+    for i in _BUG_ID.findall(own_list(text or "")):
         if i not in out:
             out.append(i)
     return out
+
+
+def bug_ids(brief: Path) -> list:
+    """Every Bug Registry ID the brief's `## Bug rows:` line names, in order, once each; [] when none / unreadable."""
+    return ids_in(bug_line(brief) or "")
 
 
 def newest(kdir: Path) -> Optional[tuple]:
@@ -68,9 +109,25 @@ def newest(kdir: Path) -> Optional[tuple]:
     return max(found) if found else None
 
 
+def _id_rx(bug: str):
+    return re.compile(r"(?<![A-Za-z0-9-])%s(?![A-Za-z0-9-])" % re.escape(bug))
+
+
 def _mentions(lines: list, bug: str) -> list:
-    rx = re.compile(r"(?<![A-Za-z0-9-])%s(?![A-Za-z0-9-])" % re.escape(bug))
+    rx = _id_rx(bug)
     return [l for l in lines if rx.search(l)]
+
+
+def row_head(lines: list, bug: str) -> bool:
+    """[BUG-ROW-HEAD-ONLY-1] True when some line names `bug` as its own row: only markup and a state word stand before
+    it on that line, or a state word stands right before it, or its own severity `(P0`…`(P4` follows it."""
+    rx = _id_rx(bug)
+    for line in lines:
+        for m in rx.finditer(line):
+            before, after = line[:m.start()], line[m.end():]
+            if _HEAD_PREFIX.match(before) or _STATE_BEFORE.search(before) or _SEV_AFTER.match(after):
+                return True
+    return False
 
 
 def close_edit(bugs: list, sha: str, route: str, by: str, rows: list, said: list) -> Callable[[list, int], tuple]:
@@ -82,6 +139,8 @@ def close_edit(bugs: list, sha: str, route: str, by: str, rows: list, said: list
             seen = _mentions(lines, bug)
             if not seen:
                 said.append(f"{bug}: not in the registry — left")
+            elif not row_head(lines, bug):                              # [BUG-ROW-HEAD-ONLY-1]
+                said.append(f"{bug}: named only inside other rows, never a row of its own — left")
             elif _CLOSED.search(seen[0]):
                 said.append(f"{bug}: its newest line already says closed — left")
             else:
