@@ -2819,6 +2819,7 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     (d) [SIT-DATA-MAP-1] sit_related_extra from repos.yaml — the declared map; said only when a rule applies.
     (e) [GATE-RELATED-LINKS-1] related_helper_links — SIT files sharing a mock / fixture helper with the change.
     (f) [GATE-RELATED-LINKS-1] sit_member_policy_links — the member-token SITs for a member AccessPolicy change.
+    (g) [MEMBER-SIT-SWEEP-GATE-1] sit_member_read_links — every member-token SIT for a member read-path change.
     A diff that changes the SIT config named by `--config` is said; the nightly full gate runs the whole suite on it."""
     if diff is None or diff.paths is None or not diff.base:
         return None, f"the branch's diff is unknown ({diff.error if diff else 'not computed'})"
@@ -2844,10 +2845,12 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     chosen |= links
     policy, policy_said = _sit_policy_links(repo_path, plan.files, changed, chosen)   # (f) [GATE-RELATED-LINKS-1]
     chosen |= policy
+    reads, reads_said = _sit_member_read_links(repo_path, plan.files, changed, chosen)   # (g) [MEMBER-SIT-SWEEP-GATE-1]
+    chosen |= reads
     files = [f for f in plan.files if f in chosen]
     return files, (f"{len(affected)} directly import a changed {'/'.join(SIT_DIRECT_ROOTS)} file (one hop), "
                    f"{len(touched)} changed by the branch, "
-                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + links_said + policy_said + cfg_said)
+                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + links_said + policy_said + reads_said + cfg_said)
 
 
 # ── [ORCH-SIT-ENUM-PARALLEL-1] 1a · the SIT enumeration beside the build (D-S7CORE33-36 fix #4) ──────────────────
@@ -6088,6 +6091,83 @@ def _sit_policy_links(repo_path: Path, files, changed: set, chosen: set) -> tupl
                                                                               else "") + ")")
     except Exception as e:
         log.warning(f"⚠️  SIT gate: {SIT_MEMBER_POLICY_LINKS_KEY} not applied ({type(e).__name__}: {e}) — the related "
+                    f"set is as before")
+        return set(), ""
+
+
+# ── [MEMBER-SIT-SWEEP-GATE-1] rule #21 as code: a member read-path change runs every member-token SIT ────────────────
+# S7-CORE-88 Lane OR3 (Lane RM 19:00 Measured gap; RA-3: only adds SIT files to a gate, never removes one). Rule #21:
+# "policy-changing routes sweep every member-token SIT + src/lib/release, never capped". MFT1 (fc587e30) changed
+# server/fhir-proxy.ts + src/lib/fhir/member-free-text.ts and C31G (a9c7c0c4) src/lib/fhir/member-free-text.ts +
+# src/lib/release/release-wait-queue.ts — what the member back end sends her — yet both gates said "sit: no SIT file
+# relates to this diff" (member-vitals-read-1 reaches fhir-proxy through server/router: two hops; (f) names only
+# AccessPolicy paths), and the 12-18 nightly went red on member-vitals-read-1 (Kanban 2011, route 00rmv1).
+# repos.yaml `sit_member_read_links: {when: [globs], from: [files], markers: [text]}` — the member read path is
+#   · a changed NON-test path matching a `when` glob (the read proxy, the member guards, the generated allowlist /
+#     release map and the read-map docs they are generated from, src/lib/release, the src/lib/fhir member filters), or
+#   · a changed NON-test file that a `from` file (the read proxy) directly imports — read from the branch's own code
+#     each route (the one-hop resolver), so a new member filter the proxy imports joins without a config edit;
+# and it adds every suite SIT file whose text holds a marker (the member SIT views, the live `Spectricom Member`
+# policy, a member probe built from buildMemberAccessPolicy). Test-only diffs are not a read-path change. Absent ⇒
+# nothing; a malformed value or a failed read is one warning and nothing added. ORCH_MEMBER_READ_LINKS=off turns it off.
+SIT_MEMBER_READ_LINKS_KEY = "sit_member_read_links"
+SIT_MEMBER_READ_LINKS_VAR = "ORCH_MEMBER_READ_LINKS"
+_MEMBER_READ_TEST_PATH_RE = re.compile(r"(?:^|/)(?:__tests__|__mocks__|__fixtures__)/|\.(?:test|spec)\.[cm]?[jt]sx?$|^sit/")
+
+
+def _member_read_cfg() -> Optional[dict]:
+    """sit_member_read_links as {when, from, markers}; None when absent, off or malformed (one warning)."""
+    raw = ACTIVE_REPO_CONFIG.get(SIT_MEMBER_READ_LINKS_KEY)
+    if raw is None or os.environ.get(SIT_MEMBER_READ_LINKS_VAR, "").strip().lower() == "off":
+        return None
+
+    def strs(v, need):
+        return isinstance(v, list) and (bool(v) or not need) and all(isinstance(x, str) and x.strip() for x in v)
+
+    ok = (isinstance(raw, dict) and {"when", "markers"} <= set(raw) <= {"when", "from", "markers"}
+          and strs(raw.get("when"), True) and strs(raw.get("markers"), True) and strs(raw.get("from", []), False))
+    if not ok:
+        log.warning(f"⚠️  SIT gate: repos.yaml {SIT_MEMBER_READ_LINKS_KEY} is malformed ({{when: [globs], from: "
+                    f"[files], markers: [text]}} expected; got {str(raw)[:120]!r}) — ignored; the related set is as before")
+        return None
+    return {k: [x.strip() for x in raw.get(k, [])] for k in ("when", "from", "markers")}
+
+
+def _member_read_hits(repo_path: Path, cfg: dict, changed: set) -> list:
+    """The changed non-test paths on the member read path: a `when` glob, or a direct import of a `from` file."""
+    src = {p for p in changed if not _MEMBER_READ_TEST_PATH_RE.search(p)}
+    hit = {p for p in src if any(_unit_trigger_hit(p, g) for g in cfg["when"])}
+    also = frozenset(src)
+    for f in cfg["from"]:
+        hit |= _direct_imports(repo_path, f, also) & also
+    return sorted(hit)
+
+
+def _sit_member_read_links(repo_path: Path, files, changed: set, chosen: set) -> tuple:
+    """(g) (the SIT files not yet chosen that hold a member-token marker, when the diff touches the member read path;
+    how said). Never raises: a failure is one warning and nothing added."""
+    cfg = _member_read_cfg()
+    if cfg is None:
+        return set(), ""
+    try:
+        hit = _member_read_hits(repo_path, cfg, changed)
+        if not hit:
+            return set(), ""
+        added, holding = set(), 0
+        for f in files:
+            try:
+                text = (repo_path / f).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(m in text for m in cfg["markers"]):
+                holding += 1
+                if f not in chosen:
+                    added.add(f)
+        return added, (f"; + {len(added)} member-token SIT(s) for a member read-path change ({holding} hold a marker; "
+                       f"{SIT_MEMBER_READ_LINKS_KEY}: touched {hit[0]}" + (f" +{len(hit) - 1} more" if len(hit) > 1
+                                                                          else "") + "; rule #21, never capped)")
+    except Exception as e:
+        log.warning(f"⚠️  SIT gate: {SIT_MEMBER_READ_LINKS_KEY} not applied ({type(e).__name__}: {e}) — the related "
                     f"set is as before")
         return set(), ""
 

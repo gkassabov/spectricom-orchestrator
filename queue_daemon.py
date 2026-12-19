@@ -4896,5 +4896,56 @@ def main(argv: list) -> int:
     return 0
 
 
+# ── [DAEMON-SINGLETON-1] one queue daemon: a daemon start beside a live daemon run is refused ─────────────────────────
+# S7-CORE-88 Lane OR3 (weekly retro 12-11→12-18 §11 / §13 STATUS-TRUTH; L-856, absorbs L-844; RA-3: only adds a check).
+# 12-18 09:2x a bare `python3 queue_daemon.py` started PID 3776195 beside the systemd unit's 2047909 and overwrote
+# state/queue-state.json; "never run queue_daemon.py without a subcommand" (card §3 Queue mechanics) is text. At the
+# PROCESS entry (`__main__` — a test calling main() is unaffected), a daemon start (no sub-command, or only
+# --start-running) scans /proc for another live queue-daemon run — scripts/restart_daemon.py's scan_daemon_pids /
+# is_daemon_cmdline, the one definition of the unit's shape and the hand-started one — and refuses, exit 1, naming the
+# pid(s). A CLI call (status, enqueue, …) is never checked. restart_daemon.py stops the old pid (or runs `systemctl
+# --user restart`) before it starts the new one, so its restarts are unaffected. A scan that cannot run is said on
+# stderr and the start goes on (a daemon that cannot start is the worse failure). ORCH_DAEMON_SINGLETON=off skips it.
+DAEMON_SINGLETON_VAR = "ORCH_DAEMON_SINGLETON"
+DAEMON_START_ARGVS = ([], ["--start-running"])
+
+
+def _daemon_scan(proc: Path) -> list:
+    """scripts/restart_daemon.py's scan_daemon_pids, loaded from beside this file (never another checkout's)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_restart_daemon_singleton",
+                                                  Path(__file__).resolve().parent / "scripts" / "restart_daemon.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.scan_daemon_pids(proc)
+
+
+def singleton_refusal(argv: list, proc: Path = Path("/proc"), me: Optional[int] = None, scan=None,
+                      warn=lambda s: print(s, file=sys.stderr)) -> Optional[str]:
+    """[DAEMON-SINGLETON-1] the refusal line when `argv` starts a daemon while another daemon run is alive, else
+    None. `scan(proc)` lists the live daemon-run pids (default: restart_daemon.scan_daemon_pids); `me` is excluded."""
+    if list(argv) not in DAEMON_START_ARGVS:
+        return None
+    if os.environ.get(DAEMON_SINGLETON_VAR, "").strip().lower() == "off":
+        warn(f"⚠ DAEMON-SINGLETON-1: {DAEMON_SINGLETON_VAR}=off — not checked for another daemon run")
+        return None
+    me = os.getpid() if me is None else me
+    try:
+        pids = sorted(int(p) for p in (scan or _daemon_scan)(proc) if int(p) != me)
+    except Exception as e:   # the check never stops a start it cannot judge
+        warn(f"⚠ DAEMON-SINGLETON-1: the daemon scan did not run ({type(e).__name__}: {e}) — starting anyway")
+        return None
+    if not pids:
+        return None
+    return (f"queue daemon NOT started — another queue-daemon run is alive: pid {', '.join(map(str, pids))} "
+            f"(DAEMON-SINGLETON-1, L-856: one daemon only; a second one overwrites state/queue-state.json). Read it: "
+            f"`python3 queue_daemon.py status --json`; replace it: `python3 scripts/restart_daemon.py --plan`, then "
+            f"`python3 scripts/restart_daemon.py`. {DAEMON_SINGLETON_VAR}=off skips this check.")
+
+
 if __name__ == "__main__":
+    _refusal = singleton_refusal(sys.argv[1:])   # [DAEMON-SINGLETON-1]
+    if _refusal:
+        print("⛔ " + _refusal, file=sys.stderr)
+        sys.exit(1)
     sys.exit(main(sys.argv[1:]))
