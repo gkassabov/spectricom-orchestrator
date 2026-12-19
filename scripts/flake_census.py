@@ -38,6 +38,18 @@ last fix commit"; a file whose commit cannot be read is counted over the whole a
 line — is tagged, and any sighting of that run id is (the ledger's included). An OVERLOADED run does not count toward
 TWICE-SEEN: its row says `(+N in OVERLOADED runs, not counted)` and `--json` adds `overloaded` to the row (only when N
 > 0); `--include-overloaded` counts them as before.
+[FLAKE-CENSUS-REGISTRY-FIX-1] (S7-CORE-89 Lane OC2; Lane FL 2026-12-19: small-fixes-15-draft-inputs listed TWICE-SEEN
+though SCA_Bug_Registry says SCA-FLAKY-SMALL-FIXES-15-DRAFT-INPUTS-2 FIXED at `cbbd43e9`, a product commit after both
+sightings): a flake's fix is often in product code, not in its test file, so "the file's last change" alone misses it.
+With --since-fix, the newest SCA_Bug_Registry_v1-N (the Kanban dir, or --registry-dir) is read too: for each test file
+of clinical-mp, the TOPMOST SCA-FLAKY-… row whose own text names the file, or whose ID spells the file's name
+(`SCA-FLAKY-<file>-N`, the form the rows are minted in; bug_census.parse) — when that row is closed
+and names a commit (`FIXED at <sha>`), and that commit is later than the file's last change, the census counts from
+the commit instead; the `since:` line says "its Bug Registry fix <ID> <sha>". A topmost row that is open or routed
+gives nothing (a newer -2 row OPEN wins over an older -1 FIXED). A commit git cannot read is skipped and said.
+Measured on SCA_Bug_Registry v1-731 (whole archive, --since-fix): 5 TWICE-SEEN → 3 (ai-capacity-1-reuse FIXED at
+`865f7eea` 12-11 08:22 after its last sighting 12-08; small-fixes-15-draft-inputs FIXED at `cbbd43e9` 12-14 16:53 after
+12-14 15:35). FLAKE_CENSUS_REGISTRY=off: the registry is not read (today's counts).
 """
 import argparse
 import json
@@ -70,6 +82,12 @@ _TIMEOUT = re.compile(r"timed out|timeout", re.IGNORECASE)
 _HEX = re.compile(r"\b(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{7,}\b")
 _NUM = re.compile(r"\d+(?:\.\d+)?")
 _WS = re.compile(r"\s+")
+# [FLAKE-CENSUS-REGISTRY-FIX-1]
+REGISTRY_VAR = "FLAKE_CENSUS_REGISTRY"            # `off` ⇒ the Bug Registry is not read
+REGISTRY_FAMILY = "SCA_Bug_Registry"              # == bug_census.FAMILIES["sca"] (asserted in the test)
+REGISTRY_REPO = "clinical-mp"                     # the repo whose test files SCA-FLAKY-… rows name
+FLAKY_PREFIX = "SCA-FLAKY-"                       # == bug_census.FLAKY_PREFIX (asserted in the test)
+_FIX_SHA = re.compile(r"\b(?:FIXED|CLOSED)\b\W{0,4}(?:(?:at|by|in)\s+)?\W{0,2}([0-9a-f]{7,40})\b")
 
 
 def error_class(first) -> str:
@@ -435,27 +453,138 @@ def git_last_change(project_dir: str, ref: str, file: str):
     return parts[0], at
 
 
-def since_fix(sightings: list, repos_yaml: Path, notes: list, last_change=None) -> tuple:
+def registry_off() -> bool:
+    return os.environ.get(REGISTRY_VAR, "").strip().lower() == "off"
+
+
+def stem_key(file: str) -> str:
+    """[FLAKE-CENSUS-REGISTRY-FIX-1] a test file's name as SCA-FLAKY-<file>-N IDs spell it:
+    `…/small-fixes-15-draft-inputs.test.tsx` → SMALL-FIXES-15-DRAFT-INPUTS (AdjustDoseModal.override → ADJUSTDOSEMODAL-OVERRIDE)."""
+    name = re.sub(r"\.(?:test|spec)\.[cm]?[jt]sx?$", "", str(file).rsplit("/", 1)[-1])
+    return re.sub(r"[^A-Z0-9]+", "-", name.upper()).strip("-")
+
+
+def id_key(rid: str) -> str:
+    """[FLAKE-CENSUS-REGISTRY-FIX-1] SCA-FLAKY-SMALL-FIXES-15-DRAFT-INPUTS-2 → SMALL-FIXES-15-DRAFT-INPUTS (one trailing
+    -N dropped)."""
+    return re.sub(r"-\d+$", "", re.sub(r"[^A-Z0-9]+", "-", rid[len(FLAKY_PREFIX):].upper()).strip("-"))
+
+
+def registry_rows(text: str, files) -> dict:
+    """[FLAKE-CENSUS-REGISTRY-FIX-1] {test file: (row id, sha)} from a SCA_Bug_Registry text, for each of `files`: the
+    topmost SCA-FLAKY-… row (bug_census.parse) whose own text names the file, or whose ID spells the file's name
+    (SCA-FLAKY-<file>-N; a row may name its file only by ID); an entry only when that row is closed and names a commit
+    after FIXED / CLOSED. Read-only; bug_census is loaded only here."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import bug_census
+    recs = [r for r in bug_census.parse(text).values() if r["id"].startswith(FLAKY_PREFIX) and r.get("state")]
+    out = {}
+    for f in sorted(set(files)):
+        k = stem_key(f)
+        cand = [r for r in recs if r.get("path") == f or id_key(r["id"]) == k]
+        if not cand:
+            continue
+        r = min(cand, key=lambda x: x["line"])
+        m = _FIX_SHA.search(r.get("text") or "")
+        if r["cls"] == "closed" and m:
+            out[f] = (r["id"], m.group(1))
+    return out
+
+
+def registry_fixes(registry_dir, repos_yaml: Path, notes: list, commit_at=None, files=()) -> dict:
+    """[FLAKE-CENSUS-REGISTRY-FIX-1] {(REGISTRY_REPO, file): (sha, at, row id)} — registry_rows() of the newest
+    SCA_Bug_Registry_v1-N in `registry_dir`, each commit's time read with git (`commit_at(project_dir, sha)`, default
+    git_commit_at). {} when off, no registry, unreadable, or REGISTRY_REPO has no project_dir — each said."""
+    if registry_off():
+        notes.append(f"registry: {REGISTRY_VAR}=off — the Bug Registry is not read")
+        return {}
+    if not registry_dir:
+        notes.append("registry: the config names no kanban_dir — files counted from their last change only")
+        return {}
+    found = []
+    try:
+        rx = re.compile(rf"^{REGISTRY_FAMILY}_v1-(\d+)\.md$")
+        found = sorted((int(m.group(1)), p) for p in Path(registry_dir).glob(f"{REGISTRY_FAMILY}_v1-*.md")
+                       for m in [rx.match(p.name)] if m)
+    except (OSError, TypeError):
+        found = []
+    if not found:
+        notes.append(f"registry: no {REGISTRY_FAMILY}_v1-*.md in {registry_dir} — files counted from their last change only")
+        return {}
+    reg = found[-1][1]
+    try:
+        rows = registry_rows(reg.read_text(encoding="utf-8"), files)
+    except (OSError, UnicodeDecodeError) as e:
+        notes.append(f"⚠ registry: {reg.name} unreadable ({type(e).__name__}) — files counted from their last change only")
+        return {}
+    d = repo_dirs(repos_yaml).get(REGISTRY_REPO)
+    if not d:
+        notes.append(f"registry: {REGISTRY_REPO} has no project_dir — {reg.name} not used")
+        return {}
+    commit_at = commit_at or git_commit_at
+    out, unread = {}, 0
+    for f, (rid, sha) in sorted(rows.items()):
+        at = commit_at(d[0], sha)
+        if at:
+            out[(REGISTRY_REPO, f)] = (at[0], at[1], rid)
+        else:
+            unread += 1
+    notes.append(f"registry: {reg.name} — {len(out)} test file(s) with a closed SCA-FLAKY row at a commit"
+                 + (f"; {unread} commit(s) git cannot read — skipped" if unread else ""))
+    return out
+
+
+def git_commit_at(project_dir: str, sha: str):
+    """[FLAKE-CENSUS-REGISTRY-FIX-1] (full sha, committed-at as a local naive ISO string) of `sha`; None when git
+    cannot say. Read-only: `git log -1` only."""
+    try:
+        r = subprocess.run(["git", "-C", project_dir, "log", "-1", "--format=%H %cI", sha, "--"],
+                           capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = (r.stdout or "").split()
+    if r.returncode != 0 or len(parts) != 2:
+        return None
+    try:
+        at = datetime.fromisoformat(parts[1]).astimezone().replace(tzinfo=None).isoformat()
+    except ValueError:
+        return None
+    return parts[0], at
+
+
+def since_fix(sightings: list, repos_yaml: Path, notes: list, last_change=None, registry=None) -> tuple:
     """(the sightings after their file's last change, {(repo, file): (sha, at) or None}). A file whose change cannot
-    be read keeps every sighting, and is said. `last_change` defaults to git_last_change (looked up per call)."""
+    be read keeps every sighting, and is said. `last_change` defaults to git_last_change (looked up per call).
+    [FLAKE-CENSUS-REGISTRY-FIX-1] `registry` (registry_fixes) — a file's Bug Registry fix commit counts instead when it
+    is later than the file's last change (or the change is unreadable); its (repo, file) key is added to
+    `registry["used"]` (a set) when one is given."""
     last_change = last_change or git_last_change
+    registry = registry if registry is not None else {}
     dirs, fixes, kept = repo_dirs(repos_yaml), {}, []
     for s in sightings:
         key = (s["repo"], s["file"])
         if key not in fixes:
             d = dirs.get(s["repo"])
             fixes[key] = last_change(d[0], d[1], s["file"]) if d else None
+            rg = registry.get(key)
+            if rg and (fixes[key] is None or rg[1] > fixes[key][1]):
+                fixes[key] = (rg[0], rg[1])
+                registry.setdefault("used", set()).add(key)
         fx = fixes[key]
         if fx is None or (s["at"] and s["at"] > fx[1]):
             kept.append(s)
     unknown = sorted({f"{r}:{f}" for (r, f), fx in fixes.items() if fx is None})
     notes.append(f"since-fix: {len(fixes) - len(unknown)} file(s) counted from their last change"
                  + (f"; {len(unknown)} with no readable last change — counted over the whole archive" if unknown
+                    else "")
+                 + (f"; {len(registry['used'])} of them from a later Bug Registry fix" if registry.get("used")
                     else ""))
     return kept, fixes
 
 
-def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = False, errors=None, fixes=None) -> list:
+def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = False, errors=None, fixes=None,
+          registry=None) -> list:
     """The census in words. `errors` (error_verdicts) adds one `error:` line under each TWICE-SEEN row (every row of a
     --file query); `fixes` (since_fix) one `since:` line under each row. Neither line repeats the file path."""
     lines = [f"FLAKE CENSUS — from the archive (rule #17: {FLAKE_REPEAT_AT}+ runs = TWICE-SEEN → bug row + fix row)"]
@@ -478,7 +607,9 @@ def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = Fals
                          f"last {s['last']}  {f}{tag}{hot}")
             if fixes is not None:
                 fx = fixes.get((r, f))
-                lines.append(f"         since: its last change {fx[0][:7]} {fx[1][:16]}" if fx else
+                rg = (registry or {}).get((r, f)) if (r, f) in (registry or {}).get("used", ()) else None
+                lines.append(f"         since: its Bug Registry fix {rg[2]} {fx[0][:7]} {fx[1][:16]}" if fx and rg else
+                             f"         since: its last change {fx[0][:7]} {fx[1][:16]}" if fx else
                              "         since: last change unreadable — counted over the whole archive")
             v = (errors or {}).get(r, {}).get(f)
             if v is not None and (s["twice"] or file_sub):
@@ -486,6 +617,17 @@ def words(report: dict, notes: list, file_sub: str = "", twice_only: bool = Fals
     n_twice = sum(1 for r in report.values() for s in r.values() if s["twice"])
     lines.append(f"  total: {sum(len(r) for r in report.values())} file(s), {n_twice} TWICE-SEEN")
     return lines
+
+
+def default_registry_dir(repos_yaml: Path):
+    """[FLAKE-CENSUS-REGISTRY-FIX-1] the `kanban_dir` that `repos_yaml` itself names (where the Bug Registry lives), or
+    None — no built-in default, so a config without one reads no registry."""
+    try:
+        import yaml
+        named = (yaml.safe_load(Path(repos_yaml).read_text()) or {}).get("kanban_dir")
+        return Path(named) if named else None
+    except Exception:
+        return None
 
 
 def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT / "logs",
@@ -499,6 +641,8 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
     ap.add_argument("--twice", action="store_true", help="only TWICE-SEEN files")
     ap.add_argument("--include-overloaded", action="store_true",
                     help="count sightings from OVERLOADED gate runs toward TWICE-SEEN, as before GATE-OVERLOAD-CENSUS-1")
+    ap.add_argument("--registry-dir", default="",
+                    help="with --since-fix: where SCA_Bug_Registry_v1-N.md is (default: the Kanban dir)")
     ap.add_argument("--json", action="store_true")
     try:
         a = ap.parse_args(argv)
@@ -508,10 +652,12 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
         print(f"--since {a.since!r}: want YYYY-MM-DD", file=out)
         return 2
     sightings, notes, readable = collect(archive, logs_dir, repos_yaml)
-    fixes = None
+    fixes, registry = None, None
     if a.since_fix:   # [FLAKE-CENSUS-SINCE-FIX-1] only the files asked about are looked up
         sightings = [s for s in sightings if (not a.repo or s["repo"] == a.repo) and (not a.file or a.file in s["file"])]
-        sightings, fixes = since_fix(sightings, repos_yaml, notes)
+        registry = registry_fixes(a.registry_dir or default_registry_dir(repos_yaml), repos_yaml, notes,  # REGISTRY-FIX-1
+                                  files={s["file"] for s in sightings if s["repo"] == REGISTRY_REPO})
+        sightings, fixes = since_fix(sightings, repos_yaml, notes, registry=registry)
     report = census(sightings, a.repo, a.file, a.since, include_overloaded=a.include_overloaded)
     n_hot = sum(1 for r in report.values() for s in r.values() if s.get("overloaded"))
     if n_hot:   # [GATE-OVERLOAD-CENSUS-1]
@@ -527,9 +673,11 @@ def main(argv=None, archive: Path = ROOT / "sit-archive", logs_dir: Path = ROOT 
         doc = {"notes": notes, "repeat_at": FLAKE_REPEAT_AT, "report": report, "errors": errors}
         if fixes is not None:
             doc["since_fix"] = {f"{r}:{f}": (list(fx) if fx else None) for (r, f), fx in sorted(fixes.items())}
+            if registry and registry.get("used"):   # [FLAKE-CENSUS-REGISTRY-FIX-1]
+                doc["registry_fix"] = {f"{r}:{f}": registry[(r, f)][2] for (r, f) in sorted(registry["used"])}
         print(json.dumps(doc, indent=1, sort_keys=True), file=out)
     else:
-        print("\n".join(words(report, notes, a.file, a.twice, errors=errors, fixes=fixes)), file=out)
+        print("\n".join(words(report, notes, a.file, a.twice, errors=errors, fixes=fixes, registry=registry)), file=out)
     return 0 if readable else 1
 
 

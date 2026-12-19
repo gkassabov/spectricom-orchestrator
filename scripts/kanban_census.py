@@ -35,6 +35,17 @@ the key is unchanged the kept answer is printed with a "cached" line saying when
 re-read. Any move — a Kanban bump, a merge, an enqueue or fire, other arguments — re-runs it. --refresh re-runs it
 regardless. The cache file is the only thing --cache writes; an unreadable cache is a miss, an unwritable one is said
 on stderr and the census still prints (exit 0). Without --cache nothing changes.
+
+[KANBAN-CENSUS-BUGS-1] (S7-CORE-89 Lane OC2; L-543 / D-S7CORE62-24 "below 5 READY, scan both [Kanban and Bug Registry]
+and author", L-823 "census = board + … + Bug Registry — CANDIDATE (census code)"): the census answers "authorable 0"
+from Kanban rows alone, so an empty board read as an empty pool while the Bug Registry held buildable rows (2026-12-19
+03:0x: enqueue 0, author 0; bug_census --product sca buildable 7). When the board holds nothing to author or enqueue,
+the plain / --quiet output now adds ONE line after `next:` — `bugs: N buildable on <SCA_Bug_Registry_v1-N> — not Kanban
+rows, not counted above; next <ID> (…)` — from bug_census.census over the newest SCA registry in the Kanban dir (its
+merged-commit check skipped with --no-merge-check; the board's rows exclude bugs a row already carries). It is a
+pointer, never a count: `enqueue:` / `author:` and the `next:` line are unchanged, --json is unchanged, so the
+daemon's dry line, eos_reserve and opx5 read what they read today. With --cache the registry file's name joins the key.
+An unreadable registry says so on the line. KANBAN_CENSUS_BUGS=off: no line, no registry read.
 """
 
 import argparse
@@ -62,6 +73,8 @@ CACHE_KEEP = 20
 EXIT_OK, EXIT_UNREADABLE = 0, 2
 TIERS = ("SAFETY", "L", "ORCH", "PP", "S", "O")
 CLASSES = ("enqueue", "author", "queued", "parked", "closable", "fired", "authored", "hold")
+BUGS_VAR = "KANBAN_CENSUS_BUGS"                  # [KANBAN-CENSUS-BUGS-1] `off` ⇒ no bugs line, no registry read
+BUG_FAMILY = "SCA_Bug_Registry"                  # == bug_census.FAMILIES["sca"] (asserted in the test)
 _ROW = re.compile(r"^\| (\d{3,5}) \|")
 _READY = re.compile(r"^\W*READY\b")
 _BACKLOG = re.compile(r"^\W*backlog\b", re.IGNORECASE)
@@ -243,6 +256,41 @@ def render(recs: list[dict], quiet: bool = False) -> str:
     return "\n".join(out)
 
 
+def bugs_off() -> bool:
+    return os.environ.get(BUGS_VAR, "").strip().lower() == "off"
+
+
+def bug_registry(kdir: Path) -> Optional[Path]:
+    """[KANBAN-CENSUS-BUGS-1] the newest SCA_Bug_Registry_v1-N.md in `kdir`, or None."""
+    rx = re.compile(rf"^{BUG_FAMILY}_v1-(\d+)\.md$")
+    try:
+        found = [(int(m.group(1)), p) for p in Path(kdir).glob(f"{BUG_FAMILY}_v1-*.md") for m in [rx.match(p.name)] if m]
+    except OSError:
+        return None
+    return max(found)[1] if found else None
+
+
+def bugs_line(kdir: Path, lines: list, config: Optional[Path]) -> Optional[str]:
+    """[KANBAN-CENSUS-BUGS-1] the one `bugs:` line — bug_census.census over the newest SCA registry, the board's rows
+    from `lines`, the merged-commit check from `config` (None skips it). None when off or no registry. Read-only."""
+    if bugs_off():
+        return None
+    reg = bug_registry(kdir)
+    if reg is None:
+        return None
+    try:
+        import bug_census
+        c = bug_census.census([("sca", reg.name, reg.read_text(encoding="utf-8"))], config,
+                              bug_census.board_rows(lines))
+    except Exception as e:   # a pointer line: never fails the census
+        return f"bugs: {reg.name} unreadable ({type(e).__name__}) — `python3 scripts/bug_census.py --product sca`"
+    b = c["buildable"]
+    nxt = (f"next {b[0]['id']} (P{b[0]['sev'] if b[0]['sev'] is not None else '?'}) — verify it is still open, then "
+           f"author" if b else "none")
+    return (f"bugs: {len(b)} buildable on {reg.name} — not Kanban rows, not counted above; {nxt} "
+            f"(`python3 scripts/bug_census.py --product sca`)")
+
+
 def repo_heads(config: Path) -> dict:
     """[KANBAN-CENSUS-CACHE-1] {repo: merge-target SHA or None} for every repo in config/repos.yaml. Read-only."""
     try:
@@ -325,6 +373,9 @@ def main(argv: Optional[list] = None) -> int:
     if a.cache:
         args = {k: v for k, v in sorted(vars(a).items()) if k not in ("cache", "refresh", "cache_file")}
         args["queue_dir"] = str(Path(a.queue_dir).resolve())
+        if not bugs_off():                       # [KANBAN-CENSUS-BUGS-1] a registry write re-runs it
+            reg = bug_registry(kdir)
+            args["bug_registry"] = reg.name if reg else None
         key = cache_key(cur[1].name, repo_heads(Path(a.config)), queue_listing(Path(a.queue_dir)), args)
         hit = cache_read(Path(a.cache_file))["entries"].get(key)
         if hit and not a.refresh and isinstance(hit.get("out"), str):
@@ -344,6 +395,10 @@ def main(argv: Optional[list] = None) -> int:
         out = json.dumps({"board": cur[1].name, "rows": recs, "next": next_row(recs)}, indent=1)
     else:
         out = f"census of {cur[1].name} (read-only)\n" + render(recs, a.quiet)
+        if next_row(recs) is None:               # [KANBAN-CENSUS-BUGS-1] the board is empty; the pool may not be
+            bl = bugs_line(kdir, lines, None if a.no_merge_check else Path(a.config))
+            if bl:
+                out += "\n" + bl
     print(out)
     if key:
         err = cache_write(Path(a.cache_file), cache_read(Path(a.cache_file)), key,

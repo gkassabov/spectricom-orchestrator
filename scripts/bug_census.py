@@ -64,6 +64,18 @@ design, as waiting on Dr K, and SCA-FLAKY-SIG-DOSE-TRUTH-1, whose file HB-9 `758
 with no trailing number; BRT1 OPEN ITEMS 2): the ID pattern no longer needs a trailing number. Measured on
 SCA_Bug_Registry v1-730: 1,122 IDs read before, 1,251 after (129 gained — 60 BUG-…, 69 SCA-…; none lost), open 41 → 48.
 A newly read ID also ends the text of the ID before it on the same line, so that ID reads its own words only.
+[BUG-CENSUS-STATUS-NEXT-1] (S7-CORE-89 Lane OC2; Lane PP 2026-12-18: SCA-RFV-02 listed buildable though its own row
+says **CLOSED** `58d64197`): the registry's 14 tables headed `| ID | Finding | Evidence | Sev | Status / Next |` were not
+read as status tables — the column had to be exactly "status", "now" or "state" — so every row was read as prose
+(SCA-RFV-02 took OPEN from the SCA-RFV-01 row's words; 198 IDs had no state line at all). Now:
+  - a status column is the first header cell whose FIRST word is status / now / state ("Status / Next");
+  - a status cell whose last state word is open (OPEN, NEW, REOPENED) and that carries an arrow to a Kanban row or a
+    route after it (`OPEN → Kanban 352`, `OPEN → 226`) is ROUTED — the rule prose already reads (BUG-CENSUS-STATUS-1);
+  - an open state read from a `#` heading line (a block title: `## §0 · v1-199 — … SCA-RFV-01/-02 OPEN`) yields to a
+    closed state in the ID's own status-table row below it (the table row is edited in place; the title is not).
+Measured on SCA_Bug_Registry v1-731 + SCP_Kanban v0-2458 (no git check): 261 IDs read differently — 198 no state line
+→ closed, 41 routed → closed, 9 no state line → open, 9 no state line → routed, 4 open → closed (SCA-RFV-01, SCA-RFV-02,
+SCA-WND-38, SCA-290C-FOLLOWUPS); open 47 → 52, closed 761 → 1004, no state line 318 → 102.
 """
 import argparse
 import json
@@ -111,6 +123,10 @@ _SEP_ONLY = re.compile(r"^[\s*·+,;&]*(?:NEW|and|existing candidates?|"     # "A
                        r"[\s*·+,;&]*$")
 _PAREN = re.compile(r"\([^()]*\)")
 _STATUS_COLS = ("status", "now", "state")
+# [BUG-CENSUS-STATUS-NEXT-1] a header cell whose first word is one of _STATUS_COLS ("status / next"); an open cell's
+# arrow to a Kanban row or a route (prose's _ARROW / _KANBAN_ARROW routed forms)
+_STATUS_HEAD = re.compile(r"^(?:%s)\b" % "|".join(_STATUS_COLS))
+_CELL_ROUTED = re.compile(r"→\s*\**\s*(?:ROUTE\b|\d{3,5}[a-z]?\w*\b)|→[^→.;]{0,30}?\bKanban\s+\**\s*\d{3,5}")
 # [BUG-CENSUS-STATUS-1]
 _BOLD = re.compile(r"\*\*([^*]{2,160}?)\*\*")
 _KANBAN_ARROW = re.compile(r"→[^→.;]{0,30}?\bKanban\s+\**\s*\d{3,5}")
@@ -178,6 +194,23 @@ def _top_level(line: str, ms: list) -> list:
             j += 1
         i = j
     return keep
+
+
+def _status_col(header: list) -> Optional[int]:
+    """[BUG-CENSUS-STATUS-NEXT-1] the index of the first header cell whose first word is status / now / state."""
+    return next((i for i, h in enumerate(header or ()) if _STATUS_HEAD.match(h)), None)
+
+
+def _cell_state(now: str) -> Optional[str]:
+    """A status cell's state: its last state word; an open one followed by an arrow to a Kanban row or a route is
+    ROUTED [BUG-CENSUS-STATUS-NEXT-1]."""
+    words = list(_CELL_STATE.finditer(now))
+    if not words:
+        return None
+    st = words[-1].group(1)
+    if CLASS_OF.get(st) == "open" and _CELL_ROUTED.search(now[words[-1].end():]):
+        return "ROUTED"
+    return st
 
 
 def _wait(text: str) -> Optional[tuple]:
@@ -248,33 +281,35 @@ def parse(text: str) -> dict:
             header = [c.lower() for c in _cells(line)]
         prev_table = is_table
         found = []
-        if is_table and header and set(header) & set(_STATUS_COLS) and not re.match(r"^\s*\|[\s:|-]+\|\s*$", line):
+        col = _status_col(header) if is_table else None           # [BUG-CENSUS-STATUS-NEXT-1] "Status / Next"
+        if is_table and col is not None and not re.match(r"^\s*\|[\s:|-]+\|\s*$", line):
             c = _cells(line)
-            col = next(i for i, h in enumerate(header) if h in _STATUS_COLS)
             ids = _ID.findall(" ".join(c[:2]))
             if ids and col < len(c):
                 now = _WAS.split(c[col], 1)[0]            # [BUG-CENSUS-CLOSED-READS-1] after "was:" is history
-                words = _CELL_STATE.findall(now)
                 sev_col = next((i for i, h in enumerate(header) if h == "severity"), None)
                 sev = _SEV.search(c[sev_col]) if sev_col is not None and sev_col < len(c) else None
-                found.append((ids[0], words[-1] if words else None, " | ".join(c[1:3]),
-                              sev.group(1) if sev else None, now))
+                found.append((ids[0], _cell_state(now), " | ".join(c[1:3]),
+                              sev.group(1) if sev else None, now, "table"))
         else:
+            kind = "heading" if line.startswith("#") else "prose"
             for i, state, seg, wseg in _occurrences(line):
                 s = _SEV.search(seg)
-                found.append((i, state, seg, s.group(1) if s else None, wseg))
-        for i, state, seg, sev, wseg in found:
+                found.append((i, state, seg, s.group(1) if s else None, wseg, kind))
+        for i, state, seg, sev, wseg, kind in found:
             r = recs.setdefault(i, {"id": i, "state": None, "cls": "none", "sev": None, "line": n, "text": "",
                                     "wait_kind": None, "wait": None})
             if r["sev"] is None and sev is not None:
                 r["sev"] = int(sev)
-            if r["state"] is None and state:
+            yields = (kind == "table" and state and r.get("_from") == "heading" and r["cls"] == "open"
+                      and CLASS_OF.get(state) == "closed")         # [BUG-CENSUS-STATUS-NEXT-1] own row over a title
+            if (r["state"] is None and state) or yields:
                 w = _wait(wseg) if CLASS_OF.get(state) == "open" else None
                 tp = _TEST_PATH.search(seg) if i.startswith(FLAKY_PREFIX) else None
                 r.update(state=state, cls=CLASS_OF.get(state, "none"), line=n,
                          text=re.sub(r"[*`]", "", seg).strip(" .:;—-")[:160],
                          wait_kind=w[0] if w else None, wait=w[1] if w else None,
-                         path=tp.group(1) if tp else None, date=block_date)
+                         path=tp.group(1) if tp else None, date=block_date, _from=kind)
                 r["_seek"] = r["cls"] == "open" and not w
             elif r.get("_seek"):                  # a bare sweep line: the newest older open line gives the words
                 if state and CLASS_OF.get(state) != "open":
@@ -287,6 +322,7 @@ def parse(text: str) -> dict:
                     r["sev"] = int(sev)
     for r in recs.values():
         r.pop("_seek", None)
+        r.pop("_from", None)
         r.setdefault("path", None)
         r.setdefault("date", None)
     return recs
