@@ -8,7 +8,8 @@ Prints one EOS_Protocol §9 row, every cell with its source:
 A number this script cannot produce from a log is written `not measured — <reason>`, never 0 (EOS §9). This slice
 measures cell 5 (denials) from logs/opx/denials.ndjson, which executor/hooks/kill_switch.sh and
 executor/hooks/denial_log.py write; cells 1–4 say what they wait for. The Bash sandbox is not running (Kanban 392),
-so cell 5 always says so. Times are UTC; `--since` / `--until` take ISO 8601 (a time without a zone is UTC).
+so cell 5 always says so. Times are UTC inside; `--since` / `--until` take ISO 8601 with an offset or Z; a time
+without a zone is the box's local time, said on stderr ([OPX5-SINCE-LOCAL-1] below).
 
 [OPX5-CELLS-1-3] (Kanban 1379; retro S7-CORE-77 P6; reproduces the S7-CORE-77 hand count, Retrospective §OPX-5
 footnote) Cells 1 and 3 from the route logs and git, seeded from ~/_eos/s7core77/laneEOSC/fires.py.
@@ -46,10 +47,25 @@ ORCH-PREFIRE-RENAME-1) from it. No file: the cell says "not measured" exactly as
 12 routes on 12-16): with `--stages <finish-stages.jsonl>` (main(): default ~/_eos/<session as s7coreNN>/
 finish-stages.jsonl) cell 4 adds "finisher reds <n> across <m> route(s) (step <k> <n> …)" — each stage line `red at
 step <k>` / `dry red at step <k>` in the window. No file: nothing added.
+[OPX5-FIX-CAUSE-1] S7-CORE-89 Lane E4 (L-882; George 2026-12-19 11:11 ET "agree with all recs", D-S7CORE89-05): the
+S7-CORE-88 row named 00psv4d for the red at clinical-mp 773f21a8 — RMV1's header carries 773f21a8 (the red gate's sha:
+psv4d's merge), fc587e30 (MFT1's merge, on "red-main fix of MFT1 `fc587e30`") and the predecessor 773f21a, and the
+latest matched route won; the fix's own measured cause (its `- **Cause:**` line: "MFT1 (`d4242f62`, merged
+`fc587e30` …") was MFT1. A declared fix brief now names its culprit from its own cause first: (1) the shas after
+"fix of" on a `## ` header line (`## Kanban: … (red-main fix of MFT1 `fc587e30`)`), then (2) the shas on the brief's
+first Cause line (`- **Cause …:**`, `**Measured cause:**`, `Cause:`), each in the order written — the first one that
+names a window route merged before the fix is the culprit. Only when neither names one: every header sha, the latest
+route, as before. The cell's words are unchanged. OPX5_FIX_CAUSE=off: every header sha, the latest route, as before.
+[OPX5-SINCE-LOCAL-1] S7-CORE-89 Lane E4 (the S7-CORE-89 EOS gather; D-S7CORE89-05): `--since 2026-12-18T23:17:00`
+(meant ET) was read as UTC = 18:17 ET and the row said CFR 0/16 and "1 open: nightly 773f21a" (the S7-CORE-88 red)
+where `--since 2026-12-18T23:17:00-05:00` says CFR 0/11 and no red. A `--since` / `--until` with no zone is now read as
+the box's local time — the zone the route logs and the EOS are written in — and one stderr line says the reading
+(stdout stays the one row). OPX5_SINCE_TZ=utc reads it as UTC, the old reading.
 """
 
 import argparse
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -64,6 +80,10 @@ OPX_CLASSES = ("OPX-1", "OPX-2", "OPX-3")                            # A12–A14
 DECLARED = re.compile(r"^##[ \t]+(?:Red-on-main fix|Fixes route)[ \t]*:", re.M)   # [OPX5-DECLARED-FIX-1]
 HEADER_LINE = re.compile(r"^##[ \t]+[^\n]*$", re.M)
 HEX = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+FIX_OF = re.compile(r"\bfix of\b([^\n]*)", re.I)                     # [OPX5-FIX-CAUSE-1] on a `## ` header line
+CAUSE_LINE = re.compile(r"^[ \t]*(?:[-*][ \t]+)?(?:\*\*)?(?:Measured[ \t]+)?Cause\b[^\n]*$", re.M | re.I)
+FIX_CAUSE_VAR = "OPX5_FIX_CAUSE"
+SINCE_TZ_VAR = "OPX5_SINCE_TZ"                                       # [OPX5-SINCE-LOCAL-1]
 STAGE_RED = re.compile(r"\bred at step (\d+)")                       # [OPX5-FINISHER-REDS-1]
 HEADER_CHARS = 6000
 REPOS_REL = Path("config") / "repos.yaml"
@@ -406,16 +426,30 @@ def _fix_for(merges: dict, repo: str, pdir: str, after: datetime, files: list, p
     return None
 
 
+def brief_text(orch_dir: Path, stem: str) -> str:
+    """[OPX5-FIX-CAUSE-1] the fired brief's text (queue/done, then queue), '' when there is none."""
+    for d in (orch_dir / "queue" / "done", orch_dir / "queue"):
+        try:
+            return (d / f"{stem}.md").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+    return ""
+
+
 def brief_header(orch_dir: Path, stem: str) -> str:
     """[OPX5-DECLARED-FIX-1] the `## ` header lines in the first HEADER_CHARS of the fired brief (queue/done, then
     queue), '' when there is none."""
-    for d in (orch_dir / "queue" / "done", orch_dir / "queue"):
-        try:
-            text = (d / f"{stem}.md").read_text(encoding="utf-8", errors="replace")[:HEADER_CHARS]
-        except OSError:
-            continue
-        return "\n".join(HEADER_LINE.findall(text))
-    return ""
+    return "\n".join(HEADER_LINE.findall(brief_text(orch_dir, stem)[:HEADER_CHARS]))
+
+
+def cause_shas(text: str, head: str) -> list:
+    """[OPX5-FIX-CAUSE-1] the fix brief's own cause, as sha lists in the order they are tried: the shas after "fix
+    of" on its `## ` header lines, then the shas on its first Cause line — each list in the order written; empty
+    lists dropped."""
+    tiers = [[h for line in head.splitlines() for m in [FIX_OF.search(line)] if m for h in HEX.findall(m.group(1))]]
+    m = CAUSE_LINE.search(text)
+    tiers.append(HEX.findall(m.group(0)) if m else [])
+    return [t for t in tiers if t]
 
 
 def branch_commits(project_dir: str, sha: str) -> list:
@@ -430,21 +464,31 @@ def branch_commits(project_dir: str, sha: str) -> list:
 
 def declared_culprit(orch_dir: Path, pdir: str, fix: str, mine: dict, reach: dict):
     """[OPX5-DECLARED-FIX-1] the merged route a `## Red-on-main fix:` / `## Fixes route:` brief names, or None."""
-    head = brief_header(orch_dir, fix)
+    text = brief_text(orch_dir, fix)
+    head = "\n".join(HEADER_LINE.findall(text[:HEADER_CHARS]))
     if not head or not DECLARED.search(head):
         return None
     cands = set(HEX.findall(head))
-    if not cands:
+    tiers = [] if os.environ.get(FIX_CAUSE_VAR, "").strip().lower() == "off" else cause_shas(text, head)
+    if not cands and not tiers:
         return None
     fix_at = mine[fix]["at"]
-    best = None
+    before = []
     for s, mg in mine.items():
         if s == fix or mg["at"] >= fix_at:
             continue
         if s not in reach:
             reach[s] = set(mg["shas"]) | {c for sha in mg["shas"] for c in branch_commits(pdir, sha)}
+        before.append(s)
+    for tier in tiers:                                   # [OPX5-FIX-CAUSE-1] the fix's own cause, in the order written
+        for c in tier:
+            named = [s for s in before if any(full.startswith(c) for full in reach[s])]
+            if named:
+                return max(named, key=lambda s: mine[s]["at"])
+    best = None
+    for s in before:
         if any(full.startswith(c) for c in cands for full in reach[s]):
-            if best is None or mg["at"] > mine[best]["at"]:
+            if best is None or mine[s]["at"] > mine[best]["at"]:
                 best = s
     return best
 
@@ -593,6 +637,21 @@ def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=N
     return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
 
 
+def cli_time(text: str, flag: str) -> datetime:
+    """[OPX5-SINCE-LOCAL-1] a CLI time as UTC: with an offset or Z as written; with no zone the box's local time, said
+    on stderr (OPX5_SINCE_TZ=utc: UTC, the old reading, said too)."""
+    t = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    if t.tzinfo is not None:
+        return t.astimezone(timezone.utc)
+    if os.environ.get(SINCE_TZ_VAR, "").strip().lower() == "utc":
+        print(f"opx5: {flag} {text} has no zone — read as UTC ({SINCE_TZ_VAR}=utc)", file=sys.stderr)
+        return t.replace(tzinfo=timezone.utc)
+    loc = t.astimezone()
+    print(f"opx5: {flag} {text} has no zone — read as the box's local time {loc.isoformat()} (OPX5-SINCE-LOCAL-1; "
+          f"write the offset to be explicit)", file=sys.stderr)
+    return loc.astimezone(timezone.utc)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--session", required=True)
@@ -601,8 +660,8 @@ def main(argv=None) -> int:
     ap.add_argument("--orch-dir", default=str(Path.home() / "spectricom-orchestrator"))
     ap.add_argument("--stages", help="the session's finish-stages.jsonl (default ~/_eos/<s7coreNN>/finish-stages.jsonl)")
     a = ap.parse_args(argv)
-    since = utc(a.since)
-    until = utc(a.until) if a.until else datetime.now(timezone.utc)
+    since = cli_time(a.since, "--since")
+    until = cli_time(a.until, "--until") if a.until else datetime.now(timezone.utc)
     if until < since:
         print("opx5: --until is before --since", file=sys.stderr)
         return 2

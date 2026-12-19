@@ -98,13 +98,26 @@ into place; its base is read again and must be live main. pin_leg then runs the 
 main changed since the base (the legs' inputs that moved); every spec leg not re-run is named on one line with the base
 its log ran at — never silently. A patch that no longer applies at live main stays the step-3 red it was.
 FINISH_RECUT=off keeps the BLOCKED stop, said.
+[FINISH-SINGLE-RUN-1] S7-CORE-89 Lane E4 (L-874; George 2026-12-19 11:11 ET "agree with all recs", D-S7CORE89-05;
+RA-3: only adds a check): PSV4D 12-18 15:25 — a full finish started beside a live `--no-legs` run of the same brief,
+13 s of overlap before the mint, killed by hand (PID 107043); since then each lane's launch script guarded it by hand
+(`pgrep -f "^python3 scripts/finish_route.py <route.json>"`), which matches one spelling of one spec only. Every run
+(--preview, --dry, --no-legs, --rows, full) now first takes an exclusive non-blocking flock on
+`<session>/finish-live/<brief>.lock` (spec `run_lock` overrides; the session = the folder holding briefs_dir), keyed by
+the enqueue name, so two specs or two spellings of one brief share it. Held by a live run ⇒ one "⊘ run lock: another
+finish_route run of <brief> is alive — pid <n> since <time> (<argv>)" line and exit 4: nothing run, written, minted or
+staged (the live run's stage lines stay its own; not an attempt). The kernel drops the lock when its holder dies, so a
+lock file left by a dead pid never blocks; the legs do not inherit it. A lock that cannot be made (folder not
+writable) is said and the run goes on, as before. FINISH_SINGLE_RUN=off takes no lock, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
 (FINISH-PREVIEW-1), repo_dir + merge_target (default: the brief's #!queue repo in config/repos.yaml), orch_dir,
-kanban_dir, min_gap_s (never below 60), max_wait_s. Placeholders in the draft and the row files: {ROW1}…, {SHA},
-{SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry clean), 1 a red, 2 usage,
-3 BLOCKED(environment) (FINISH-FRESH-TREE-1: not a product attempt).
+kanban_dir, min_gap_s (never below 60), max_wait_s, run_lock (FINISH-SINGLE-RUN-1). Placeholders in the draft and
+the row files: {ROW1}…, {SHA}, {SHA8}, {BASE7}, {LEG:<name>} (that leg's last summary line). Exit 0 done (or --dry
+clean), 1 a red, 2 usage,
+3 BLOCKED(environment) (FINISH-FRESH-TREE-1: not a product attempt), 4 another run of this brief is alive
+(FINISH-SINGLE-RUN-1: nothing run).
 """
 import argparse
 import json
@@ -180,6 +193,60 @@ T="$OLD"; [ -e "$T" ] && T="$T.$$"
 mv "$D" "$T"; mv "$N" "$D"
 echo "re-cut $D at $S; old tree kept at $T"
 '''
+# [FINISH-SINGLE-RUN-1] one live run per brief: an flock on <session>/finish-live/<brief>.lock
+SINGLE_VAR = "FINISH_SINGLE_RUN"
+LIVE_DIR = "finish-live"
+EXIT_LIVE = 4
+
+
+def run_lock_path(spec: dict) -> Path:
+    """[FINISH-SINGLE-RUN-1] the brief's run lock: the spec's `run_lock`, else <session>/finish-live/<brief>.lock (the
+    session = the folder holding briefs_dir) — keyed by the enqueue name, so two specs of one brief share it."""
+    if spec.get("run_lock"):
+        return Path(os.path.expanduser(spec["run_lock"]))
+    return Path(os.path.dirname(spec["briefs_dir"].rstrip("/"))) / LIVE_DIR / ("%s.lock" % spec["brief"])
+
+
+class RunLock:
+    """[FINISH-SINGLE-RUN-1] an exclusive, non-blocking flock held for the whole run. The kernel drops it when the
+    holder's process dies, so a lock file a dead pid left never blocks; the fd is not inherited by the legs (Python
+    opens it close-on-exec), so a leg that outlives its finisher holds nothing. The file carries the holder's pid,
+    start time and argv for the refusal line; it is never deleted (an unlink would let two runs lock two inodes)."""
+
+    def __init__(self, path: Path):
+        self.path, self.fd = Path(path), None
+
+    def acquire(self) -> Optional[str]:
+        """None when taken (or when it cannot be made — said by the caller); else the live holder, in words."""
+        import fcntl
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                held = json.loads(os.pread(fd, 4096, 0).decode("utf-8", "replace") or "{}")
+            except ValueError:
+                held = {}
+            os.close(fd)
+            return "pid %s since %s (%s)" % (held.get("pid", "?"), held.get("at", "?"),
+                                             " ".join(held.get("argv") or [])[:200] or "argv not recorded")
+        except OSError:
+            os.close(fd)
+            raise
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, json.dumps({"pid": os.getpid(), "at": datetime.now().isoformat(timespec="seconds"),
+                                  "argv": sys.argv}).encode("utf-8"), 0)
+        self.fd = fd
+        return None
+
+    def release(self) -> None:
+        if self.fd is not None:
+            try:
+                os.ftruncate(self.fd, 0)
+            finally:
+                os.close(self.fd)                 # closing drops the flock
+                self.fd = None
 
 
 def own_node_modules(tree) -> list:
@@ -1063,6 +1130,27 @@ class Finisher:
         self.say("· step 7 enqueue: prefire --enqueue exit 0; enqueued %s (rows %s)" % (dest.name, ", ".join(nums)))
 
     def run(self) -> int:
+        """[FINISH-SINGLE-RUN-1] the run lock first: another live run of this brief ⇒ one ⊘ line, exit 4, nothing run,
+        written or staged (the live run's stage lines stay its own)."""
+        if os.environ.get(SINGLE_VAR, "").strip().lower() == "off":
+            self.say("· run lock: %s=off — a second live run of this brief is not refused, said" % SINGLE_VAR)
+            return self.run_locked()
+        lock = RunLock(run_lock_path(self.s))
+        try:
+            holder = lock.acquire()
+        except (OSError, ImportError) as e:
+            self.say("· run lock %s not taken (%s) — running without it, said" % (lock.path, e))
+            return self.run_locked()
+        if holder:
+            self.say("⊘ run lock: another finish_route run of %s is alive — %s; not starting a second (L-874, lock %s)"
+                     % (self.s["brief"], holder, lock.path))
+            return EXIT_LIVE
+        try:
+            return self.run_locked()
+        finally:
+            lock.release()
+
+    def run_locked(self) -> int:
         self.work.mkdir(parents=True, exist_ok=True)
         pre = "dry " if self.dry else ""
         self.stage(pre + "started")                       # [LANE-STRANDED-LINE-1]
