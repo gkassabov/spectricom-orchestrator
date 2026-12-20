@@ -104,6 +104,25 @@ counts — the buildable rows grouped by (stem class, feature area), one group c
     buildable with "probe unreadable" when the file or repo cannot be read.
 Without `--bundle` nothing here runs and the output is as before. Both config files' text and the queue listing join
 the cache key when `--bundle` is given.
+[BUG-CENSUS-STALE-1] [BUG-CENSUS-SKIP-1] [BUG-CENSUS-NEXT-SOURCE-1] (S7-CORE-91 Lane OE2 — census v2; Lane CN 21:03 ET,
+the first live `--bundle`: all 3 offered rows were dropped by hand — SCA-GATE-PIN-REACH-1 fixed by orchestrator
+9c40c509 / Kanban 1487-1488 merged; two flaky rows out of the 14-day window waiting on their next sighting; the next areas
+were accepted edges and George-enqueued data routes). With `--bundle`, after the queue / probe checks and before the
+pick, every buildable row is triaged; the two count lines stay as before and the triage prints after the bundle block:
+  close these  (fix merged — verify, then close the registry row; never offered) — an on-the-Kanban row whose every
+               naming Kanban row is MERGED / DONE / CLOSED; or a buildable, non-flaky row whose 2+-word run of its own
+               ID words (prefix, source tags and trailing number dropped; 7+ chars) a MERGED / DONE / CLOSED Kanban row's
+               Item names, in any repo (the row's `repo <name>` is said) — SCA-GATE-PIN-REACH-1 ↔ 1487 / 1488 "PIN-REACH";
+  skipped      (not offered, one line each with its reason) — its row says "accepted"; it waits on an enqueue ("George
+               enqueues", "<x>-enqueued", "→ next … route / pass / sweep"); a config_flag owner of config/bug_areas.yaml
+               `owners` matches and that flag is true on a repo in repos.yaml (`overload` ↔ overload_rerun); or a
+               SCA-FLAKY-… row that says "next sighting" has no sighting in the last 14 days of
+               sit-archive/flake-ledger.json (`--flake-ledger`; unreadable ⇒ not skipped). A row whose own text is only a
+               list separator ("A and B (…)") reads the rest of its registry line.
+  short        no blocker and no area with 3 buildable rows ⇒ no padded candidate: the block says so and names the next
+               source to sweep — the Kanban backlog (PROPOSED / BACKLOG rows of the board, how many say "brief owed";
+               scripts/kanban_census.py), then the Roadmap rows; the "short" status, the largest group and its rows stay
+               in --json.
 """
 import argparse
 import hashlib
@@ -112,6 +131,7 @@ import re
 import subprocess
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -189,6 +209,17 @@ ZEROS_DEFAULT = {"SAFETY": "0000000", "L": "000000", "DRK": "000000", "ORCH": "0
 REPO_DEFAULT = {"SAFETY": "clinical-mp", "L": "clinical-mp", "DRK": "clinical-mp", "ORCH": "orchestrator",
                 "CLINICAL": "clinical-mp", "YORSIE": "yorsie"}
 _SOURCE_TOKEN = re.compile(r"^(?:T\d[A-Z]?|UAT|S\d+S\d+|S\d+CORE\d+|\d+[A-Z]?|F\d+|R\d+)$")
+# [BUG-CENSUS-STALE-1] / [BUG-CENSUS-SKIP-1] / [BUG-CENSUS-NEXT-SOURCE-1]
+MERGED_WORDS = ("MERGED", "DONE", "CLOSED")
+BACKLOG_WORDS = ("PROPOSED", "BACKLOG")
+PHRASE_MIN_CHARS = 7
+_REPO_WORD = re.compile(r"\brepo\s+([a-z][\w-]*)")
+_ACCEPTED = re.compile(r"(?<!not )\baccepted\b", re.IGNORECASE)
+_ENQUEUE_WAIT = re.compile(r"\bGeorge enqueues?\b|\b\w+-enqueued\b|→\s*(?:[\w-]+,\s*)?next\b[^|;→]{0,40}?\b(?:route|pass|sweep)\b",
+                           re.IGNORECASE)
+_NEXT_SIGHTING = re.compile(r"\bnext sighting\b", re.IGNORECASE)
+FLAKE_LEDGER_DEFAULT = ROOT / "sit-archive" / "flake-ledger.json"
+FLAKE_WINDOW_DAYS = 14
 
 
 def newest(kdir: Path, family: str) -> Optional[tuple]:
@@ -668,6 +699,12 @@ def render_bundle(b: dict, lo: int = BUNDLE_MIN, hi: int = BUNDLE_MAX) -> str:
              "blocker": "blocker: a SAFETY / P0–P1 slice may ride with 1–2 rows (BUNDLE RULE)",
              "short": (f"short: no area has {lo} buildable rows — fold siblings from the Kanban / Roadmap of this area "
                        f"or hold ~30 min (BUNDLE RULE)")}[b["status"]]
+    if b["status"] == "short":                                 # [BUG-CENSUS-NEXT-SOURCE-1] no padded candidate
+        src = b.get("next_source") or "the Kanban backlog (python3 scripts/kanban_census.py) — then the Roadmap rows"
+        return "\n".join([f"next bundle: none full — short: no area has {lo} buildable rows (largest {b['stem_class']}/"
+                          f"{b['area']} {len(b['rows'])}) — no padded candidate; sweep next: {src}; or hold ~30 min "
+                          f"(BUNDLE RULE)",
+                          "areas: " + " · ".join(f"{g['stem_class']}/{g['area']} {g['n']}" for g in b["groups"][:12])])
     out = [f"next bundle: {b['stem_class']} `{b['zeros']}` → {b['repo']} · area {b['area']} · {len(b['rows'])} row(s) "
            f"({words})"]
     for r in b["rows"]:
@@ -677,6 +714,183 @@ def render_bundle(b: dict, lo: int = BUNDLE_MIN, hi: int = BUNDLE_MAX) -> str:
     rest = [g for g in b["groups"] if (g["stem_class"], g["area"]) != (b["stem_class"], b["area"])]
     if rest:
         out.append("other areas: " + " · ".join(f"{g['stem_class']}/{g['area']} {g['n']}" for g in rest[:12]))
+    return "\n".join(out)
+
+
+def kanban_merged(lines: list) -> list:
+    """[BUG-CENSUS-STALE-1] [(row, state word, Item cell)] of every numbered Kanban row whose State's first word is
+    MERGED / DONE / CLOSED (any case). Read-only."""
+    out = []
+    for l in lines:
+        m = _KROW.match(l)
+        if not m or not l.endswith(" |"):
+            continue
+        c = kanban_row.split_cells(l)
+        if len(c) < kanban_row.STATE_COL:
+            continue
+        st = (re.findall(r"[A-Za-z]+", c[kanban_row.STATE_COL - 1]) or ["?"])[0]
+        if st.upper() in MERGED_WORDS:
+            out.append((m.group(1), st, c[1]))
+    return out
+
+
+def id_phrases(rid: str) -> list:
+    """[BUG-CENSUS-STALE-1] the ID's own runs of 2+ words (prefix, source tags and a trailing number dropped), 7+ chars,
+    longest first: SCA-GATE-PIN-REACH-1 → GATE-PIN-REACH, GATE-PIN, PIN-REACH."""
+    ws = rid.split("-")[1:]
+    if ws and ws[-1].isdigit():
+        ws = ws[:-1]
+    ws = [w for w in ws if not _SOURCE_TOKEN.match(w)]
+    runs = {"-".join(ws[i:j]) for i in range(len(ws)) for j in range(i + 2, len(ws) + 1)}
+    return sorted((p for p in runs if len(p) >= PHRASE_MIN_CHARS), key=lambda p: (-len(p), p))
+
+
+def stale(c: dict, merged: list) -> list:
+    """[BUG-CENSUS-STALE-1] the rows whose fix is merged, moved out of c["board"] / c["buildable"] (never offered), each
+    with its words in r["stale"]: an on-the-Kanban row every naming row of which is MERGED / DONE / CLOSED; a buildable,
+    non-flaky row whose ID words (id_phrases) a merged Kanban row's Item names — any repo."""
+    out = []
+    for r in c.get("board") or []:
+        b = r.get("board") or []
+        if b and all(x.split(" ", 1)[-1].upper() in MERGED_WORDS for x in b):
+            r["stale"] = f"Kanban {', '.join(b[:3])} — every row naming it is merged"
+            out.append(r)
+    for r in c.get("buildable") or []:
+        if r["id"].startswith(FLAKY_PREFIX):
+            continue
+        for p in id_phrases(r["id"]):
+            rx = re.compile(r"(?<![A-Za-z0-9])%s(?![A-Za-z])" % re.escape(p))
+            hits = [(n, st, item) for n, st, item in merged if rx.search(item)]
+            if hits:
+                repos = sorted({m.group(1) for _, _, it in hits for m in [_REPO_WORD.search(it)] if m})
+                r["stale"] = (f"Kanban {', '.join(f'{n} {st}' for n, st, _ in hits[:3])} name {p}"
+                              + (f" (repo {', '.join(repos)})" if repos else ""))
+                out.append(r)
+                break
+    ids = {r["id"] for r in out}
+    for g in ("board", "buildable"):
+        c[g] = [r for r in c.get(g) or [] if r["id"] not in ids]
+    return out
+
+
+def load_owners(path: Optional[Path]) -> list:
+    """[BUG-CENSUS-SKIP-1] [(rx, flag)] from config/bug_areas.yaml `owners` ({pattern, flag}); missing or unreadable is
+    none (load_areas says the error)."""
+    try:
+        d = (yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}) if path and Path(path).is_file() else {}
+        return [(re.compile(o["pattern"], re.IGNORECASE), str(o["flag"])) for o in d.get("owners") or []]
+    except (OSError, yaml.YAMLError, AttributeError, KeyError, TypeError, re.error):
+        return []
+
+
+def repo_flags(config: Optional[Path]) -> dict:
+    """[BUG-CENSUS-SKIP-1] {flag: "<repo>"} for every key that is `true` on a repo of repos.yaml (first repo by name)."""
+    try:
+        repos = ((yaml.safe_load(Path(config).read_text(encoding="utf-8")) or {}).get("repos") or {}) if config else {}
+    except (OSError, yaml.YAMLError):
+        return {}
+    out: dict = {}
+    for name, r in sorted(repos.items() if isinstance(repos, dict) else []):
+        for k, v in (r.items() if isinstance(r, dict) else []):
+            if v is True:
+                out.setdefault(str(k), name)
+    return out
+
+
+def flake_files(path: Optional[Path], today: Optional[date] = None) -> Optional[list]:
+    """[BUG-CENSUS-SKIP-1] the test files sit-archive/flake-ledger.json saw in the last FLAKE_WINDOW_DAYS days; None
+    when the ledger cannot be read (then no flaky row is skipped)."""
+    try:
+        repos = json.loads(Path(path).read_text(encoding="utf-8"))["repos"]
+        cut = ((today or date.today()) - timedelta(days=FLAKE_WINDOW_DAYS)).isoformat()
+        return sorted({f for files in repos.values() for f, seen in (files or {}).items()
+                       for x in seen or () if isinstance(x, dict) and str(x.get("at") or "")[:10] >= cut})
+    except (OSError, TypeError, ValueError, KeyError, AttributeError):
+        return None
+
+
+def _stem(file: str) -> str:
+    """flake_census.stem_key: `…/prescribe-checks-reach-1.test.tsx` → PRESCRIBE-CHECKS-REACH-1."""
+    name = re.sub(r"\.(?:test|spec)\.[cm]?[jt]sx?$", "", str(file).rsplit("/", 1)[-1])
+    return re.sub(r"[^A-Z0-9]+", "-", name.upper()).strip("-")
+
+
+def row_text(r: dict, lines: Optional[list]) -> str:
+    """[BUG-CENSUS-SKIP-1] the row's own text, plus: a table row whose first two cells name the ID → the whole row (its
+    Status cell says "accepted" / "→ next data route"); a text that is only a list separator ("and") → the rest of
+    its registry line."""
+    t = r.get("text") or ""
+    if not lines or not 0 < (r.get("line") or 0) <= len(lines):
+        return t
+    raw = lines[r["line"] - 1]
+    if raw.lstrip().startswith("|") and r["id"] in " ".join(_cells(raw)[:2]):
+        return f"{t} {raw}"
+    i = raw.find(r["id"])
+    if len(re.sub(r"[\W_]+", "", t)) < 6 and i >= 0:
+        return raw[i + len(r["id"]):]
+    return t
+
+
+def skip_reason(r: dict, text: str, owners: list, flags: dict, files: Optional[list]) -> Optional[str]:
+    """[BUG-CENSUS-SKIP-1] why a buildable row is not offered, or None."""
+    if _ACCEPTED.search(text):
+        return "accepted — its row says so"
+    m = _ENQUEUE_WAIT.search(text)
+    if m:
+        return f'waits on an enqueue — "{m.group(0).strip()}"'
+    for rx, flag in owners:
+        if rx.search(text) and flag in flags:
+            return f"owned by config — repos.yaml {flags[flag]} {flag}: true"
+    if r["id"].startswith(FLAKY_PREFIX) and _NEXT_SIGHTING.search(text) and files is not None:
+        k = re.sub(r"-\d+$", "", r["id"][len(FLAKY_PREFIX):])
+        if not any(f in text or k == _stem(f) or k.startswith(_stem(f) + "-") for f in files):
+            return (f"flaky, no sighting in the last {FLAKE_WINDOW_DAYS} days (flake ledger) — its row says the next "
+                    f"sighting routes it")
+    return None
+
+
+def triage(c: dict, *, merged: list, lines: dict, owners: list, flags: dict, files: Optional[list]) -> None:
+    """[BUG-CENSUS-STALE-1] / [BUG-CENSUS-SKIP-1] c["stale"] (close these) and c["skipped"] (with r["skip"]) moved out
+    of c["buildable"] before the pick; `lines` = {registry file name: its lines}."""
+    c["stale"] = stale(c, merged)
+    keep, skipped = [], []
+    for r in c["buildable"]:
+        why = skip_reason(r, row_text(r, lines.get(r.get("file"))), owners, flags, files)
+        if why:
+            r["skip"] = why
+            skipped.append(r)
+        else:
+            keep.append(r)
+    c["buildable"], c["skipped"] = keep, skipped
+
+
+def backlog_source(lines: list, fname: str) -> str:
+    """[BUG-CENSUS-NEXT-SOURCE-1] the next source to sweep when no area is full: the board's PROPOSED / BACKLOG rows."""
+    n = owed = 0
+    for l in lines or []:
+        m = _KROW.match(l)
+        if not m or not l.endswith(" |"):
+            continue
+        c = kanban_row.split_cells(l)
+        if len(c) < kanban_row.STATE_COL:
+            continue
+        st = (re.findall(r"[A-Za-z]+", c[kanban_row.STATE_COL - 1]) or ["?"])[0]
+        if st.upper() in BACKLOG_WORDS:
+            n += 1
+            owed += "brief owed" in l.lower()
+    return (f"the Kanban backlog — {n} PROPOSED / BACKLOG row(s) in {fname}, {owed} saying \"brief owed\" "
+            f"(python3 scripts/kanban_census.py) — then the Roadmap rows")
+
+
+def render_triage(c: dict) -> str:
+    """[BUG-CENSUS-STALE-1] / [BUG-CENSUS-SKIP-1] the two triage lists, one line per row."""
+    out = []
+    if c.get("stale"):
+        out.append("close these — fix merged, registry still open (verify, then close; not offered):")
+        out += [f"  {r['id']} ({r['product']} line {r['line']}) — {r['stale']}" for r in c["stale"]]
+    if c.get("skipped"):
+        out.append("skipped — not offered:")
+        out += [f"  {r['id']} ({r['product']} line {r['line']}) — {r['skip']}" for r in c["skipped"]]
     return "\n".join(out)
 
 
@@ -736,6 +950,8 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("--areas-file", default=str(AREAS_FILE_DEFAULT))
     ap.add_argument("--probes-file", default=str(PROBES_FILE_DEFAULT))
     ap.add_argument("--queue-dir", default=str(QUEUE_DIR_DEFAULT))
+    ap.add_argument("--flake-ledger", default=str(FLAKE_LEDGER_DEFAULT),
+                    help="with --bundle: the 14-day flake ledger read for flaky rows that wait on a next sighting")
     a = ap.parse_args(argv)
     kdir = Path(a.kanban_dir) if a.kanban_dir else kanban_write.kanban_dir(Path(a.config))
     products = list(FAMILIES) if a.product == "all" else [a.product]
@@ -758,7 +974,7 @@ def main(argv: Optional[list] = None) -> int:
         for err in (areas["error"], perr):
             if err:
                 print(f"⚠ {err} — read as empty", file=sys.stderr)
-        for f in (a.areas_file, a.probes_file):
+        for f in (a.areas_file, a.probes_file, a.flake_ledger):    # [BUG-CENSUS-SKIP-1] the ledger too
             try:
                 files += "+" + hashlib.sha256(Path(f).read_bytes()).hexdigest()[:12]
             except OSError:
@@ -780,16 +996,25 @@ def main(argv: Optional[list] = None) -> int:
     except (OSError, UnicodeDecodeError) as e:
         print(f"✗ registry unreadable: {e}", file=sys.stderr)
         return EXIT_UNREADABLE
-    board = None
+    board, blines = None, []
     if bcur:
         try:
-            board = board_rows(bcur[1].read_text(encoding="utf-8").split("\n"))
+            blines = bcur[1].read_text(encoding="utf-8").split("\n")
+            board = board_rows(blines)
         except (OSError, UnicodeDecodeError) as e:
             print(f"⚠ {bcur[1].name} unreadable — Kanban check skipped: {e}", file=sys.stderr)
     c = census(regs, None if a.no_git_check else Path(a.config), board,
                queue_dir=Path(a.queue_dir) if a.bundle else None, probe_specs=specs or None)
     c["board_file"] = bcur[1].name if board is not None else None
+    head = "\n".join(render(c, a.top, True).split("\n")[:2])
+    if a.bundle:                                               # [BUG-CENSUS-STALE-1] / [BUG-CENSUS-SKIP-1]
+        triage(c, merged=kanban_merged(blines), lines={n: t.split("\n") for _, n, t in regs},
+               owners=load_owners(Path(a.areas_file)), flags=repo_flags(Path(a.config)),
+               files=flake_files(Path(a.flake_ledger)))
     b = bundle(c, areas, stem_classes(Path(a.config))) if a.bundle else None
+    if b is not None:                                          # [BUG-CENSUS-NEXT-SOURCE-1]
+        b["next_source"] = (backlog_source(blines, c["board_file"]) if c["board_file"] else
+                            "the Kanban backlog (python3 scripts/kanban_census.py) — then the Roadmap rows")
     if a.json:
         d = {"files": c["files"], "board_file": c["board_file"], "counts": c["counts"],
              "buildable": c["buildable"][:a.top], "named": c["named"], "board": c["board"],
@@ -797,9 +1022,11 @@ def main(argv: Optional[list] = None) -> int:
         if b is not None:
             d["queued"] = c["queued"]
             d["bundle"] = b
+            d["stale"], d["skipped"] = c.get("stale", []), c.get("skipped", [])
         out = json.dumps(d, indent=1)
     elif b is not None:
-        out = "\n".join(render(c, a.top, True).split("\n")[:2]) + "\n" + render_bundle(b)
+        tri = render_triage(c)
+        out = head + "\n" + render_bundle(b) + ("\n" + tri if tri else "")
     else:
         out = render(c, a.top, a.quiet)
     print(out)

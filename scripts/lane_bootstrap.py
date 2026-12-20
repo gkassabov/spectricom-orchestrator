@@ -188,10 +188,33 @@ def bootstrap(session: str, lane: str, repo: str, *, root: Path = ROOT_DEFAULT, 
     say(f"next: fill NEW / SRC in leg.sh, write brief.draft.md + row-1..{rows}.txt, edit in {v['DRY']}, "
         f"bash patch.sh, bash finish.sh dry, then bash finish.sh full")
     try:
-        say("\n" + CARD.read_text(encoding="utf-8").rstrip())
+        card = CARD.read_text(encoding="utf-8")
+        for p in card_missing(card, Path(orch_dir)):            # [LANE-CARD-PATHS-1] said before the card (it stays last)
+            say(f"⚠ lane card names {p} — not found under {orch_dir} (nor a lane script)")
+        say("\n" + card.rstrip())
     except OSError as e:
         say(f"⚠ lane card unreadable ({CARD}): {e}")
     return rc
+
+
+_CARD_PATH = re.compile(r"(?<![\w./-])((?:[\w.-]+/)*[\w-]+\.(?:py|sh|md|ya?ml|json))(?![\w/-])")
+
+
+def card_missing(card: str, orch_dir: Path) -> list:
+    """[LANE-CARD-PATHS-1] every file the card names that does not exist: a path with a folder from the orchestrator
+    root; a bare name at the orchestrator root, or as a lane script (SCRIPTS, route.json), or written elsewhere in the
+    card with its folder (`finish_route.py` ↔ `scripts/finish_route.py`)."""
+    names = sorted(set(_CARD_PATH.findall(card)))
+    full = {n.rsplit("/", 1)[-1] for n in names if "/" in n and (Path(orch_dir) / n).exists()}
+    out = []
+    for n in names:
+        if "/" in n:
+            ok = (Path(orch_dir) / n).exists()
+        else:
+            ok = (Path(orch_dir) / n).exists() or n in SCRIPTS or n == "route.json" or n in full
+        if not ok:
+            out.append(n)
+    return out
 
 
 def main(argv=None) -> int:

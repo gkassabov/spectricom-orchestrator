@@ -6,6 +6,8 @@
 #            (YORSIE for a Yorsie row).
 # With no area match the area is the ID's first word that is not a source tag (T3, UAT, S6S72, S7CORE9, 266, F2 …).
 # Add an area when two rows that belong together land apart; keep patterns narrow (an ID word or a product noun).
+#   owners:  pattern (case-insensitive) + flag [BUG-CENSUS-SKIP-1]: a buildable row whose text matches is skipped
+#            ("owned by config") while that flag is true on a repo in config/repos.yaml.
 areas:
   - {name: flaky-harness, pattern: '^SCA-FLAKY-|\bsource-scanning\b|\bPIN-REACH\b|\bguard test'}
   - {name: visit-summary, pattern: 'POSTSIGN|NEXTSTEPS|\bAfter Sign\b|\bvisit summary\b|\bAVS\b'}
@@ -21,3 +23,5 @@ classes:
   - {class: DRK, pattern: '^SCA-T3-|\bT3 F\d+|\bDr\.? K\b'}
   - {class: L, pattern: '\bLongevity\b|\bHRT\b|\bL tier\b|ANNUAL-PANEL|\bannual panel\b'}
   - {class: ORCH, pattern: '\borchestrator\b|\bprefire\b|\bfinish_route\b|\bqueue daemon\b|T2DRIVER|\bt2-driver\b'}
+owners:
+  - {pattern: '\boverload', flag: overload_rerun}

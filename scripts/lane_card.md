@@ -14,12 +14,12 @@ canon: grep them at the point of use for a rule number, a D-id or an L-id; do no
    red-main fix (the header says which). Take the bundle from `python3 scripts/bug_census.py --bundle` (or the Kanban
    census) — do not spend tokens picking by hand. Stem zeros by class: SAFETY `0000000` · L / Dr K fix `000000` ·
    ORCH `00000` · clinical / Yorsie `00`.
-5. **Legs only through `leg.sh`** (heavy_leg.py under heavy.lock, STOP marker, nightly window). Lean E1: py_compile or
+5. **Legs only through `leg.sh`** (`scripts/heavy_leg.py` under heavy.lock, STOP marker, nightly window). Lean E1: py_compile or
    tsc, the change's own tests (RED on main, GREEN patched), the pinset unedited. Never a full suite.
-6. **Finish only via `finish_route.py`:** `finish.sh dry` (legs, autofill, PIN refresh, `prefire --draft`; nothing
+6. **Finish only via `finish_route.py`** (`scripts/finish_route.py`, run by `finish.sh`): `finish.sh dry` (legs, autofill, PIN refresh, `prefire --draft`; nothing
    minted), then one `finish.sh full` (mint, wait, enqueue). Never mint Kanban rows or enqueue by hand.
 7. **Two failed attempts → stop.** `finish.sh full` refuses a third; report the evidence instead of retrying.
 8. **Log every step** with `log.sh "…"` (lane log + session log, ET). A STOP marker in the session dir: stand down.
 9. **Report (≤150 words):** route stem · rows minted · each brief and what it delivers · anything dropped and why ·
-   `queue_daemon.py status --json` daemon_status + queue_count · your token estimate · slips (DC `$`, live-git refusals)
+   `python3 queue_daemon.py status --json` (repo root, not scripts/) daemon_status + queue_count · your token estimate · slips (DC `$`, live-git refusals)
    · any ask for George with a one-line recommendation.
