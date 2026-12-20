@@ -12,6 +12,9 @@ each step read back by resource id through the pilot's admin client. Productised
   4 rooming  the MA records vitals (BP 142/90), the med's actual use, Ready for provider  → Observation (vitals)
   5 visit    the clinician starts the visit, pastes visit notes, drafts the whole note, reconciles meds,
              Review and finalize                                                          → DocumentReference draft
+             checks (report-only until their first pass, [T1-CHECK-REPORT-ONLY-1]): booked_reason — the booked reason
+             in the Reason for visit row at Start visit and after the draft [T1-BOOKED-REASON-1]; add_problem_in_view —
+             a proposal's Add → a pick → its block on screen, then Undo add [T1-ADD-PROBLEM-IN-VIEW-1]
   6 sign     Enrol + attest, the AI lines reviewed, Sign and submit                       → Composition final,
                                                                                             Encounter finished, enrol Task
   7 baseline Review and assign → Assign plan                                              → CarePlan (longevity)
@@ -78,6 +81,8 @@ T1_DEFAULTS = {
     "draft_land_s": 60,      # [PILOT-T1-SIGN-STEP-1] the landed AI draft's autosave, read back by id
     "avs_wait_s": 300,       # [PILOT-T1-RELEASE-STEP-1] Finalize's after-visit summary settling (AI draft + rewrite, rate-window waits included)
     "sign_ready_s": 60,      # [PILOT-T1-SIGN-BLOCKERS-1] Sign and submit enabled once T1 has answered the bar's holds
+    "rfv_wait_s": 20,        # [T1-BOOKED-REASON-1] the started visit's Reason for visit row showing the booked reason
+    "add_wait_s": 45,        # [T1-ADD-PROBLEM-IN-VIEW-1] Add's condition search (its "Find condition from text" is a model call)
     "refused_owner_ids": ["824403cc", "ab0def82"],
     "refused_names": ["Vance", "Andrew", "Halvorsen"],
 }
@@ -249,6 +254,56 @@ class LaneBusy(StepFail):
         self.runs = runs
 
 
+# ── [T1-CHECK-REPORT-ONLY-1] checks inside a step: report-only until their first pass ──────────────────────────
+# A check is a named look a step takes beside its own read-backs (the escaped-defect gates of report control C31). The
+# boot card's T-levels rule: a new pilot T1 step is report-only until its first pass — so a check that has never passed
+# is recorded (PASS / FAIL, its words, its evidence) and never fails its step; once it has passed in any t1-*.json report
+# in the work dir (as pilot_refresh.green_steps reads steps, ROLLBACK-CHECK-REPORT-ONLY-1) it GATES: its FAIL fails the
+# step, and pilot_refresh then rolls back as for any green step. PILOT_T1_REPORT_ONLY=off ⇒ every check gates.
+CHECK_NAMES = ("booked_reason", "add_problem_in_view")
+
+
+def green_checks() -> set:
+    """The check names that have passed at least once: a PASS in any t1-*.json report's "checks" in the work dir."""
+    out = set()
+    for p in sorted(pr.work_dir().glob("t1-*.json")):
+        for c in (pr.read_json(p).get("checks") or []):
+            if isinstance(c, dict) and c.get("outcome") == "PASS" and c.get("name"):
+                out.add(str(c["name"]))
+    return out
+
+
+def checks_gate_all() -> bool:
+    return os.environ.get(pr.REPORT_ONLY_ENV, "").strip().lower() == "off"
+
+
+def norm_words(s) -> str:
+    return " ".join(str(s or "").lower().split())
+
+
+def reason_words(res: dict) -> list:
+    """[T1-BOOKED-REASON-1] an Encounter's / Appointment's reasonCode as words: each code's text, else its display."""
+    out = []
+    for c in res.get("reasonCode") or []:
+        w = c.get("text") or next((d.get("display") for d in c.get("coding") or [] if d.get("display")), "")
+        if str(w).strip():
+            out.append(str(w).strip())
+    return out
+
+
+# [T1-BOOKED-REASON-1] the Subjective's Reason for visit row (SubjectiveSection → SectionEditor idPrefix "subjective": a
+# real <textarea> in `subjective-row-reason-for-visit`); the whole Subjective's text when the row is not there (free text)
+RFV_ROW_SEL = '[data-testid="subjective-row-reason-for-visit"] textarea'
+SUBJECTIVE_SEL = '[data-testid="section-subjective"]'
+# [T1-ADD-PROBLEM-IN-VIEW-1] EncounterSectionsLayout's proposed problems and the block an Add puts on the visit
+PROPOSAL_ADD_PREFIX = "proposed-problem-add-"
+PROBLEM_BLOCK_PREFIX = "problem-block-"
+SEED_PICK = '[data-testid^="condition-seed-candidate-"]'                        # IcdCodeSearch: "From the visit notes"
+ROW_PICK = '[data-testid^="condition-search-modal-row-"]:not([aria-disabled])'  # IcdCodeSearch testId condition-search-modal
+UNDO_ADD_SEL = '[data-testid="chip-kebab-action-undo-add"]'                    # ChipKebabMenu UNDO_ADD_LABEL
+IN_VIEW_MIN_PX = 40     # at least this much of the added block (or all of a shorter one) on screen
+
+
 def note_json(doc: dict) -> dict:
     """An encounter-draft-v2 DocumentReference's note (its first readable base64 JSON attachment); unreadable → {}."""
     note = {}
@@ -334,15 +389,30 @@ class Fhir:
 
 # ── the browser driver ────────────────────────────────────────────────────────────────────────────────────────
 
-def synth_pw(cfg: dict, host: pr.Host) -> str:
-    """The E1 synthetic password, from the T2 driver unit's environment (else the probe script); never printed."""
+def synth_pw_source(cfg: dict, host: pr.Host) -> tuple:
+    """[T1-SYNTH-PW-EMPTY-FALLBACK-1] (the E1 synthetic password, where it came from: "unit" | "probe script" | "none",
+    the unit's state: "set" | "empty" | "absent" | "unreadable"). An EMPTY value in the T2 driver unit (an earlier rebuild
+    wrote it empty — SCA-T1-T2DRIVER-SYNTH-PW-EMPTY-1) or an Environment line shlex cannot split falls through to the probe
+    script, as ~/_eos/s7core46/t2-rebuild.sh:15-19 does since 11-26. The value is never printed or logged."""
     r = host.run(["systemctl", "--user", "show", cfg["synth_pw_unit"], "-p", "Environment", "--value"])
-    for tok in shlex.split(r.stdout or ""):
+    unit = "absent"
+    try:
+        toks = shlex.split(r.stdout or "")
+    except ValueError:
+        toks, unit = [], "unreadable"
+    for tok in toks:
         if tok.startswith("SYNTH_PW="):
-            return tok.split("=", 1)[1]
+            if tok.split("=", 1)[1]:
+                return tok.split("=", 1)[1], "unit", "set"
+            unit = "empty"
     m = re.search(r"SYNTH_PW=(\S+)", Path(cfg["synth_pw_fallback"]).read_text(encoding="utf-8")
                   if Path(cfg["synth_pw_fallback"]).is_file() else "")
-    return m.group(1) if m else ""
+    return (m.group(1), "probe script", unit) if m else ("", "none", unit)
+
+
+def synth_pw(cfg: dict, host: pr.Host) -> str:
+    """The E1 synthetic password, from the T2 driver unit's environment (else the probe script); never printed."""
+    return synth_pw_source(cfg, host)[0]
 
 
 class Ui:
@@ -399,6 +469,9 @@ class Journey:
         self.tree, self.clock = tree, clock or time.monotonic
         self.ctx = {}
         self.ev = {}       # this step's evidence (resource ids)
+        self.step = None   # [T1-CHECK-REPORT-ONLY-1] the step running (run_journey sets it)
+        self.checks = []   # [T1-CHECK-REPORT-ONLY-1] every check taken this run, in order
+        self.green = set()   # check names green once (run_journey reads them before the run)
 
     # helpers
     def do(self, cmd: dict, optional: bool = False) -> dict:
@@ -440,6 +513,144 @@ class Journey:
     @property
     def pid(self) -> str:
         return self.ctx["patient"]
+
+    # [T1-CHECK-REPORT-ONLY-1] ───────────────────────────────────────────────────────────────────────────────────
+    def check(self, name: str, fn) -> dict:
+        """Take check `name` (fn(evidence) raises on a miss). Report-only until it has passed once (self.green): its FAIL is
+        recorded and logged, never raised. Green once (or PILOT_T1_REPORT_ONLY=off): its FAIL fails the step."""
+        gating = checks_gate_all() or name in self.green
+        ev = {}
+        try:
+            fn(ev)
+            out = {"name": name, "step": self.step, "outcome": "PASS", "gating": gating, "evidence": ev}
+        except Exception as e:   # a miss, a driver error or an HTTP error: the check's words, never the step's
+            out = {"name": name, "step": self.step, "outcome": "FAIL", "gating": gating, "error": str(e)[:500],
+                   "evidence": ev}
+        self.checks.append(out)
+        mode = "gating" if gating else "report-only until its first pass"
+        self.log(f"t1: check {name} {out['outcome']} ({mode}) — "
+                 + (out.get("error") or json.dumps(ev, ensure_ascii=False))[:300])
+        if out["outcome"] == "FAIL" and gating:
+            raise StepFail(f"check {name} (green once, it gates): {out['error']}")
+        return out
+
+    def look(self, sel: str, max_n: int = 20) -> list:
+        """The driver's read-only `look`: the elements `sel` matches (testid, text, value, top, height, seen px, vh)."""
+        r = self.do({"op": "look", "sel": sel, "max": max_n}, optional=True)
+        if r.get("error"):
+            raise StepFail(f"look {sel}: {str(r['error'])[:200]}")
+        items = r.get("items")
+        if not isinstance(items, list):
+            raise StepFail(f"look {sel}: the driver answered no items (an older pilot_t1_driver.mjs?)")
+        return items
+
+    # [T1-BOOKED-REASON-1] ───────────────────────────────────────────────────────────────────────────────────────
+    def booked_reason(self) -> tuple:
+        """(the reason the booking carried, where): the visit's Encounter reasonCode, else its Appointment's; (None, refs
+        read) when neither has one. GET only, by id (not added to the step's own read-backs)."""
+        refs = [f"Encounter/{self.ctx['enc']}"] + ([f"Appointment/{self.ctx['appt']}"] if self.ctx.get("appt") else [])
+        for ref in refs:
+            words = reason_words(self.fhir.get(ref))
+            if words:
+                return words[0], ref
+        return None, " and ".join(refs)
+
+    def reason_shown(self) -> str:
+        """The Reason for visit row's text as the page shows it (the row's textarea), else the whole Subjective's text."""
+        row = self.look(RFV_ROW_SEL, 1)
+        if row and str(row[0].get("value") or "").strip():
+            return str(row[0]["value"])
+        sub = self.look(SUBJECTIVE_SEL, 1)
+        return str(sub[0].get("text") or "") if sub else ""
+
+    def read_reason(self, when: str) -> None:
+        """Read the row now (polled up to rfv_wait_s for the booked words) into ctx['rfv'][when]; never raises."""
+        rfv = self.ctx.setdefault("rfv", {})
+        try:
+            want, where = self.ctx.get("rfv_booked") or self.booked_reason()
+            self.ctx["rfv_booked"] = (want, where)
+            end = self.clock() + self.cfg["rfv_wait_s"]
+            while True:
+                shown = self.reason_shown()
+                if not want or norm_words(want) in norm_words(shown) or self.clock() >= end:
+                    break
+                self.host.sleep(2)
+            rfv[when] = shown[:300]
+        except Exception as e:
+            rfv[when] = None
+            rfv[f"{when}_error"] = str(e)[:200]
+
+    def check_booked_reason(self, ev: dict) -> None:
+        """SCA-RFV-01/-02 re-seen at Dr K's T3 (12-19 F12): the booked reason in the started visit's Reason for visit row
+        as Start visit leaves it, and still there after the whole-note draft (clinical-mp BOOKED-REASON-GATE-1)."""
+        want, where = self.ctx.get("rfv_booked") or (None, "")
+        rfv = self.ctx.get("rfv") or {}
+        ev.update(booked=want, source=where, at_start=rfv.get("start"), after_draft=rfv.get("draft"))
+        for when in ("start", "draft"):
+            if rfv.get(f"{when}_error"):
+                raise StepFail(f"the Reason for visit was not read {'at Start visit' if when == 'start' else 'after the draft'}"
+                               f": {rfv[f'{when}_error']}")
+        if not want:
+            raise StepFail(f"the booking carried no reason ({where}: no reasonCode) — nothing to check the row against; "
+                           f"the T1 booking path wrote none (SCA-RFV-02 then has the AI propose one)")
+        missing = [w for w, k in (("as Start visit leaves it", "start"), ("after the whole-note draft", "draft"))
+                   if norm_words(want) not in norm_words(rfv.get(k))]
+        if missing:
+            raise StepFail(f"the booked reason \"{want[:80]}\" ({where}) is not in the Reason for visit "
+                           f"{' nor '.join(missing)} — it reads \"{str(rfv.get('start') or '')[:80]}\" at start, "
+                           f"\"{str(rfv.get('draft') or '')[:80]}\" after the draft (SCA-RFV-01/-02 again)")
+
+    # [T1-ADD-PROBLEM-IN-VIEW-1] ─────────────────────────────────────────────────────────────────────────────────
+    def wait_look(self, sel: str, pred, wait_s: int, what: str) -> list:
+        end = self.clock() + wait_s
+        while True:
+            got = [i for i in self.look(sel) if pred(i)]
+            if got:
+                return got
+            if self.clock() >= end:
+                raise StepFail(f"{what} not seen within {wait_s} s")
+            self.host.sleep(1.5)
+
+    def check_add_problem_in_view(self, ev: dict) -> None:
+        """SCA-T3-ADD-PROBLEM-OFFSCREEN-1 re-seen at Dr K's T3 (12-19 F7): a proposed problem's Add → a pick → the block it
+        put on the visit is on screen (clinical-mp ADD-PROBLEM-SCROLL-TO-ADDED-1). Then "Undo add — back to proposed"
+        (UNDO-PROPOSAL-ADD-1), so the journey signs the note it would have signed without the check."""
+        adds = [i for i in self.look(f'[data-testid^="{PROPOSAL_ADD_PREFIX}"]')
+                if str(i.get("testid", "")).startswith(PROPOSAL_ADD_PREFIX) and not i.get("disabled")]
+        if not adds:
+            raise StepFail("the whole-note draft left no proposed problem with an Add — nothing to add")
+        add = next((i for i in adds if norm_words(i.get("text")) == "add"), adds[0])
+        pid = add["testid"][len(PROPOSAL_ADD_PREFIX):]
+        row = f'[data-testid="proposed-problem-{pid}"]'
+        before = {i.get("testid") for i in self.look(f'[data-testid^="{PROBLEM_BLOCK_PREFIX}"]', 200)}
+        ev.update(proposal=pid, add=add.get("text"))
+        self.do({"op": "click", "sel": f'[data-testid="{PROPOSAL_ADD_PREFIX}{pid}"]', "ms": 2500})
+        try:
+            picks = self.wait_look(f"{row} {SEED_PICK}, {row} {ROW_PICK}", lambda i: i.get("testid"),
+                                   self.cfg["add_wait_s"], f"the condition search under proposal {pid} (a pick)")
+            ev["picked"] = picks[0]["testid"]
+            self.do({"op": "click", "sel": f'{row} [data-testid="{picks[0]["testid"]}"]', "ms": 2500})
+            fresh = self.wait_look(f'[data-testid^="{PROBLEM_BLOCK_PREFIX}"]',
+                                   lambda i: i.get("testid") and i.get("testid") not in before, 20,
+                                   f"the problem block an Add of proposal {pid} puts on the visit")
+        except Exception:
+            self.do({"op": "press", "key": "Escape", "ms": 800}, optional=True)   # close a search left open, then the miss
+            raise
+        block = min((i["testid"] for i in fresh), key=len)    # the block itself, not a part of it
+        self.do({"op": "wait", "ms": 2500}, optional=True)    # the smooth scroll ends
+        b = (self.look(f'[data-testid="{block}"]', 1) or [{}])[0]
+        seen, height = int(b.get("seen") or 0), int(b.get("height") or 0)
+        ev.update(block=block, seen_px=seen, height_px=height, top_px=b.get("top"), window_px=b.get("vh"))
+        undo = not self.do({"op": "click", "sel": f'[data-testid="{block}"] button[aria-label="Chip actions"]', "ms": 1200},
+                           optional=True).get("error")
+        undo = undo and not self.do({"op": "click", "sel": UNDO_ADD_SEL, "ms": 2500}, optional=True).get("error")
+        undo = undo and not self.do({"op": "waitsel", "sel": f'[data-testid="{block}"]', "state": "detached", "ms": 15000},
+                                    optional=True).get("error")
+        ev["undone"] = bool(undo)
+        if height <= 0 or seen < min(IN_VIEW_MIN_PX, height):
+            raise StepFail(f"the problem an Add put on the visit ({block}, proposal {pid}) is off-screen: {seen} px of "
+                           f"{height} on screen (top {b.get('top')} in a {b.get('vh')} px window) — "
+                           f"SCA-T3-ADD-PROBLEM-OFFSCREEN-1 again")
 
     # 0 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
     def twin(self) -> None:
@@ -783,6 +994,7 @@ class Journey:
         self.login("clinician")
         self.do({"op": "goto", "path": f"/Patient/{self.pid}/Encounter/{enc}/previsit", "ms": 6000})
         self.do({"op": "click", "text": "Start visit →", "ms": 7000})
+        self.read_reason("start")   # [T1-BOOKED-REASON-1] the booked visit as Start visit leaves it (judged after the draft)
         self.do({"op": "click", "text": "SCRIBE NOTES", "ms": 2500})
         self.do({"op": "fill", "sel": 'textarea[placeholder^="Paste or type visit notes"]', "value": notes})
         self.do({"op": "wait", "ms": 5000})
@@ -795,6 +1007,9 @@ class Journey:
         # it LANDED is readback_visit's to say.
         self.do({"op": "waitsel", "sel": "[data-testid=draft-whole-note-progress]", "state": "hidden",
                  "ms": self.cfg["draft_wait_s"] * 1000})
+        self.read_reason("draft")   # [T1-BOOKED-REASON-1] … and kept through the whole-note draft
+        self.check("booked_reason", self.check_booked_reason)
+        self.check("add_problem_in_view", self.check_add_problem_in_view)   # [T1-ADD-PROBLEM-IN-VIEW-1] added, then undone
         self.do({"op": "decide", "rules": [["Lisinopril", "discontinue"]], "otherwise": "keep"})
         self.do({"op": "click", "text": "Complete reconciliation", "exact": True, "ms": 6000})
         self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
@@ -1112,6 +1327,7 @@ def run_journey(cfg: dict, rcfg: dict, sha: str, log, ui=None, fhir=None, host: 
     ui = ui or Ui(cfg, rcfg, tree, host, pr.work_dir() / f"t1-{stamp}.driver.log")
     j = Journey(cfg, rcfg, sha, ui, fhir, host, log, tree, clock)
     j.ctx["since"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    j.green = green_checks()   # [T1-CHECK-REPORT-ONLY-1] read before this run writes its own report
     results, failed = [], None
     names = steps or STEPS
     try:
@@ -1122,7 +1338,7 @@ def run_journey(cfg: dict, rcfg: dict, sha: str, log, ui=None, fhir=None, host: 
         if failed:
             results.append({"name": name, "outcome": "SKIPPED"})
             continue
-        j.ev = {}
+        j.ev, j.step = {}, name
         try:
             getattr(j, name)()
             results.append({"name": name, "outcome": "PASS", "evidence": j.ev})
@@ -1140,7 +1356,8 @@ def run_journey(cfg: dict, rcfg: dict, sha: str, log, ui=None, fhir=None, host: 
                + (f" · twin Patient/{twin[:8]}" if twin else "") + f" · {mins:.0f} min"
                + (f" · first FAIL {failed[:160]}" if failed else ""))
     res = {"outcome": outcome, "passed": passed, "total": len(names), "sha": sha, "started_at": started.isoformat(
-        timespec="seconds"), "minutes": round(mins, 1), "steps": results, "twin": twin, "summary": summary}
+        timespec="seconds"), "minutes": round(mins, 1), "steps": results, "twin": twin, "summary": summary,
+        "checks": j.checks}   # [T1-CHECK-REPORT-ONLY-1] green_checks reads these from the next run on
     jp, mp = pr.work_dir() / f"t1-{stamp}.json", pr.work_dir() / f"t1-{stamp}.md"
     res["report"] = str(mp)
     pr.write_json(jp, res)
@@ -1149,7 +1366,17 @@ def run_journey(cfg: dict, rcfg: dict, sha: str, log, ui=None, fhir=None, host: 
     for i, r in enumerate(results):
         what = r.get("error") or json.dumps(r.get("evidence") or {}, ensure_ascii=False)
         lines.append(f"| {i} | {r['name']} | {r['outcome']} | {what.replace('|', '/')[:400]} |")
+    if j.checks:   # [T1-CHECK-REPORT-ONLY-1]
+        lines += ["", "## Checks — report-only until their first pass, then they gate their step (boot card T-levels)", "",
+                  "| check | step | mode | result | evidence / error |", "|---|---|---|---|---|"]
+        for c in j.checks:
+            what = c.get("error") or json.dumps(c.get("evidence") or {}, ensure_ascii=False)
+            lines.append(f"| {c['name']} | {c['step']} | {'gating' if c['gating'] else 'report-only'} | {c['outcome']} | "
+                         f"{what.replace('|', '/')[:400]} |")
     mp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if j.checks:
+        log("t1 checks: " + " · ".join(f"{c['name']} {c['outcome']}{'' if c['gating'] else ' (report-only)'}"
+                                        for c in j.checks))
     log(summary)
     return res
 
@@ -1181,6 +1408,10 @@ def main(argv: list) -> int:
         try:
             Fhir(cfg).token()
             log("t1 check: pilot admin token OK (value not printed)")
+            _pw, src, unit = synth_pw_source(cfg, host)   # [T1-SYNTH-PW-EMPTY-FALLBACK-1] where, never the value
+            log(f"t1 check: synth password from the {src} (value not printed); {cfg['synth_pw_unit']} SYNTH_PW {unit}"
+                + (" — the T2 driver's login op fails until it is set (SCA-T1-T2DRIVER-SYNTH-PW-EMPTY-1)"
+                   if unit in ("empty", "absent", "unreadable") else ""))
             ui.start()
             ui.op({"op": "newctx"})
             r = ui.op({"op": "goto", "path": "/signin", "ms": 3000})

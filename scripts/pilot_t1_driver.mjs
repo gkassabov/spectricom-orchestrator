@@ -130,6 +130,30 @@ async function run(c) {
         force: txt(q('[data-testid="force-submit-btn"]')),
       };
     });
+    // [T1-CHECK-REPORT-ONLY-1] read only: what c.sel matches (first c.max) — its test id, text, a field's value, its box,
+    // and how many px of it are on screen (clipped by every scrolling / clipping ancestor, then the window).
+    case 'look': return await page.evaluate(({ sel, max }) => {
+      const vh = window.innerHeight;
+      const all = Array.from(document.querySelectorAll(sel));
+      const items = all.slice(0, max).map((e) => {
+        const r = e.getBoundingClientRect();
+        let top = r.top, bottom = r.bottom;
+        for (let a = e.parentElement; a && a !== document.documentElement; a = a.parentElement) {
+          if (/(auto|scroll|hidden|clip)/.test(getComputedStyle(a).overflowY)) {
+            const ar = a.getBoundingClientRect(); top = Math.max(top, ar.top); bottom = Math.min(bottom, ar.bottom);
+          }
+        }
+        top = Math.max(top, 0); bottom = Math.min(bottom, vh);
+        return {
+          testid: e.getAttribute('data-testid') || '',
+          text: (e.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300),
+          value: 'value' in e && typeof e.value === 'string' ? e.value.slice(0, 500) : null,
+          top: Math.round(r.top), height: Math.round(r.height), seen: Math.max(0, Math.round(bottom - top)), vh,
+          disabled: !!e.disabled || e.getAttribute('aria-disabled') === 'true',
+        };
+      });
+      return { n: all.length, items };
+    }, { sel: c.sel, max: c.max ?? 20 });
     case 'errors': return { e: consoleErrors.splice(0) };
     default: return { error: 'unknown op ' + c.op };
   }
