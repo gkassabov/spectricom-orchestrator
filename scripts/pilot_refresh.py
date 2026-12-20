@@ -9,7 +9,10 @@ main ddc133ce by hand that morning.
 
 What it touches, and nothing else:
   · a new tree  <trees_dir>/pilot-<sha>  (git archive of the sha — never the live checkout's working tree, never a
-    worktree of it) with npm ci + vite build under the shared heavy.lock, and a daemon tree <daemon_trees_dir>/<sha>;
+    worktree of it) with npm ci + vite build under the shared heavy.lock, and a daemon tree <daemon_trees_dir>/<sha>
+    marked .pilot-refresh-daemon-tree — an existing <sha> dir it did not build, a git worktree, or the dir the DEV
+    agentic daemon's launcher runs from is refused, never reused (DEPLOY-TREE-COLLISION-1; the dev daemon's trees are
+    scripts/deploy_agentic.py's dev-<sha>);
   · the three pilot units spectricom-pilot-{bff,app,daemon} (the sha in their WorkingDirectory / p2-daemon.sh), each
     backed up first, restarted by unit name only.
 Never: Dr K's stack (:3002 / :8112, Practitioner/824403cc), :3004 / :8114, spectricom-agentic-daemon, the queue
@@ -75,7 +78,11 @@ DEFAULTS = {
     "verify_wait_s": 90,
     "daemon_wait_s": 100,
     "history_keep": 20,
+    # [DEPLOY-TREE-COLLISION-1] the DEV agentic daemon's launcher (scripts/deploy_agentic.py repoints it): read only —
+    # a daemon tree it runs from is never the pilot's; [PILOT-REFRESH-AGENTIC-CHAIN-1] its pin's drift is reported
+    "agentic_launcher": "~/bin/spectricom-agentic-daemon.sh",
 }
+DAEMON_TREE_MARKER = ".pilot-refresh-daemon-tree"   # written into every daemon tree build() makes
 BAD_DAEMON_LINES = re.compile(r"Could not resolve|ERR_MODULE_NOT_FOUND|Cannot find module|SyntaxError")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_GUARD, EXIT_LOCKED = 0, 1, 2, 3, 4
@@ -239,6 +246,37 @@ def built_sha(tree: Path) -> Optional[str]:
     return read_json(tree / "dist" / "build-info.json").get("sha")
 
 
+def _launcher_pin(cfg: dict) -> Optional[Path]:
+    """The dir the dev agentic daemon's launcher `cd`s into, or None (no launcher, no cd line)."""
+    try:
+        text = Path(cfg.get("agentic_launcher") or "/nonexistent").read_text(encoding="utf-8")
+    except OSError:
+        return None
+    m = re.search(r"^cd (\S+)[ \t]*$", text, re.M)
+    return Path(m.group(1)) if m else None
+
+
+def daemon_tree_problem(cfg: dict, sha: str) -> Optional[str]:
+    """[DEPLOY-TREE-COLLISION-1] None when <daemon_trees_dir>/<sha> is absent or pilot-refresh's own daemon tree; else
+    why it is not. Own = it carries DAEMON_TREE_MARKER, or (a tree built before the marker) its node_modules is the
+    link build() makes to the pilot tree's. Never own: the dir the dev agentic daemon's launcher runs from, or a git
+    worktree (deploy-agentic's). Measured S7-CORE-91 05:42 ET: the two shared ~/sca-agentic/<sha>."""
+    a, d = daemon_tree_of(cfg, sha), tree_of(cfg, sha)
+    if not a.exists() and not a.is_symlink():
+        return None
+    pin = _launcher_pin(cfg)
+    if pin is not None and pin.resolve() == a.resolve():
+        return f"{a} is the dev agentic daemon's tree ({Path(cfg['agentic_launcher']).name} runs from it)"
+    if (a / ".git").exists():
+        return f"{a} is a git worktree (deploy-agentic's), not a pilot-refresh daemon tree"
+    if read_json(a / DAEMON_TREE_MARKER).get("sha") == sha:
+        return None
+    nm = a / "node_modules"
+    if nm.is_symlink() and nm.resolve() == (d / "node_modules").resolve():
+        return None
+    return f"{a} exists but pilot-refresh did not build it (no {DAEMON_TREE_MARKER}) — refusing (move it aside)"
+
+
 def unit_problems(cfg: dict) -> list:
     """Every reason the installed pilot units may not be switched: a unit outside the pilot prefix, or an exec /
     directory / environment line naming a forbidden port or id (Dr K's stack, :3004, Vance). Comments are skipped —
@@ -385,6 +423,10 @@ def build(cfg: dict, host: Host, sha: str, log: Log) -> tuple:
         return False, "the pilot app unit names no pilot-<sha> tree — cannot copy its .env"
     old, d, a = tree_of(cfg, cur), tree_of(cfg, sha), daemon_tree_of(cfg, sha)
     marker = d / ".pilot-refresh-built"
+    foreign = daemon_tree_problem(cfg, sha)          # [DEPLOY-TREE-COLLISION-1] before anything is built
+    if foreign:
+        log(f"build: daemon tree — {foreign}")
+        return False, foreign
     if d.exists():
         if marker.exists() and built_sha(d) == sha and (a / "node_modules").exists():
             log(f"build: {d} already built at {sha[:8]} by pilot-refresh — reused")
@@ -426,6 +468,8 @@ def build(cfg: dict, host: Host, sha: str, log: Log) -> tuple:
         if r.returncode != 0:
             return _failed_build(d, log, f"daemon tree archive failed (exit {r.returncode})")
         os.symlink(d / "node_modules", a / "node_modules")
+        (a / DAEMON_TREE_MARKER).write_text(json.dumps({"sha": sha, "built_by": "pilot_refresh.py",
+                                                         "built_at": host.now().isoformat(timespec="seconds")}))
         (a / ".state").mkdir(exist_ok=True)
         for f in sorted((daemon_tree_of(cfg, cur) / ".state").glob("*.json")):
             shutil.copy2(f, a / ".state" / f.name)
@@ -529,6 +573,9 @@ def switch_prechecks(cfg: dict, sha: str) -> list:
         out.append(f"{d}/.env missing")
     if not (a / "src" / "daemon" / "agentic-daemon.ts").is_file() or not (a / "node_modules").exists():
         out.append(f"daemon tree {a} incomplete")
+    foreign = daemon_tree_problem(cfg, sha)          # [DEPLOY-TREE-COLLISION-1]
+    if foreign:
+        out.append(f"daemon tree: {foreign}")
     if cur:
         for p in [unit_file(cfg, u) for u in cfg["tree_units"]] + [Path(cfg["daemon_script"])]:
             try:
@@ -674,6 +721,21 @@ def record(host: Host, cfg: dict, entry: dict, scheduled: bool) -> None:
     write_json(state_path(), st)
 
 
+def agentic_chain(cfg: dict, host: Host, log: Log) -> dict:
+    """[PILOT-REFRESH-AGENTIC-CHAIN-1] read-only, after a PASS: is the DEV agentic daemon's launcher pin behind
+    clinical-mp main, and by how many commits (scripts/deploy_agentic.py pin_drift: the launcher's `cd` line, git
+    rev-parse / rev-list in the repo). Never changes anything, never fails the run. Measured S7-CORE-91: after the
+    05:42 ET pilot refresh to c94588ce the dev pin was 73c9ccdc; the redeploy was a by-hand step the report never named."""
+    try:
+        import deploy_agentic
+        d = deploy_agentic.pin_drift(cfg["repo"], cfg["agentic_launcher"], host)
+    except Exception as e:
+        d = {"behind": None, "words": f"dev agentic daemon pin unreadable ({type(e).__name__})"}
+    out = {k: d.get(k) for k in ("pin_dir", "pin_sha", "main_sha", "behind", "words")}
+    log(f"run: agentic — {out['words']}")
+    return out
+
+
 def summary_line(entry: dict) -> str:
     t1 = entry.get("t1") or {}
     t1w = f" · T1 {t1.get('summary')}" if t1.get("summary") else ""
@@ -763,7 +825,8 @@ def cmd_run(cfg: dict, host: Host, args, log: Log) -> int:
         if new_step:
             entry = {**base, "outcome": "PASS", "pilot_sha": sha, "t1": t1, "health": words, "report_only": new_step,
                      "detail": f"switched {str(cur)[:8]} → {sha[:8]}; report-only: T1 step {new_step} FAIL has never "
-                               f"been green, so no rollback until it passes once (ROLLBACK-CHECK-REPORT-ONLY-1)"}
+                               f"been green, so no rollback until it passes once (ROLLBACK-CHECK-REPORT-ONLY-1)",
+                     "agentic": agentic_chain(cfg, host, log)}
             record(host, cfg, entry, scheduled)
             log(f"run: post-switch checks FAIL on step {new_step}, which has never been green — report-only, "
                 f"no rollback")
@@ -771,7 +834,8 @@ def cmd_run(cfg: dict, host: Host, args, log: Log) -> int:
             return EXIT_OK
         if t1.get("outcome") in ("PASS", "NOT RUN"):
             entry = {**base, "outcome": "PASS", "pilot_sha": sha, "t1": t1, "health": words,
-                     "detail": f"switched {str(cur)[:8]} → {sha[:8]}" if sha != cur else words}
+                     "detail": f"switched {str(cur)[:8]} → {sha[:8]}" if sha != cur else words,
+                     "agentic": agentic_chain(cfg, host, log)}
             record(host, cfg, entry, scheduled)
             log(summary_line(entry))
             return EXIT_OK
