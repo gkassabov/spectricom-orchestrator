@@ -1,0 +1,22 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py): @@TARGET@@ moved — save the patch, re-cut both copies at the new @@TARGET@@
+# (setup.sh), re-apply the patch, save it again and write the new base into route.json. A patch that no longer applies
+# stops here (exit 1): re-cut the change by hand; the old patch stays at rebase.prev.patch.
+set -e
+W=@@LANE_DIR@@; D=@@DRY@@; P=@@PATCH@@
+bash $W/patch.sh > /dev/null
+cp $P $W/rebase.prev.patch
+bash $W/setup.sh
+cd $D
+if ! git apply --check $W/rebase.prev.patch; then echo "rebase: the patch does not apply at the new @@TARGET@@ — re-cut by hand ($W/rebase.prev.patch)"; exit 1; fi
+git apply $W/rebase.prev.patch
+bash $W/patch.sh
+python3 - "$W/route.json" "$(cat $W/base.txt)" <<'EOF'
+import json, sys
+p, base = sys.argv[1], sys.argv[2]
+d = json.load(open(p))
+d["base"] = base
+open(p, "w").write(json.dumps(d, indent=1) + "\n")
+print("route.json base", base[:8])
+EOF
+bash $W/log.sh "rebase: copies re-cut at @@TARGET@@ $(cut -c1-8 $W/base.txt), patch re-applied"

@@ -1,0 +1,11 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py): save the lane's patch — every change in @@DRY@@ against its "main <sha>" commit
+# (links and caches are in .git/info/exclude) — and print its stat and sha256.
+set -e
+D=@@DRY@@; P=@@PATCH@@
+mkdir -p "$(dirname $P)"
+cd $D
+git add -A
+git diff --cached --binary HEAD > $P
+git diff --cached --stat HEAD | tail -12
+sha256sum $P

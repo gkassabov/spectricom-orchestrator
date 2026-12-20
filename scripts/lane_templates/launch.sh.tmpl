@@ -1,0 +1,7 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py): launch.sh <script-name> [args] — run <lane>/<script-name>.sh detached (nohup),
+# output to <script-name>.nohup; read it later, never wait on it in a bridge call.
+W=@@LANE_DIR@@
+N=$1; shift
+nohup bash "$W/$N.sh" "$@" > "$W/$N.nohup" 2>&1 < /dev/null &
+echo "launched $N pid $!"

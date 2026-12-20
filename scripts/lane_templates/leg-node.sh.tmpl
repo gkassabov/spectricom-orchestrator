@@ -1,0 +1,50 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py, node repo @@REPO@@): leg.sh compile|red|green|pinset|pins <files…>
+#   red    the new test files copied into the pristine copy @@BASE_DRY@@ (main): they must fail there
+#   green  the new test files on the patched copy @@DRY@@
+#   pins   named files on the patched copy: sit/ with the SIT config, server/ with --project server, else --project app
+#          (25 app files / 20 SIT files a batch — prefire refuses a larger vitest call)
+# Fill NEW (new test files) and CHANGED (changed source files) before the first leg. Test legs run via legrun.sh.
+source ~/.nvm/nvm.sh >/dev/null 2>&1
+W=@@LANE_DIR@@; B=@@BASE_DRY@@; D=@@DRY@@; O=$W/legs
+L="bash $W/legrun.sh"
+NEW=""
+CHANGED=""
+VA="npx --no-install vitest run --project app --maxWorkers=2"
+VS="npx --no-install vitest run --config vitest.sit.config.ts --maxWorkers=2"
+mkdir -p $O
+line() { sed 's/\x1b\[[0-9;]*m//g' $O/$1.log | grep -E '^ *(Test Files|Tests) ' | sed 's/^ *//' | tr '\n' ' '; }
+if [ -z "$NEW" ] && [ "$1" != pins ] && [ "$1" != pinset ]; then echo "leg.sh: NEW is empty — name the new test files first"; exit 2; fi
+case $1 in
+  red)   for f in $NEW; do mkdir -p $B/$(dirname $f); cp $D/$f $B/$f; done
+         $L $O red $B $VA $NEW; r=$?
+         echo "RED rc=$r at main $(cut -c1-8 $B/.sha): $(line red)" | tee $O/red.sum
+         exit $r;;
+  green) $L $O green $D $VA $NEW; g=$?
+         echo "GREEN rc=$g (patched): $(line green)" | tee $O/green.sum
+         exit $g;;
+  compile) $L $O eslint $D npx --no-install eslint --no-warn-ignored $CHANGED $NEW; e=$?
+         $L $O tscroot $D npx --no-install tsc --noEmit -p .; t=$?
+         $L $O tscserver $D npx --no-install tsc --noEmit -p server; s=$?
+         echo "eslint rc=$e · tsc --noEmit -p . rc=$t · tsc --noEmit -p server rc=$s" | tee $O/compile.sum
+         [ $e = 0 ] && [ $t = 0 ] && [ $s = 0 ]; exit $?;;
+  pins)  shift; rc=0; S=(); A=(); V=()
+         for f in "$@"; do case $f in sit/*) S+=("$f");; server/*) V+=("$f");; *) A+=("$f");; esac; done
+         s=""; j=0
+         while [ $j -lt ${#S[@]} ]; do
+           c=$((j / 20 + 1)); $L $O pinsit$c $D $VS "${S[@]:$j:20}" || rc=1
+           s="${s}SIT$c $(line pinsit$c)· "; j=$((j + 20))
+         done
+         [ ${#V[@]} -gt 0 ] && { $L $O pinsrv $D npx --no-install vitest run --project server --maxWorkers=2 "${V[@]}" || rc=1; }
+         a=""; i=0
+         while [ $i -lt ${#A[@]} ]; do
+           c=$((i / 25 + 1)); $L $O pinapp$c $D npx --no-install vitest run --project app --maxWorkers=4 "${A[@]:$i:25}" || rc=1
+           a="${a}app$c $(line pinapp$c)· "; i=$((i + 25))
+         done
+         v=""; [ ${#V[@]} -gt 0 ] && v="server $(line pinsrv)· "
+         echo "PINS rc=$rc (patched, unedited; ${#S[@]} SIT, ${#V[@]} server, ${#A[@]} app files): ${s}${v}${a}" | tee $O/pins.sum
+         exit $rc;;
+  pinset) [ -s $W/pinset.txt ] || { echo "pinset.txt is empty"; exit 2; }
+         bash $W/leg.sh pins $(cat $W/pinset.txt); exit $?;;
+  *) echo "usage: leg.sh compile|red|green|pins <files>|pinset"; exit 2;;
+esac

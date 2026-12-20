@@ -1,0 +1,23 @@
+# [BUG-CENSUS-BUNDLE-1] feature areas and stem classes for `scripts/bug_census.py --bundle` (D-S7CORE90-03).
+# A row's ID and its state-line text are matched; the FIRST pattern that matches wins.
+#   areas:   name + pattern (Python regex, case-insensitive)
+#   classes: class + pattern (Python regex, case-sensitive); class is one of SAFETY L DRK ORCH CLINICAL YORSIE
+#            (zeros and repo come from config/repos.yaml stem_classes). No match: SAFETY for a P0, else CLINICAL
+#            (YORSIE for a Yorsie row).
+# With no area match the area is the ID's first word that is not a source tag (T3, UAT, S6S72, S7CORE9, 266, F2 …).
+# Add an area when two rows that belong together land apart; keep patterns narrow (an ID word or a product noun).
+areas:
+  - {name: flaky-harness, pattern: '^SCA-FLAKY-|\bsource-scanning\b|\bPIN-REACH\b|\bguard test'}
+  - {name: visit-summary, pattern: 'POSTSIGN|NEXTSTEPS|\bAfter Sign\b|\bvisit summary\b|\bAVS\b'}
+  - {name: medication-orders, pattern: '\bMedicationRequest\b|\bmedication\b|\bprescrib|\bsig\b|\bdose\b'}
+  - {name: synth-data, pattern: '^SCA-SYNTH-|\bsynth (?:order|persona|data)|\bwalkthrough visits?\b|\bbackfill\b|\bseed'}
+  - {name: llm-observability, pattern: 'AI-MODEL|\bLLM tier\b|\bmodel proof\b|NOT-LOGGED'}
+  - {name: t-level-tooling, pattern: 'T2DRIVER|\bt2-driver\b|\bSYNTH_PW\b|\bT1 driver\b'}
+  - {name: annual-panel, pattern: 'ANNUAL-PANEL|\bannual panel\b|\bAnnualPanel'}
+  - {name: care-plan, pattern: 'CAREPLAN|\bcare plan\b|\bCarePlan\b'}
+  - {name: portal-member, pattern: '\bportal\b|\bmember side\b|\bMEMBER-'}
+classes:
+  - {class: SAFETY, pattern: '\bSAFETY\b'}
+  - {class: DRK, pattern: '^SCA-T3-|\bT3 F\d+|\bDr\.? K\b'}
+  - {class: L, pattern: '\bLongevity\b|\bHRT\b|\bL tier\b|ANNUAL-PANEL|\bannual panel\b'}
+  - {class: ORCH, pattern: '\borchestrator\b|\bprefire\b|\bfinish_route\b|\bqueue daemon\b|T2DRIVER|\bt2-driver\b'}

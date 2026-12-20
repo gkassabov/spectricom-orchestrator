@@ -1,0 +1,30 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py): finish.sh dry  -> finish_route.py --dry (legs, autofill, PIN refresh, prefire --draft;
+#                                                      nothing minted)
+#                                     finish.sh full -> finish_route.py --no-legs (the dry ran the legs: mint -> wait -> enqueue)
+# The CURRENT main finish_route.py, never a patched copy. Two full attempts at most (finish.attempts); a third is refused.
+W=@@LANE_DIR@@
+MODE=${1:-dry}
+test -e @@SESSION_DIR@@/STOP && { echo "STOP marker present"; bash $W/log.sh "finish $MODE not started: STOP marker present"; exit 20; }
+HM=$(date +%H%M); if [ "$HM" -ge 0220 ] && [ "$HM" -lt 0430 ]; then echo "nightly window - not starting"; exit 22; fi
+cd @@ORCH_DIR@@
+if [ "$MODE" = dry ]; then
+  if [ -d $W/legs ]; then rm -rf $W/legs.pre; mv $W/legs $W/legs.pre; fi
+  OUT=$W/finish-dry-$(date +%H%M%S).out
+  python3 scripts/finish_route.py $W/route.json --dry > $OUT 2>&1; rc=$?
+  echo "finish --dry rc=$rc" >> $OUT
+  bash $W/log.sh "finish --dry ended rc=$rc · $(grep -E '^(✗|⊘)|step [0-9]' $OUT | tail -3 | tr '\n' ' ' | cut -c1-400) · out $OUT"
+  exit $rc
+elif [ "$MODE" = full ]; then
+  N=$(grep -c ' start' $W/finish.attempts 2>/dev/null); N=$(( ${N:-0} + 1 ))
+  if [ $N -gt 2 ]; then echo "two full attempts already - stop and report the evidence (two-attempt rule)"; exit 23; fi
+  echo "$(date '+%F %T %Z') start" >> $W/finish.attempts
+  OUT=$W/finish$N.out
+  python3 scripts/finish_route.py $W/route.json --no-legs > $OUT 2>&1; rc=$?
+  echo "$(date '+%F %T %Z') rc=$rc" >> $W/finish.attempts
+  echo "finish rc=$rc" >> $OUT
+  ST=$(python3 @@ORCH_DIR@@/queue_daemon.py status --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); print('daemon_status=%s queue_count=%s current=%s' % (d.get('daemon_status'), d.get('queue_count'), d.get('current')))")
+  bash $W/log.sh "finish attempt $N ended rc=$rc · $(grep -E '^(✗|⊘)|step 5 mint|step 7 enqueue' $OUT | tail -3 | tr '\n' ' ' | cut -c1-400) · status --json: $ST"
+  exit $rc
+fi
+echo "usage: finish.sh dry|full"; exit 2

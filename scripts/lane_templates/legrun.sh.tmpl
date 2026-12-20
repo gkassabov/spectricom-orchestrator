@@ -1,0 +1,29 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py): one lean E1 leg through heavy_leg.py under heavy.lock, after the STOP / full-gate /
+# pre-merge-gate / nightly / load checks (the lanes' hleg.sh / legrun.sh, made once).
+# Usage: legrun.sh <outdir> <name> <dir> <cmd...>   writes <outdir>/<name>.log, .rc and a line in <outdir>/summary.txt
+# SMALL=1 skips the pre-merge-gate wait (a short python leg).
+O=$1; N=$2; D=$3; shift 3
+mkdir -p "$O"
+H="python3 @@ORCH_DIR@@/scripts/heavy_leg.py"
+LOCK=@@HEAVY_LOCK@@
+while :; do
+  test -e @@SESSION_DIR@@/STOP && { echo "STOP marker — stand down $(date +%T)" >> "$O/summary.txt"; exit 20; }
+  FG=0
+  pgrep -f "^python3[^ ]* [^ ]*orchestrator.py full-gate" >/dev/null && FG=1
+  python3 @@ORCH_DIR@@/queue_daemon.py status --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('full_gate_running') else 1)" && FG=1
+  if [ $FG = 1 ]; then echo "   full gate running, wait 120 s $(date +%T)" >> "$O/summary.txt"; sleep 120; continue; fi
+  if [ "${SMALL:-0}" != 1 ] && $H gate 2>/dev/null | grep -q "pre-merge gate"; then echo "   a route is in its pre-merge gate, wait 60 s $(date +%T)" >> "$O/summary.txt"; sleep 60; continue; fi
+  HM=$(date +%H%M)
+  if [ "$HM" -ge 0225 ] && [ "$HM" -lt 0430 ]; then echo "   nightly window, wait $(date +%T)" >> "$O/summary.txt"; sleep 300; continue; fi
+  L=$(cut -d' ' -f1 /proc/loadavg)
+  awk -v l="$L" 'BEGIN{exit !(l<=12)}' && break
+  echo "   load $L, wait 90 s $(date +%T)" >> "$O/summary.txt"; sleep 90
+done
+echo "== $N start $(date +%T) load $(cut -d' ' -f1 /proc/loadavg)" >> "$O/summary.txt"
+( cd "$D" && $H run --state "$O/$N.state" --lock "$LOCK" --priority normal --expect-min 5 --log "$O/$N.log" -- "$@" )
+RC=$?
+echo "$RC" > "$O/$N.rc"
+echo "== $N exit $RC $(date +%T)" >> "$O/summary.txt"
+sed 's/\x1b\[[0-9;]*m//g' "$O/$N.log" 2>/dev/null | grep -E "passed|failed|error|Test Files|Tests  |error TS" | tail -3 | sed 's/^/   /' >> "$O/summary.txt"
+exit $RC

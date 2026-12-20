@@ -1,0 +1,27 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py, python repo @@REPO@@): leg.sh compile|red|green|pinset|pins <files…>
+#   red    the new test files copied into the pristine copy @@BASE_DRY@@ (main): they must fail there
+#   green  the new test files on the patched copy @@DRY@@
+#   pinset every file in pinset.txt, unedited, on the patched copy; pins <files…> = the finisher's pin_leg
+# Fill NEW (new test files) and SRC (changed / new source files) before the first leg. Test legs run via legrun.sh.
+W=@@LANE_DIR@@; D=@@DRY@@; B=@@BASE_DRY@@; O=$W/legs
+L="bash $W/legrun.sh"
+PT="python3 -m pytest -q -p no:cacheprovider"
+NEW=""
+SRC=""
+M=$1
+mkdir -p $O; cd $D || exit 2
+export PREFIRE_REFUSAL_LOG=off
+if [ -z "$NEW" ] && [ "$1" != pins ]; then echo "leg.sh: NEW is empty — name the new test files first"; exit 2; fi
+case $1 in
+  red)     for f in $NEW; do mkdir -p $B/$(dirname $f); cp $D/$f $B/$f; done
+           SMALL=1 $L $O red $B $PT $NEW; rc=$?;;
+  green)   SMALL=1 $L $O green $D $PT $NEW; rc=$?;;
+  pinset)  [ -s $W/pinset.txt ] || { echo "pinset.txt is empty"; exit 2; }
+           SMALL=1 $L $O pinset $D $PT $(cat $W/pinset.txt); rc=$?;;
+  pins)    shift; SMALL=1 $L $O pins $D $PT "$@"; rc=$?;;
+  compile) python3 -m py_compile $SRC $NEW; rc=$?; echo "py_compile rc=$rc"; exit $rc;;
+  *) echo "usage: leg.sh compile|red|green|pinset|pins <files>"; exit 2;;
+esac
+sed 's/\x1b\[[0-9;]*m//g' $O/$M.log | grep -E "passed|failed|error" | tail -1
+exit $rc

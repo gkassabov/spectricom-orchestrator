@@ -85,8 +85,28 @@ bold label that names a count or a summary (`**Open bug count post-S6S36**: 3 P0
 — its first word "Open" describes the count, not the ID; the ID reads its state from its own lines, as any other.
 Measured on SCA_Bug_Registry v1-731 + SCP_Kanban v0-2465 (no git check): exactly 3 IDs move — the two above, buildable
 → waiting, and BUG-S6S33-CONDSEARCH-NO-RESULTS buildable (P0) → no state line; buildable 21 → 18, waiting 18 → 20.
+[BUG-CENSUS-BUNDLE-1] (S7-CORE-91 Lane OE; D-S7CORE90-03, George 2026-12-19 14:52 ET "yes"; L-899: one 3-brief bundle
+cost ~630K lane tokens, much of it an LLM picking the bundle): `--bundle` prints the next bundle candidate after the
+counts — the buildable rows grouped by (stem class, feature area), one group chosen, 3–6 rows, with each row's evidence.
+  - feature area: the first `areas` pattern of config/bug_areas.yaml (case-insensitive) found in the ID or its text,
+    else the ID's first word that is not a source tag (T1…, UAT, S6S72, S7CORE9, a number, F12, R3), else "misc";
+  - stem class: the first `classes` pattern there (case-sensitive), else SAFETY for a P0, else CLINICAL (YORSIE for a
+    Yorsie row); each class's zeros and repo come from config/repos.yaml `stem_classes` (its first repo);
+  - the pick (BUNDLE RULE, D-S7CORE76-18): a blocker group first (SAFETY class or a P0/P1 row: 1–2 rows allowed), then
+    a full group (>= 3 rows), each by class order SAFETY > L > DRK > ORCH > CLINICAL > YORSIE, best severity, size; none
+    full ⇒ the largest group as "short" with the words to fold siblings or hold; at most 6 rows, by severity then line.
+[BUG-CENSUS-PROBE-QUEUE-1] (same ruling): with `--bundle`, before the pick —
+  - queued: a buildable ID that a brief in the queue names (queue/*.md, queue/held/*.md, queue/held/parked/*.md; never
+    done/, failed/ or a handback) is listed apart as "in a queued brief", not buildable — a queued route owns it;
+  - still-open probe: config/bug_probes.yaml may declare, per ID, `{repo, path, text, open_when: present|absent}`; the
+    file is read with `git show <merge target>:<path>` (read-only); the row stays buildable with the probe's words when
+    the symptom text still reads open, moves to "fix landed — re-check and close" when it does not, and stays
+    buildable with "probe unreadable" when the file or repo cannot be read.
+Without `--bundle` nothing here runs and the output is as before. Both config files' text and the queue listing join
+the cache key when `--bundle` is given.
 """
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -157,7 +177,18 @@ _WAS = re.compile(r"\bwas:", re.IGNORECASE)
 _BLOCK_DATE = re.compile(r"^##\s.*?\((?:[^()]*?\b)?(\d{4}-\d{2}-\d{2})\b")
 _TEST_PATH = re.compile(r"(?<![\w./-])((?:src|server|sit|scripts)/[\w./-]+?\.test\.tsx?)\b")
 FLAKY_PREFIX = "SCA-FLAKY-"
-GROUPS = ("buildable", "named", "board", "verify", "waiting")
+GROUPS = ("buildable", "named", "board", "verify", "waiting", "queued")
+# [BUG-CENSUS-BUNDLE-1] / [BUG-CENSUS-PROBE-QUEUE-1]
+AREAS_FILE_DEFAULT = ROOT / "config" / "bug_areas.yaml"
+PROBES_FILE_DEFAULT = ROOT / "config" / "bug_probes.yaml"
+QUEUE_DIR_DEFAULT = ROOT / "queue"
+QUEUE_SUBDIRS = ("", "held", "held/parked")      # live, held and parked briefs own their rows; done/ and failed/ do not
+BUNDLE_MIN, BUNDLE_MAX = 3, 6
+CLASS_ORDER = ("SAFETY", "L", "DRK", "ORCH", "CLINICAL", "YORSIE")
+ZEROS_DEFAULT = {"SAFETY": "0000000", "L": "000000", "DRK": "000000", "ORCH": "00000", "CLINICAL": "00", "YORSIE": "00"}
+REPO_DEFAULT = {"SAFETY": "clinical-mp", "L": "clinical-mp", "DRK": "clinical-mp", "ORCH": "orchestrator",
+                "CLINICAL": "clinical-mp", "YORSIE": "yorsie"}
+_SOURCE_TOKEN = re.compile(r"^(?:T\d[A-Z]?|UAT|S\d+S\d+|S\d+CORE\d+|\d+[A-Z]?|F\d+|R\d+)$")
 
 
 def newest(kdir: Path, family: str) -> Optional[tuple]:
@@ -419,9 +450,11 @@ def board_rows(lines: list) -> dict:
     return out
 
 
-def census(registries: list, config: Optional[Path] = None, board: Optional[dict] = None) -> dict:
+def census(registries: list, config: Optional[Path] = None, board: Optional[dict] = None, *,
+           queue_dir: Optional[Path] = None, probe_specs: Optional[dict] = None) -> dict:
     """registries: [(product, file name, text)] → {"files", "counts", "buildable", "named", "board", "verify",
-    "waiting", "routed", "held"}; `board` is board_rows() of the Kanban, or None (no Kanban check)."""
+    "waiting", "queued", "routed", "held"}; `board` is board_rows() of the Kanban, or None (no Kanban check);
+    `queue_dir` / `probe_specs` [BUG-CENSUS-PROBE-QUEUE-1] are read only when given (--bundle)."""
     allr = []
     for product, fname, text in registries:
         for r in parse(text).values():
@@ -437,6 +470,20 @@ def census(registries: list, config: Optional[Path] = None, board: Optional[dict
         if changed.get(r["id"]) and r.get("wait_kind") != "waiting":
             r["wait_kind"], r["wait"] = "verify", f"its test file changed at {changed[r['id']]}"
         r["group"] = ("named" if r["named"] else "board" if r["board"] else r.get("wait_kind") or "buildable")
+    free = [r["id"] for r in opened if r["group"] == "buildable"]          # [BUG-CENSUS-PROBE-QUEUE-1]
+    queued = queued_ids(queue_dir, free) if queue_dir else {}
+    probed = run_probes(config, probe_specs, free) if probe_specs else {}
+    for r in opened:
+        if r["group"] != "buildable":
+            continue
+        if queued.get(r["id"]):
+            r["queued"], r["group"] = queued[r["id"]], "queued"
+            continue
+        pr = probed.get(r["id"])
+        if pr:
+            r["probe"] = pr[1]
+            if pr[0] == "fixed":
+                r["wait_kind"], r["wait"], r["group"] = "verify", pr[1], "verify"
     groups = {g: sorted((r for r in opened if r["group"] == g), key=key) for g in GROUPS}
     counts = {c: sum(1 for r in allr if r["cls"] == c) for c in CLASSES}
     counts.update({g: len(groups[g]) for g in GROUPS})
@@ -445,10 +492,199 @@ def census(registries: list, config: Optional[Path] = None, board: Optional[dict
             "held": sorted((r for r in allr if r["cls"] == "held"), key=key)}
 
 
+def queued_ids(qdir: Optional[Path], ids: list) -> dict:
+    """[BUG-CENSUS-PROBE-QUEUE-1] {id: "queue/<rel>"} for each ID that a brief in the queue (QUEUE_SUBDIRS) names; a
+    handback, done/ and failed/ own nothing (a merge is read by commit_names). Read-only."""
+    if not qdir or not Path(qdir).is_dir() or not ids:
+        return {}
+    want, out = set(ids), {}
+    for sub in QUEUE_SUBDIRS:
+        d = Path(qdir) / sub if sub else Path(qdir)
+        for p in (sorted(d.glob("*.md")) if d.is_dir() else []):
+            if p.name.endswith(".handback.md"):
+                continue
+            try:
+                t = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for i in sorted(set(_ID.findall(t)) & want):
+                out.setdefault(i, "queue/" + str(p.relative_to(qdir)))
+    return out
+
+
+def load_probes(path: Optional[Path]) -> tuple:
+    """[BUG-CENSUS-PROBE-QUEUE-1] ({id: {repo, path, text, open_when}}, error or None) from config/bug_probes.yaml; a
+    missing file is no probes; an entry without repo / path / text, or an open_when other than present / absent, is an
+    error for the whole file (said, no probe runs)."""
+    if not path or not Path(path).is_file():
+        return {}, None
+    try:
+        d = (yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}).get("probes") or {}
+        out = {}
+        for i, p in d.items():
+            if not all(isinstance(p.get(k), str) and p.get(k) for k in ("repo", "path", "text")):
+                raise ValueError(f"{i}: repo, path and text are required")
+            ow = p.get("open_when", "present")
+            if ow not in ("present", "absent"):
+                raise ValueError(f"{i}: open_when must be present or absent")
+            out[str(i)] = {"repo": p["repo"], "path": p["path"], "text": p["text"], "open_when": ow}
+        return out, None
+    except (OSError, yaml.YAMLError, AttributeError, TypeError, ValueError) as e:
+        return {}, f"{Path(path).name}: {type(e).__name__}: {e}"
+
+
+def run_probes(config: Optional[Path], specs: Optional[dict], ids: list) -> dict:
+    """[BUG-CENSUS-PROBE-QUEUE-1] {id: (open|fixed|unreadable, words)} for each ID with a declared probe: the probe
+    file is read with `git show <merge target>:<path>` in the configured repo (read-only, no checkout)."""
+    if not specs or not ids:
+        return {}
+    try:
+        repos = (yaml.safe_load(Path(config).read_text(encoding="utf-8")) or {}).get("repos") or {} if config else {}
+    except (OSError, yaml.YAMLError):
+        repos = {}
+    out: dict = {}
+    for i in ids:
+        sp = specs.get(i)
+        if not sp:
+            continue
+        rr = repos.get(sp["repo"]) or {}
+        d, tgt = rr.get("project_dir"), rr.get("merge_target", "main")
+        if not d or not Path(d).is_dir():
+            out[i] = ("unreadable", f"probe unreadable: repo {sp['repo']} not configured")
+            continue
+        try:
+            p = subprocess.run(["git", "-C", str(d), "show", f"{tgt}:{sp['path']}"],
+                               capture_output=True, text=True, timeout=60)
+            h = subprocess.run(["git", "-C", str(d), "rev-parse", tgt], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            out[i] = ("unreadable", f"probe unreadable: {type(e).__name__}")
+            continue
+        if p.returncode != 0:
+            out[i] = ("unreadable", f"probe unreadable: {sp['path']} not at {sp['repo']} {tgt}")
+            continue
+        has = sp["text"] in p.stdout
+        still = has if sp["open_when"] == "present" else not has
+        words = (f"probe: {sp['path']} {'has' if has else 'lacks'} \"{sp['text'][:60]}\" at {sp['repo']} "
+                 f"{h.stdout.strip()[:8] or tgt}")
+        out[i] = ("open" if still else "fixed", words)
+    return out
+
+
+def load_areas(path: Optional[Path]) -> dict:
+    """[BUG-CENSUS-BUNDLE-1] {"areas": [(name, rx)], "classes": [(class, rx)], "error"} from config/bug_areas.yaml;
+    a missing file is empty lists; an unreadable one is empty lists with the error said."""
+    out = {"areas": [], "classes": [], "error": None}
+    if not path or not Path(path).is_file():
+        return out
+    try:
+        d = yaml.safe_load(Path(path).read_text(encoding="utf-8")) or {}
+        for a in d.get("areas") or []:
+            out["areas"].append((str(a["name"]), re.compile(a["pattern"], re.IGNORECASE)))
+        for k in d.get("classes") or []:
+            if k["class"] not in CLASS_ORDER:
+                raise ValueError(f"unknown stem class {k['class']}")
+            out["classes"].append((k["class"], re.compile(k["pattern"])))
+    except (OSError, yaml.YAMLError, AttributeError, KeyError, TypeError, ValueError, re.error) as e:
+        return {"areas": [], "classes": [], "error": f"{Path(path).name}: {type(e).__name__}: {e}"}
+    return out
+
+
+def area_of(r: dict, areas: list) -> tuple:
+    """[BUG-CENSUS-BUNDLE-1] (area, why): the first configured pattern found in the ID or its text, else the ID's first
+    word that is not a source tag, else misc."""
+    text = f"{r['id']} {r.get('text') or ''}"
+    for name, rx in areas:
+        m = rx.search(text)
+        if m:
+            return name, f'"{m.group(0)}"'
+    for tok in r["id"].split("-")[1:]:
+        if not _SOURCE_TOKEN.match(tok):
+            return tok.lower(), "ID word"
+    return "misc", "no area word"
+
+
+def class_of(r: dict, classes: list) -> tuple:
+    """[BUG-CENSUS-BUNDLE-1] (stem class, why): the first configured class pattern, else SAFETY for a P0, else CLINICAL
+    (YORSIE for a Yorsie row)."""
+    text = f"{r['id']} {r.get('text') or ''}"
+    for cls, rx in classes:
+        m = rx.search(text)
+        if m:
+            return cls, f'"{m.group(0)}"'
+    if r.get("sev") == 0:
+        return "SAFETY", "P0"
+    return ("YORSIE" if r.get("product") == "yorsie" else "CLINICAL"), "default"
+
+
+def stem_classes(config: Optional[Path]) -> dict:
+    """[BUG-CENSUS-BUNDLE-1] {class: (zeros, repo)} from repos.yaml `stem_classes` (its first repo), else the defaults."""
+    out = {c: (ZEROS_DEFAULT[c], REPO_DEFAULT[c]) for c in CLASS_ORDER}
+    try:
+        sc = ((yaml.safe_load(Path(config).read_text(encoding="utf-8")) or {}).get("stem_classes") or {}) if config else {}
+    except (OSError, yaml.YAMLError):
+        sc = {}
+    for c, v in (sc.items() if isinstance(sc, dict) else []):
+        if c in out and isinstance(v, dict) and v.get("zeros"):
+            repos = v.get("repos") or [out[c][1]]
+            out[c] = (str(v["zeros"]), str(repos[0]))
+    return out
+
+
+def bundle(c: dict, areas: dict, zeros: dict, lo: int = BUNDLE_MIN, hi: int = BUNDLE_MAX) -> dict:
+    """[BUG-CENSUS-BUNDLE-1] the next bundle candidate from c["buildable"] → {"status": blocker|full|short|none,
+    "stem_class", "area", "zeros", "repo", "rows", "groups": [{"stem_class", "area", "n"}]}."""
+    groups: dict = {}
+    for r in c["buildable"]:
+        r["area"], r["area_why"] = area_of(r, areas.get("areas") or [])
+        r["stem_class"], r["class_why"] = class_of(r, areas.get("classes") or [])
+        groups.setdefault((r["stem_class"], r["area"]), []).append(r)
+    sev = lambda r: r["sev"] if r["sev"] is not None else 9  # noqa: E731
+    blocker = lambda k, rows: k[0] == "SAFETY" or any(sev(r) <= 1 for r in rows)  # noqa: E731
+    order = sorted(groups.items(), key=lambda g: (CLASS_ORDER.index(g[0][0]), min(sev(r) for r in g[1]),
+                                                   -len(g[1]), g[0][1]))
+    summary = [{"stem_class": k[0], "area": k[1], "n": len(rows)} for k, rows in order]
+    pick = next((g for g in order if blocker(*g)), None)
+    status = ("full" if pick and len(pick[1]) >= lo else "blocker") if pick else None
+    if pick is None:
+        pick = next((g for g in order if len(g[1]) >= lo), None)
+        status = "full" if pick else None
+    if pick is None and order:
+        pick = max(order, key=lambda g: (len(g[1]), -CLASS_ORDER.index(g[0][0]), -min(sev(r) for r in g[1])))
+        status = "short"
+    if pick is None:
+        return {"status": "none", "stem_class": None, "area": None, "zeros": None, "repo": None, "rows": [],
+                "groups": summary}
+    (k, a), rows = pick
+    rows = sorted(rows, key=lambda r: (sev(r), r["line"]))[:hi]
+    z, repo = zeros.get(k, (ZEROS_DEFAULT[k], REPO_DEFAULT[k]))
+    return {"status": status, "stem_class": k, "area": a, "zeros": z, "repo": repo, "rows": rows, "groups": summary}
+
+
+def render_bundle(b: dict, lo: int = BUNDLE_MIN, hi: int = BUNDLE_MAX) -> str:
+    """[BUG-CENSUS-BUNDLE-1] the bundle block: the pick, each row with its evidence, the other groups."""
+    if b["status"] == "none":
+        return "next bundle: none — no buildable row (see the named / Kanban / waiting / queued lists)"
+    words = {"full": f"full: {lo}–{hi} rows of one area",
+             "blocker": "blocker: a SAFETY / P0–P1 slice may ride with 1–2 rows (BUNDLE RULE)",
+             "short": (f"short: no area has {lo} buildable rows — fold siblings from the Kanban / Roadmap of this area "
+                       f"or hold ~30 min (BUNDLE RULE)")}[b["status"]]
+    out = [f"next bundle: {b['stem_class']} `{b['zeros']}` → {b['repo']} · area {b['area']} · {len(b['rows'])} row(s) "
+           f"({words})"]
+    for r in b["rows"]:
+        sv = f"P{r['sev']}" if r["sev"] is not None else "P?"
+        ev = f"area {r['area_why']} · class {r['class_why']}" + (f" · {r['probe']}" if r.get("probe") else "")
+        out.append(f"  {sv} {r['id']} ({r['product']} line {r['line']}, {r['state']}) — {ev} — {r['text'][:90]}")
+    rest = [g for g in b["groups"] if (g["stem_class"], g["area"]) != (b["stem_class"], b["area"])]
+    if rest:
+        out.append("other areas: " + " · ".join(f"{g['stem_class']}/{g['area']} {g['n']}" for g in rest[:12]))
+    return "\n".join(out)
+
+
 def _row(r: dict) -> str:
     sev = f"P{r['sev']}" if r["sev"] is not None else "P?"
     extra = (f" — named in {r['named']}" if r.get("named") else
              f" — Kanban {', '.join(r['board'][:3])}" if r.get("board") else
+             f" — in {r['queued']}" if r.get("queued") else
              f" — \"{r['wait']}\"" if r.get("wait") else "")
     return f"  {sev} {r['id']} ({r['product']} line {r['line']}, {r['state']}){extra} — {r['text'][:110]}"
 
@@ -459,7 +695,8 @@ def render(c: dict, top: Optional[int] = None, quiet: bool = False) -> str:
     out = [f"bug census of {' + '.join(c['files'])} (read-only)" + (f" · Kanban rows from {bf}" if bf else ""),
            f"open {k['open']} (buildable {k['buildable']} · named in a merge {k['named']} · on the Kanban {k['board']} · "
            f"fix landed {k['verify']} · waiting {k['waiting']}) · routed {k['routed']} · "
-           f"held {k['held']} · closed {k['closed']} · no state line {k['none']}"]
+           f"held {k['held']} · closed {k['closed']} · no state line {k['none']}"
+           + (f" · in a queued brief {k['queued']}" if k.get("queued") else "")]
     lim = 5 if quiet and top is None else top
     out.append("buildable, by severity then newest:")
     out += [_row(r) for r in c["buildable"][:lim]] or ["  none"]
@@ -468,7 +705,10 @@ def render(c: dict, top: Optional[int] = None, quiet: bool = False) -> str:
         out += [_row(r) for r in c["named"][:lim]] or ["  none"]
         for g, head in (("board", "on the Kanban, registry still open — the row carries it:"),
                         ("verify", "fix landed, registry still open — re-check and close:"),
-                        ("waiting", "waiting on a person or a decision — not buildable until it lands:")):
+                        ("waiting", "waiting on a person or a decision — not buildable until it lands:"),
+                ("queued", "in a queued brief — the queued route owns it:")):
+            if g == "queued" and not c.get(g):
+                continue
             out.append(head)
             out += [_row(r) for r in c.get(g, [])[:lim]] or ["  none"]
     nxt = c["buildable"][0] if c["buildable"] else None
@@ -491,6 +731,11 @@ def main(argv: Optional[list] = None) -> int:
                     help="reuse the last answer while every registry file and merge target is unchanged")
     ap.add_argument("--refresh", action="store_true", help="with --cache: re-run and store, whatever the key")
     ap.add_argument("--cache-file", default=str(CACHE_FILE_DEFAULT))
+    ap.add_argument("--bundle", action="store_true",
+                    help="print the next bundle candidate (BUG-CENSUS-BUNDLE-1): queue + probe checks, area / class")
+    ap.add_argument("--areas-file", default=str(AREAS_FILE_DEFAULT))
+    ap.add_argument("--probes-file", default=str(PROBES_FILE_DEFAULT))
+    ap.add_argument("--queue-dir", default=str(QUEUE_DIR_DEFAULT))
     a = ap.parse_args(argv)
     kdir = Path(a.kanban_dir) if a.kanban_dir else kanban_write.kanban_dir(Path(a.config))
     products = list(FAMILIES) if a.product == "all" else [a.product]
@@ -506,10 +751,23 @@ def main(argv: Optional[list] = None) -> int:
     bcur = None if a.no_board_check else kanban_write.newest(kdir)
     if bcur:
         files += "+" + bcur[1].name
+    areas, specs = None, None
+    if a.bundle:                                               # [BUG-CENSUS-BUNDLE-1]
+        areas = load_areas(Path(a.areas_file))
+        specs, perr = load_probes(Path(a.probes_file))
+        for err in (areas["error"], perr):
+            if err:
+                print(f"⚠ {err} — read as empty", file=sys.stderr)
+        for f in (a.areas_file, a.probes_file):
+            try:
+                files += "+" + hashlib.sha256(Path(f).read_bytes()).hexdigest()[:12]
+            except OSError:
+                files += "+-"
     if a.cache:
         args = {k: v for k, v in sorted(vars(a).items()) if k not in ("cache", "refresh", "cache_file")}
         heads = {} if a.no_git_check else kanban_census.repo_heads(Path(a.config))
-        key = kanban_census.cache_key(files, heads, "", args)
+        key = kanban_census.cache_key(files, heads, kanban_census.queue_listing(Path(a.queue_dir)) if a.bundle else "",
+                                      args)
         hit = kanban_census.cache_read(Path(a.cache_file))["entries"].get(key)
         if hit and not a.refresh and isinstance(hit.get("out"), str):
             if not a.json:
@@ -528,12 +786,20 @@ def main(argv: Optional[list] = None) -> int:
             board = board_rows(bcur[1].read_text(encoding="utf-8").split("\n"))
         except (OSError, UnicodeDecodeError) as e:
             print(f"⚠ {bcur[1].name} unreadable — Kanban check skipped: {e}", file=sys.stderr)
-    c = census(regs, None if a.no_git_check else Path(a.config), board)
+    c = census(regs, None if a.no_git_check else Path(a.config), board,
+               queue_dir=Path(a.queue_dir) if a.bundle else None, probe_specs=specs or None)
     c["board_file"] = bcur[1].name if board is not None else None
+    b = bundle(c, areas, stem_classes(Path(a.config))) if a.bundle else None
     if a.json:
-        out = json.dumps({"files": c["files"], "board_file": c["board_file"], "counts": c["counts"],
-                          "buildable": c["buildable"][:a.top], "named": c["named"], "board": c["board"],
-                          "verify": c["verify"], "waiting": c["waiting"]}, indent=1)
+        d = {"files": c["files"], "board_file": c["board_file"], "counts": c["counts"],
+             "buildable": c["buildable"][:a.top], "named": c["named"], "board": c["board"],
+             "verify": c["verify"], "waiting": c["waiting"]}
+        if b is not None:
+            d["queued"] = c["queued"]
+            d["bundle"] = b
+        out = json.dumps(d, indent=1)
+    elif b is not None:
+        out = "\n".join(render(c, a.top, True).split("\n")[:2]) + "\n" + render_bundle(b)
     else:
         out = render(c, a.top, a.quiet)
     print(out)

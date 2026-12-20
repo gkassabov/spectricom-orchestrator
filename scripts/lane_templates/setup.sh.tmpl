@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# @@LANE_NAME@@ (lane_bootstrap.py): git-archive copies of @@REPO@@ @@TARGET@@ — @@DRY@@ (work) and @@BASE_DRY@@
+# (pristine; the RED leg). Each is its own git repo whose one commit is "main <sha>". Never the live checkout.
+# Re-running it REPLACES both copies (rebase.sh saves and re-applies the patch around it).
+set -euo pipefail
+test -e @@SESSION_DIR@@/STOP && { echo "STOP marker present"; exit 20; }
+LIVE=@@PROJECT_DIR@@
+B=$(git -C $LIVE rev-parse @@TARGET@@)
+for D in @@DRY@@ @@BASE_DRY@@; do
+  rm -rf "$D"; mkdir -p "$D"
+  git -C $LIVE archive @@TARGET@@ | tar -x -C "$D"
+  cd "$D"
+  git init -q
+  printf '%s\n' node_modules server/node_modules .env .medplum-admin-credentials.local .sha __pycache__/ '*.pyc' >> .git/info/exclude
+  git add -A
+  git -c user.email=lane@local -c user.name=@@LANE_ID@@ commit -q -m "main $B"
+  git branch -M main
+  for L in node_modules server/node_modules .env .medplum-admin-credentials.local; do
+    if [ -e "$LIVE/$L" ] && [ -d "$(dirname "$D/$L")" ]; then ln -s "$LIVE/$L" "$D/$L"; fi
+  done
+  echo $B > .sha
+  git log --oneline -1
+done
+echo $B > @@LANE_DIR@@/base.txt
+echo "base @@TARGET@@ $B"

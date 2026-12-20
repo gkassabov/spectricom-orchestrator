@@ -1,0 +1,6 @@
+#!/bin/bash
+# @@LANE_NAME@@ (lane_bootstrap.py): log.sh "message" — one ET line to the lane log and one to the session log.
+if [ "$1" = "-s" ]; then shift; fi
+echo "- $(TZ=America/New_York date '+%Y-%m-%d %H:%M:%S %Z') — $*" >> @@LANE_DIR@@/lane-log.md
+echo "- $(TZ=America/New_York date '+%H:%M') ET @@LANE_NAME@@ — $*" >> @@SESSION_DIR@@/session-log.md
+tail -1 @@LANE_DIR@@/lane-log.md

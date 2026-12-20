@@ -1,0 +1,10 @@
+# [BUG-CENSUS-PROBE-QUEUE-1] still-open probes for `scripts/bug_census.py --bundle` (D-S7CORE90-03).
+# One entry per Bug Registry ID. The census reads `git show <merge target>:<path>` in the configured repo (read-only)
+# and asks whether `text` (a literal, not a regex) is in that file:
+#   open_when: present (default) — the row is still open while the text is there (the symptom's code is unchanged)
+#   open_when: absent            — the row is still open while the text is missing (the fix's marker is not there yet)
+# A probe that reads "fixed" moves the row to "fix landed — re-check and close"; an unreadable one keeps it buildable,
+# said. Declare a probe when you file or triage a row whose symptom is one line of code; a lane spends no tokens on it.
+# Example (not live):
+#   SCA-EXAMPLE-ROW-1: {repo: clinical-mp, path: src/components/Example.tsx, text: "toLocaleDateString()", open_when: present}
+probes: {}
