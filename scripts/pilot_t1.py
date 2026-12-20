@@ -130,6 +130,17 @@ SIGN_BTN_SEL = '[data-testid="encounter-sign-button"]'
 SIGN_READY_SEL = SIGN_BTN_SEL + ":not([disabled])"
 CHECK_ACK_SEL = '[data-testid="soap-check-ack-checkbox"]'   # checkAckLabel: "I have reviewed the flag" / "… all N flags" / …
 RESTORE_SEL = '[data-testid="ai-marks-restore-reviewed"]'   # AiMarksRestoreBanner's "I reviewed them"
+# [PILOT-T1-AI-LINES-REREVIEW-1] (S7-CORE-91 Lane PR1) Finalize raises AI-line marks of its own (FinalizePage.tsx
+# addNewAiLineMarks: residualAiLineMarks — PLAN-LINE-RESIDUAL-MARK-1, K9 b — and the out-of-date medicine / intervention
+# marks): a Remove that took only a mark's own words ("using proper technique") leaves the rest of the AI's Plan line, and
+# the NEXT Finalize marks that rest "Please confirm". The refresh to c94588ce (03:48 ET 12-20, twin Patient/8a662e4d)
+# rolled back at sign 6/10: T1's one review had answered every mark it was shown (draft DocumentReference/ad903cb7: open 0,
+# resolved 9), then Finalize held Sign on "AI line · Plan · Essential (primary) hypertension" — the rest "Start home
+# blood-pressure monitoring: two readings in the morning and two in the evening," — and T1 never went back to it. A
+# 'marks' hold standing at Sign is reviewed again through the bar's own button (FinalizeBottomBar sign-blocker-marks →
+# the visit page at the first open line), at most AI_LINE_REVIEW_ROUNDS more times; still standing → FAIL as before.
+MARKS_BLOCKER_SEL = '[data-testid="sign-blocker-marks"]'
+AI_LINE_REVIEW_ROUNDS = 2
 # [PILOT-T1-SIGN-PROPOSALS-1] (S7-CORE-86 Lane PR2) a press on Sign while a proposed problem stands unanswered opens the
 # Sign step's interstitial and signs nothing (FinalizePage handleSubmit → sign-blockers.ts pressOutcome 'confirm' →
 # FinalizeBottomBar `sign-icd-warning`: "Proposed, not answered: <label>" with Add / Dismiss / Keep under General, then
@@ -844,17 +855,36 @@ class Journey:
         self.attest()
         r = self.do({"op": "click", "text": "AI lines still need Confirm", "ms": 5000}, optional=True)
         if not r.get("error"):
-            loop = self.do({"op": "confirmloop"})
-            self.ev["ai_lines"] = f"{loop.get('pressed', 0)} pressed (Confirm, then Remove, then Dismiss)"
-            self.do({"op": "wait", "ms": 3000})
-            self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000})
-            self.do({"op": "check", "label": "Enrol", "exact": True})
-            self.attest()
+            self.review_ai_lines()
         self.summary_ready()
         self.sign_ready()
         self.do({"op": "click", "text": "Sign and submit →", "exact": True, "timeout": 15000, "ms": 12000})
         self.answer_proposals()
         self.readback_sign()
+
+    def review_ai_lines(self, again: Optional[dict] = None) -> None:
+        """The AI-line review on the visit page T1 was just taken to: every Confirm, then Remove, then Dismiss (confirmloop),
+        then back to Finalize — Enrol and attest answered again. [PILOT-T1-AI-LINES-REREVIEW-1] `again`: the signstate of a
+        Finalize that raised marks of its own after the first review — the lines it held are kept in the evidence, and the
+        way back to Finalize is optional (the bar's button may have focused a Confirm on Finalize itself)."""
+        loop = self.do({"op": "confirmloop"})
+        pressed = f"{loop.get('pressed', 0)} pressed (Confirm, then Remove, then Dismiss)"
+        if again is None:
+            self.ev["ai_lines"] = pressed
+        else:
+            held = "; ".join(f"“{c.get('text')}”" for c in again.get("checks") or [] if c.get("cls") == "hold") or "none named"
+            self.ev["ai_lines_again"] = (self.ev.get("ai_lines_again", "") + (" | " if self.ev.get("ai_lines_again") else "")
+                                         + f"Finalize raised AI line(s) after the review — held: {held}; reviewed again: "
+                                         + pressed)
+        self.do({"op": "wait", "ms": 3000})
+        self.do({"op": "click", "text": "Review and finalize", "exact": True, "ms": 8000}, optional=again is not None)
+        self.do({"op": "check", "label": "Enrol", "exact": True})
+        self.attest()
+
+    def marks_held(self, st: dict) -> bool:
+        """[PILOT-T1-AI-LINES-REREVIEW-1] the bar holds Sign on AI lines (a 'marks' hold) and on no safety hold."""
+        ids = [str(h.get("id")) for h in st.get("blockers") or []]
+        return "marks" in ids and not any(i == k or i.startswith(k + "-") for i in ids for k in SAFETY_HOLDS)
 
     def sign_ready(self) -> None:
         """[PILOT-T1-SIGN-BLOCKERS-1] Sign and submit is pressed only ENABLED: T1 answers the holds a clinician answers on
@@ -866,6 +896,19 @@ class Journey:
         self.answer_holds(self.do({"op": "signstate"}, optional=True))
         r = self.do({"op": "waitsel", "sel": SIGN_READY_SEL, "state": "visible", "ms": s * 1000}, optional=True)
         if r.get("error") and self.answer_holds(self.do({"op": "signstate"}, optional=True)):
+            r = self.do({"op": "waitsel", "sel": SIGN_READY_SEL, "state": "visible", "ms": s * 1000}, optional=True)
+        # [PILOT-T1-AI-LINES-REREVIEW-1] AI lines Finalize raised after the review: reviewed again by the bar's own button
+        for _ in range(AI_LINE_REVIEW_ROUNDS):
+            if not r.get("error"):
+                break
+            st = self.do({"op": "signstate"}, optional=True)
+            if not self.marks_held(st):
+                break
+            if self.do({"op": "click", "sel": MARKS_BLOCKER_SEL, "ms": 5000}, optional=True).get("error"):
+                break
+            self.review_ai_lines(again=st)
+            self.summary_ready()
+            self.answer_holds(self.do({"op": "signstate"}, optional=True))
             r = self.do({"op": "waitsel", "sel": SIGN_READY_SEL, "state": "visible", "ms": s * 1000}, optional=True)
         if r.get("error"):
             msg = self.held_message(self.do({"op": "signstate"}, optional=True), s)
