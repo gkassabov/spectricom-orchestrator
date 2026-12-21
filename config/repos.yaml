@@ -408,6 +408,16 @@ repos:
       globs: ["**/__mocks__/**", "**/__fixtures__/**", "**/fixtures/**", "*fixture*", "*mock*", "*harness*",
               "*seed*", "test-utils*", "**/testing/**", "*sit-views*"]
       max_files: 40
+    # GATE-READCOUNT-PINS-1 (S7-CORE-91 Lane OE4; Lane RM1 12-21 Measured; RA-3): a route whose diff ADDS a FHIR read
+    # (an added line of changed non-test source matching `reads`) runs every unit test holding a read-count `marker`,
+    # at any hop distance — sim5 (d7937056) added a Library read 3 hops from labs-imaging-1-chart (unit_related_hops 2)
+    # and the 12-21 nightly went red. Markers measured at clinical-mp e02ab3a2: the search-spy loop of
+    # labs-imaging-1-chart, labs-live-1 and HealthspanTimeline.wearable-lane (3 files). ORCH_READ_COUNT_LINKS=off.
+    unit_read_count_links:
+      reads: ["\\.(?:searchResources|searchResourcePages|searchOne|search|readResource|readReference|readHistory|readPatientEverything|graphql)\\s*(?:<[^>]*>)?\\s*\\(",
+              "\\buse(?:Search|SearchOne|SearchResources|Resource)\\s*(?:<[^>]*>)?\\s*\\("]
+      markers: ["of ['searchResources', 'searchOne', 'search']", "of ['searchResources', 'searchResourcePages']",
+                "countByType("]
     # GATE-RELATED-LINKS-1 (b) (-17 (b) as code; the 1300 family, 3.2 h): a route touching a member AccessPolicy path
     # runs the member-token SITs — every SIT file that holds a marker. ORCH_POLICY_LINKS=off turns it off.
     sit_member_policy_links:

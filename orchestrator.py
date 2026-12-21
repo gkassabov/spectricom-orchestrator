@@ -5876,6 +5876,90 @@ def _unit_wider(repo_path: Path, diff: "BranchDiff", suite, member: set, changed
     return added, said
 
 
+# ── [GATE-READCOUNT-PINS-1] a route that adds a FHIR read runs the read-count pins, at any hop distance ──────────────
+# S7-CORE-91 Lane OE4 (Lane RM1 04:4x 12-21, Measured; RA-3: only adds test files to the unit related set). sim5
+# (d7937056) added `medplum.searchResources('Library', …)` in src/components/simulation/useSimulationAvailability.ts;
+# src/pages/patient/__tests__/labs-imaging-1-chart.test.tsx counts every search a chart load issues and sits 3 import
+# hops away, so the gate (unit_related_hops: 2) never ran it and the 12-21 nightly went red (route 00rm91, row 2174).
+# A read-count pin counts what a whole screen reads, so no import distance bounds it. repos.yaml
+# `unit_read_count_links: {reads: [regex], markers: [text]}`: when an ADDED line of a changed non-test source file
+# (git diff -U0 merge base → tip) matches a `reads` regex, every suite file whose text holds a `markers` text joins the
+# related set (never capped: a read-count pin is a handful of files). Absent ⇒ nothing; a malformed value or a failed
+# read is one warning and nothing added. ORCH_READ_COUNT_LINKS=off turns it off.
+UNIT_READ_COUNT_LINKS_KEY = "unit_read_count_links"
+UNIT_READ_COUNT_LINKS_VAR = "ORCH_READ_COUNT_LINKS"
+
+
+def _read_count_cfg() -> Optional[tuple]:
+    """([compiled reads regexes], [markers]) from repos.yaml unit_read_count_links; None when absent, off or malformed
+    (one warning)."""
+    raw = ACTIVE_REPO_CONFIG.get(UNIT_READ_COUNT_LINKS_KEY)
+    if raw is None or os.environ.get(UNIT_READ_COUNT_LINKS_VAR, "").strip().lower() == "off":
+        return None
+    ok = (isinstance(raw, dict) and set(raw) == {"reads", "markers"}
+          and all(isinstance(raw[k], list) and raw[k] and all(isinstance(x, str) and x.strip() for x in raw[k])
+                  for k in ("reads", "markers")))
+    try:
+        reads = [re.compile(x) for x in raw["reads"]] if ok else None
+    except re.error:
+        ok = False
+    if not ok:
+        log.warning(f"⚠️  Unit gate: repos.yaml {UNIT_READ_COUNT_LINKS_KEY} is malformed ({{reads: [regex], markers: "
+                    f"[text]}} expected; got {str(raw)[:120]!r}) — ignored; the related set is as before")
+        return None
+    return reads, [m for m in raw["markers"]]
+
+
+def _added_read_files(repo_path: Path, diff: "BranchDiff", reads: list) -> list:
+    """The changed non-test source files one of whose ADDED lines matches a `reads` regex, in diff order."""
+    src = [p for p in _source_paths(diff.paths or ()) if p.endswith(_UNIT_SOURCE_EXTS)]
+    if not src or not diff.base:
+        return []
+    r = subprocess.run(["git", "-C", str(repo_path), "diff", "-U0", "--no-color", "--no-ext-diff", diff.base,
+                        diff.tip or "HEAD", "--", *src], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise OSError(f"git diff exit {r.returncode}")
+    hit, cur = [], None
+    for line in r.stdout.splitlines():
+        if line.startswith("+++ "):
+            cur = line[6:] if line.startswith("+++ b/") else None
+        elif cur and line.startswith("+") and cur not in hit and any(x.search(line[1:]) for x in reads):
+            hit.append(cur)
+    return hit
+
+
+def _read_count_links(repo_path: Path, diff: "BranchDiff", suite, member: set, chosen: set) -> tuple:
+    """(the suite files not yet chosen that hold a read-count marker, when the diff adds a FHIR read; how said).
+    Never raises: a failure is one warning and nothing added."""
+    cfg = _read_count_cfg()
+    if cfg is None:
+        return set(), ""
+    reads, markers = cfg
+    try:
+        hit = _added_read_files(repo_path, diff, reads)
+        if not hit:
+            return set(), ""
+        added, holding = set(), 0
+        for f in suite:
+            if f not in member:
+                continue
+            try:
+                text = (repo_path / f).read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if any(m in text for m in markers):
+                holding += 1
+                if f not in chosen:
+                    added.add(f)
+        return added, (f", + {len(added)} read-count pin(s) for an added FHIR read ({holding} hold a marker; "
+                       f"{UNIT_READ_COUNT_LINKS_KEY}: added in {hit[0]}" + (f" +{len(hit) - 1} more" if len(hit) > 1
+                                                                           else "") + "; any hop distance)")
+    except Exception as e:
+        log.warning(f"⚠️  Unit gate: {UNIT_READ_COUNT_LINKS_KEY} not applied ({type(e).__name__}: {e}) — the related "
+                    f"set is as before")
+        return set(), ""
+
+
 def _unit_trigger_hit(path: str, pattern: str) -> bool:
     import fnmatch
     pat = str(pattern).strip().strip("/")
@@ -5978,11 +6062,14 @@ def _unit_related_files(repo_path: Path, list_cmd: str, diff: "BranchDiff") -> t
     chosen |= extra
     links, links_said = _helper_links(repo_path, suite, member, changed, chosen, "Unit")   # [GATE-RELATED-LINKS-1] (a)
     chosen |= links
+    reads, reads_said = _read_count_links(repo_path, diff, suite, member, chosen)   # [GATE-READCOUNT-PINS-1]
+    chosen |= reads
     always, always_said = _unit_always(member, chosen) if _source_paths(changed) else (set(), "")
     chosen |= always
     files = tuple(f for f in suite if f in chosen)
     return files, len(suite), (f"{len(direct)} directly import a changed file (one hop), {len(changed & member)} "
-                               f"changed by the branch" + wider_said + extra_said + links_said + always_said)
+                               f"changed by the branch" + wider_said + extra_said + links_said + reads_said
+                               + always_said)
 
 
 # ── [GATE-RELATED-LINKS-1] the merged route's gate reaches what it can break (weekly retro 12-04 → 12-11 §6 fix 3) ──

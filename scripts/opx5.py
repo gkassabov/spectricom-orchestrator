@@ -215,15 +215,45 @@ def finisher_part(stages, since: datetime, until: datetime, log_tz=None) -> str:
     return f"finisher reds {n} across {len(briefs)} route(s) ({by + '; ' if by else ''}{f})"
 
 
-def policy_cell(orch_dir: Path, since: datetime, until: datetime, log_tz=None, stages=None) -> str:
+def dc_part(dc_log, since: datetime, until: datetime) -> str:
+    """[LANE-DC-DOLLAR-GUARD-1] S7-CORE-91 Lane OE4 (Measured: ~12 lanes of S7-CORE-91 self-reported a `$` / `$( )` /
+    `$?` in a desktop-commander command despite the lane card's rule 1; scripts/dc_slip_census.py counts 83 of 1887
+    start_process commands 12-19 17:45 → 12-21 08:40 ET across 21 lanes + gemma/other, but no report read it). With
+    `dc_log` (main(): the
+    desktop-commander tool-call log, `--dc-log`) the cell adds dc_slip_census's window count: 'DC slips <n> of <m>
+    start_process (<lane> <k>, …; wide searches <w> (…); dc_slip_census)'. No log ⇒ '' (the cell as before, never 0)."""
+    if not dc_log:
+        return ""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import dc_slip_census as dc
+        files = dc.log_files(str(dc_log), since, until)
+        if not files:
+            return ""
+        rec = dc.census(files, since, until)
+    except Exception as e:                                     # the census never breaks the row
+        return f"DC slips not measured — {type(e).__name__}"
+    lanes = ", ".join(f"{k} {v}" for k, v in rec["by_lane"].items())
+    wl = ", ".join(f"{k} {v}" for k, v in (rec.get("wide_by_lane") or {}).items())
+    wide = "" if rec.get("wide") is None else f"; wide searches {rec['wide']}" + (f" ({wl})" if wl else "")
+    return (f"DC slips {rec['slips']} of {rec['start_process']} start_process ({lanes + '; ' if lanes else ''}rule 1 "
+            f"$ / backtick{wide}; dc_slip_census)")
+
+
+def policy_cell(orch_dir: Path, since: datetime, until: datetime, log_tz=None, stages=None, dc_log=None) -> str:
     """[LANE-GREP-HOOK-1] (1380) Cell 4: the executor hook's rule -19 wide-grep denials (source wide-grep in the
     denial log) are counted; prefire A12–A14 refusals are counted from the refusal log when it exists
-    ([OPX5-PREFIRE-REFUSALS-1]), else said not measured, never 0; finisher reds when `stages` names a file."""
+    ([OPX5-PREFIRE-REFUSALS-1]), else said not measured, never 0; finisher reds when `stages` names a file; DC slips
+    when `dc_log` names a desktop-commander log ([LANE-DC-DOLLAR-GUARD-1])."""
     log = orch_dir / LOG_REL
     dry = dry_part(orch_dir, since, until, log_tz)             # [QUEUE-DRY-LINE-1] the Gemma slip it counts
     dry = "; " + dry if dry else ""
     fin = finisher_part(stages, since, until, log_tz)          # [OPX5-FINISHER-REDS-1]
     dry += "; " + fin if fin else ""
+    dcs = dc_part(dc_log, since, until)                        # [LANE-DC-DOLLAR-GUARD-1]
+    dry += "; " + dcs if dcs else ""
     refused = refusal_part(orch_dir, since, until)             # [OPX5-PREFIRE-REFUSALS-1]
     if not log.exists():
         if refused:
@@ -623,7 +653,7 @@ def repair_cell(m: dict, until: datetime) -> str:
             f"{ops}; FAIL / blocked verdict or red first seen → the merging fire's Finished; {_src(m)})")
 
 
-def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=None, stages=None) -> str:
+def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=None, stages=None, dc_log=None) -> str:
     m = measure(orch_dir, since, until, log_tz)
     cells = [
         "OPX-5",
@@ -631,7 +661,7 @@ def row(session: str, orch_dir: Path, since: datetime, until: datetime, log_tz=N
         cfr_cell(m),
         f"escaped {NOT_MEASURED['escaped']}",
         repair_cell(m, until),
-        policy_cell(orch_dir, since, until, log_tz, stages),
+        policy_cell(orch_dir, since, until, log_tz, stages, dc_log),
         f"sandbox/hook denials: {denial_cell(orch_dir, since, until)}",
     ]
     return "| " + " | ".join(c.replace("|", "/") for c in cells) + " |"
@@ -659,6 +689,8 @@ def main(argv=None) -> int:
     ap.add_argument("--until")
     ap.add_argument("--orch-dir", default=str(Path.home() / "spectricom-orchestrator"))
     ap.add_argument("--stages", help="the session's finish-stages.jsonl (default ~/_eos/<s7coreNN>/finish-stages.jsonl)")
+    ap.add_argument("--dc-log", default=str(Path.home() / ".claude-server-commander" / "claude_tool_call.log"),
+                    help="desktop-commander tool-call log for the DC slips count ('' = not read) [LANE-DC-DOLLAR-GUARD-1]")
     a = ap.parse_args(argv)
     since = cli_time(a.since, "--since")
     until = cli_time(a.until, "--until") if a.until else datetime.now(timezone.utc)
@@ -666,7 +698,7 @@ def main(argv=None) -> int:
         print("opx5: --until is before --since", file=sys.stderr)
         return 2
     stages = a.stages or str(Path.home() / "_eos" / re.sub(r"[^a-z0-9]", "", a.session.lower()) / "finish-stages.jsonl")
-    print(row(a.session, Path(a.orch_dir), since, until, stages=stages))
+    print(row(a.session, Path(a.orch_dir), since, until, stages=stages, dc_log=a.dc_log or None))
     return 0
 
 

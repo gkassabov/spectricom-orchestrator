@@ -67,7 +67,8 @@ Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not a
       6 refused (U-1: a `vitest related` or whole-suite vitest leg on E1 with no --gate-call, or a vitest `run` leg
         naming more than U1_FILE_CAP files not granted);
       7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait);
-      8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos or $HOME);
+      8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos, $HOME or `/`;
+        LANE-WIDE-FIND-GUARD-1: a find from ~/_eos, $HOME or `/`);
       9 refused (NO-PATTERN-KILL-HOOK-1, rule #27: a pattern kill — pkill / killall, or pgrep|pidof + kill — judged by
         executor/hooks/long_wait.py's PATTERN-KILL-DENY-1; long_wait unloadable ⇒ refused; LANE_PATTERN_KILL=off lifts).
 Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
@@ -413,10 +414,34 @@ def _segments(cmd: list[str]) -> list[list[str]]:
     return [cmd]
 
 
-def wide_grep_refusal(cmd: list[str], cwd: Path, home: Path) -> str:
+# [LANE-WIDE-FIND-GUARD-1] S7-CORE-91 Lane OE4 (Lane SIM11 06:1x 12-21 ran a home-wide `find` at measure, rule #14 /
+# -19 breach; RA-3: only adds refusals). The refusal also reads `find`: a find whose start path (none = the working
+# directory) is $HOME, ~/_eos or `/` is refused the same way (a repo-root find stays allowed: it is the repo's own
+# tree). `/` joins the wide set for grep / rg too. The executor hook already refuses all three
+# (executor/hooks/long_wait.py wide_search); this is the lane legs' and lane_proc spawn's copy of that reading.
+_FIND_OPTS_FLAG = {"-H", "-L", "-P"}
+_FIND_STOP = {"(", ")", "!", ","}
+
+
+def _find_paths(seg: list[str]):
+    """The start paths of a `find` segment (`[]` = the working directory), or None when the segment is not a find."""
+    if not seg or os.path.basename(seg[0]) != "find":
+        return None
+    out, i = [], 1
+    while i < len(seg) and (seg[i] in _FIND_OPTS_FLAG or seg[i].startswith("-O") or seg[i] == "-D"):
+        i += 2 if seg[i] == "-D" else 1
+    while i < len(seg) and not seg[i].startswith("-") and seg[i] not in _FIND_STOP:
+        out.append(seg[i])
+        i += 1
+    return out
+
+
+def wide_grep_refusal(cmd: list[str], cwd: Path, home: Path, _depth: int = 0) -> str:
     """What rule -19 refuses in CMD ('' when the leg may run): a recursive grep / rg whose searched path (none = `cwd`)
-    is $HOME, ~/_eos or a repo root (a directory holding `.git`)."""
-    wide = {home.resolve(), (home / "_eos").resolve()}
+    is $HOME, ~/_eos, `/` or a repo root (a directory holding `.git`); a `find` whose start path (none = `cwd`) is
+    $HOME, ~/_eos or `/` ([LANE-WIDE-FIND-GUARD-1]). A segment that is itself `bash|sh -c '…'` is read the same way
+    (two levels: SIM11's 12-21 find was `bash -c 'ls …; find /home/gkassa …'` inside a bash -c)."""
+    wide = {home.resolve(), (home / "_eos").resolve(), Path("/")}
 
     def where(raw: str, base: Path) -> Path:
         raw = str(home) + raw[1:] if raw == "~" or raw.startswith("~/") else raw
@@ -426,6 +451,19 @@ def wide_grep_refusal(cmd: list[str], cwd: Path, home: Path) -> str:
     for seg in _segments(cmd):
         if seg[0] == "cd" and len(seg) == 2:            # `cd DIR && grep -rn …` searches DIR
             cwd = where(seg[1], cwd)
+            continue
+        if (_depth < 2 and seg is not cmd and len(seg) >= 3 and os.path.basename(seg[0]) in ("bash", "sh")
+                and seg[1] == "-c"):                    # [LANE-WIDE-FIND-GUARD-1] a nested `bash -c '…'`
+            why = wide_grep_refusal(seg, cwd, home, _depth + 1)
+            if why:
+                return why
+            continue
+        found = _find_paths(seg)
+        if found is not None:                           # [LANE-WIDE-FIND-GUARD-1]
+            for raw in found or ["."]:
+                p = where(raw, cwd)
+                if p in wide:
+                    return "`%s` searches %s" % (" ".join(seg)[:120], p)
             continue
         paths = _grep_paths(seg)
         if paths is None:
