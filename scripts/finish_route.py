@@ -109,6 +109,24 @@ finish_route run of <brief> is alive — pid <n> since <time> (<argv>)" line and
 staged (the live run's stage lines stay its own; not an attempt). The kernel drops the lock when its holder dies, so a
 lock file left by a dead pid never blocks; the legs do not inherit it. A lock that cannot be made (folder not
 writable) is said and the run goes on, as before. FINISH_SINGLE_RUN=off takes no lock, said.
+[FINISH-LEG-SET-EARLY-1] S7-CORE-91 Lane OE3b (Q-91-3, George 2026-12-20 21:02 ET; RA-3: only moves a refusal
+earlier): SIM6 12-20 14:40 — rows 2150-2153 minted READY, then step 7 "the brief keeps {LEG:agentgate} after the
+mint" (route.json had no agentgate leg); a re-run with --rows cost an attempt. Every `{LEG:<name>}` the draft holds
+must name a spec leg: checked at step 0 (after prefire's text reds, before any leg) and again at the start of step 1
+(so a run with preview off, --no-legs or --rows meets it too) — a red naming each missing leg; nothing run or minted.
+A row file's `{LEG:<name>}` stays step 5's red, before the mint, as before. FINISH_LEG_SET=off skips it, said.
+[FINISH-KANBAN-LINE-PRECHECK-1] S7-CORE-91 Lane OE3b (RA-3: only moves a refusal earlier): KB 12-20 22:05 — rows
+2113-2115 minted READY, then step 7's KROWS refused "row 644 is PROPOSED" (the Kanban line named the parent row).
+At step 0 and step 2 (both before the mint) the work copy's '## Kanban:' line is read with prefire's own reader
+(`kanban_rows`); every row it names must be one this run mints ({ROW1}…{ROWn}) or names via --rows — a row written
+`backlog row N` stays prefire's to judge (KROWS leaves it out too). Any other row is a red naming it; nothing minted.
+FINISH_KANBAN_PRECHECK=off skips it, said.
+[FINISH-RERENDER-SAME-ROWS-1] S7-CORE-91 Lane OE3b (RA-3: no gate skipped — prefire --enqueue still judges the new
+text): KB 12-20 22:09 — attempt 2 (--rows 2113,2114,2115, Kanban line fixed) met "briefs/<brief> exists with other
+text" (attempt 1's own render) and stopped. Step 7 now records each render it writes ({brief, rows, sha256} in
+<work>/rendered.json). A --rows re-run may replace the file only when that record names the same brief and the same
+rows, the file's sha256 is still the recorded one (finisher-rendered, unedited since) and the brief is not in
+state/queue-enqueued.json — said on one line; anything else stays the red it was. FINISH_RERENDER=off keeps it a red.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -197,6 +215,25 @@ echo "re-cut $D at $S; old tree kept at $T"
 SINGLE_VAR = "FINISH_SINGLE_RUN"
 LIVE_DIR = "finish-live"
 EXIT_LIVE = 4
+# [FINISH-LEG-SET-EARLY-1] every {LEG:<name>} names a spec leg, before any leg runs
+LEG_SET_VAR = "FINISH_LEG_SET"
+_LEG_PLACE = re.compile(r"\{LEG:([\w.-]+)\}")
+# [FINISH-KANBAN-LINE-PRECHECK-1] the Kanban line names only rows this run mints (or --rows names), before the mint
+KLINE_VAR = "FINISH_KANBAN_PRECHECK"
+# [FINISH-RERENDER-SAME-ROWS-1] a --rows re-run may replace its own unedited render of the same rows
+RERENDER_VAR = "FINISH_RERENDER"
+RENDERED_NAME = "rendered.json"
+
+
+def legs_missing(texts: list, legs: list) -> list:
+    """[FINISH-LEG-SET-EARLY-1] the {LEG:<name>} names in `texts` no spec leg carries, sorted, once each."""
+    have = {l.get("name") for l in legs or []}
+    return sorted({m.group(1) for t in texts for m in _LEG_PLACE.finditer(t)} - have)
+
+
+def _sha256_text(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def run_lock_path(spec: dict) -> Path:
@@ -597,6 +634,80 @@ class Finisher:
     def dummies(self) -> dict:
         return {"ROW%d" % i: str(DUMMY_BASE + i) for i in range(1, len(self.s["rows"]) + 1)}
 
+    def prefire_mod(self):
+        """prefire as a library: the orch_dir's own, else this checkout's (the one KROWS reader)."""
+        for d in (self.orch, ROOT):
+            if (d / "prefire.py").is_file():
+                if str(d) not in sys.path:
+                    sys.path.insert(0, str(d))
+                break
+        import prefire  # noqa: E402
+        return prefire
+
+    def leg_set_check(self, step: str) -> None:
+        """[FINISH-LEG-SET-EARLY-1] every {LEG:<name>} in the draft names a spec leg (a row file's is step 5's, before
+        the mint, as before)."""
+        if os.environ.get(LEG_SET_VAR, "").strip().lower() == "off":
+            self.say("· step %s: %s=off — the {LEG:<name>} set is not checked, said" % (step, LEG_SET_VAR))
+            return
+        missing = legs_missing([Path(self.s["draft"]).read_text(encoding="utf-8")], self.s.get("legs"))
+        if missing:
+            raise Red(step, "the draft names %s, but the spec has no leg %s — step 7 would refuse the brief "
+                      "after the mint (\"keeps {LEG:…}\"); add the leg to the spec's legs or drop the placeholder; "
+                      "nothing run or minted (FINISH-LEG-SET-EARLY-1)"
+                      % (", ".join("{LEG:%s}" % n for n in missing), ", ".join(missing)))
+
+    def kanban_precheck(self, step: str) -> None:
+        """[FINISH-KANBAN-LINE-PRECHECK-1] the work copy's '## Kanban:' line names only rows this run mints ({ROWn})
+        or --rows names; `backlog row N` stays prefire's (KROWS leaves it out too)."""
+        if os.environ.get(KLINE_VAR, "").strip().lower() == "off":
+            self.say("· step %s: %s=off — the Kanban line's rows are not checked before the mint, said"
+                     % (step, KLINE_VAR))
+            return
+        pf = self.prefire_mod()
+        m = pf._KANBAN_ROWS_LINE.search(self.copy.read_text(encoding="utf-8")[:pf._HEADER_CHARS])
+        if not m:
+            return                                              # no line: prefire's A1 says so
+        backlog = set(pf._KROWS_BACKLOG.findall(m.group("text")))
+        mine = set(self.dummies().values()) | set(self.given_rows or [])
+        foreign = [r for r in pf.kanban_rows(self.copy) if r not in mine and r not in backlog]
+        if foreign:
+            n = len(self.s["rows"])
+            raise Red(step, "the '## Kanban:' line names row(s) %s, which this run does not mint (it mints "
+                      "{ROW1}…{ROW%d}%s) — step 7's KROWS refuses a row that is not READY, after the mint; name only "
+                      "the rows this run mints on that line (a parent row by its ID, without its number); "
+                      "nothing minted (FINISH-KANBAN-LINE-PRECHECK-1)"
+                      % (", ".join(foreign), n, "; --rows %s" % ",".join(self.given_rows) if self.given_rows else ""))
+
+    def rerender_check(self, dest: Path, nums: list) -> tuple:
+        """[FINISH-RERENDER-SAME-ROWS-1] (ok, why): a --rows re-run may replace `dest` only when it is this finisher's
+        own unedited render of the same brief and rows, not enqueued."""
+        if os.environ.get(RERENDER_VAR, "").strip().lower() == "off":
+            return False, " (%s=off)" % RERENDER_VAR
+        if not self.given_rows:
+            return False, ""
+        try:
+            rec = json.loads((self.work / RENDERED_NAME).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, " (no render of this finisher recorded in %s)" % (self.work / RENDERED_NAME)
+        if rec.get("brief") != self.s["brief"] or rec.get("path") != str(dest) or rec.get("rows") != list(nums):
+            return False, " (the recorded render is %s rows %s, not rows %s)" % (rec.get("path"), ", ".join(
+                rec.get("rows") or []), ", ".join(nums))
+        if _sha256_text(dest.read_text(encoding="utf-8")) != rec.get("sha256"):
+            return False, " (the file changed since this finisher wrote it)"
+        if self.s["brief"] in self.env.enqueued(self.orch):
+            return False, " (%s is already enqueued)" % self.s["brief"]
+        return True, ""
+
+    def record_render(self, dest: Path, nums: list, text: str) -> None:
+        """[FINISH-RERENDER-SAME-ROWS-1] what step 7 wrote; best effort, said when it cannot be written."""
+        try:
+            (self.work / RENDERED_NAME).write_text(json.dumps(
+                {"brief": self.s["brief"], "path": str(dest), "rows": list(nums), "sha256": _sha256_text(text),
+                 "at": datetime.now().isoformat(timespec="seconds")}) + "\n", encoding="utf-8")
+        except OSError as e:
+            self.say("· step 7 enqueue: render record not written (%s)" % e)
+
     # -- steps -----------------------------------------------------------------------------------------------------
     def step_deps(self) -> None:
         """[FINISH-DEPS-1] a dependency route's legs run on the dry tree's own, verified node_modules."""
@@ -626,6 +737,7 @@ class Finisher:
         self.say("· step 1 deps: %s" % last)
 
     def step_legs(self) -> None:
+        self.leg_set_check("1 legs")                                # [FINISH-LEG-SET-EARLY-1]
         self.step_deps()                                            # [FINISH-DEPS-1]
         legs = self.s.get("legs") or []
         if self.no_legs or not legs:
@@ -745,6 +857,8 @@ class Finisher:
                          "each OPX-1 / ASK / SMOKE line is owed; fill each, then re-run" % self.s["draft"])
             raise Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
                       "legs run (full report %s)" % (len(text), class_counts(text), self.work / "preview.out"))
+        self.leg_set_check("0 preview")                               # [FINISH-LEG-SET-EARLY-1]
+        self.kanban_precheck("0 preview")                             # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
 
     def preview_inputs(self, text: list, legs: list) -> tuple:
@@ -813,6 +927,7 @@ class Finisher:
     def step_autofill(self) -> None:
         self.prepare()
         self.stacked_check("2 autofill")
+        self.kanban_precheck("2 autofill")                      # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.drywhen_legs("2 autofill")                         # [FINISH-DRYWHEN-AUTOLEG-1]
         review = self.autofill("2 autofill")
         if review and not self.s.get("pin_leg"):
@@ -1116,8 +1231,13 @@ class Finisher:
         text = self.final_text(nums)
         dest = Path(self.s["briefs_dir"]) / self.s["brief"]
         if dest.exists() and dest.read_text(encoding="utf-8") != text:
-            raise Red("7 enqueue", "%s exists with other text — a re-cut gets its own name" % dest)
+            ok, why = self.rerender_check(dest, nums)                # [FINISH-RERENDER-SAME-ROWS-1]
+            if not ok:
+                raise Red("7 enqueue", "%s exists with other text — a re-cut gets its own name%s" % (dest, why))
+            self.say("· step 7 enqueue: replacing this finisher's own earlier render of %s (same brief, rows %s, "
+                     "unedited since, not enqueued — FINISH-RERENDER-SAME-ROWS-1)" % (dest, ", ".join(nums)))
         dest.write_text(text, encoding="utf-8")
+        self.record_render(dest, nums, text)                        # [FINISH-RERENDER-SAME-ROWS-1]
         rc, out = self.py("prefire-enqueue", "prefire.py", "--enqueue", str(dest), log="prefire.out")
         if rc != 0:
             bad = [l.strip()[2:] for l in out.splitlines() if l.strip().startswith("• ")]
