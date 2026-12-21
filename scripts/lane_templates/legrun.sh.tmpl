@@ -15,7 +15,7 @@ while :; do
   if [ $FG = 1 ]; then echo "   full gate running, wait 120 s $(date +%T)" >> "$O/summary.txt"; sleep 120; continue; fi
   if [ "${SMALL:-0}" != 1 ] && $H gate 2>/dev/null | grep -q "pre-merge gate"; then echo "   a route is in its pre-merge gate, wait 60 s $(date +%T)" >> "$O/summary.txt"; sleep 60; continue; fi
   HM=$(date +%H%M)
-  if [ "$HM" -ge 0225 ] && [ "$HM" -lt 0430 ]; then echo "   nightly window, wait $(date +%T)" >> "$O/summary.txt"; sleep 300; continue; fi
+  if [ "$HM" -ge 0225 ] && [ "$HM" -lt 0430 ] && ! $H nightly-done >/dev/null 2>&1; then echo "   nightly window, wait $(date +%T)" >> "$O/summary.txt"; sleep 300; continue; fi
   L=$(cut -d' ' -f1 /proc/loadavg)
   awk -v l="$L" 'BEGIN{exit !(l<=12)}' && break
   echo "   load $L, wait 90 s $(date +%T)" >> "$O/summary.txt"; sleep 90

@@ -58,6 +58,8 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "safety-parked": "Spectricom: a SAFETY route was parked, the queue keeps firing (Gemma's re-cut)",
          "queue-dry": "Spectricom: the queue is dry with authorable work on the Kanban (Gemma's step)",
          "finish-red": "Spectricom: a lane's finish stopped red and nothing re-ran it (Gemma's step)",
+         "lane-silent": "Spectricom: an authoring lane has gone silent (Gemma's step)",
+         "lane-gap": "Spectricom: the lane slot is empty with authorable work on the Kanban (Gemma's step)",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
@@ -68,7 +70,8 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
 # (RA-5); recorded for her tick, not toasted (status line 1 and qstat say it too).
 # [QUEUE-FEED-WAKE-1] S7-CORE-88 Lane OR2: queue-dry (QUEUE-DRY-AUTHOR-ALERT-1) and finish-red (FINISH-RED-WAKE-1) are
 # Gemma's to act on (rule #11) — recorded for her tick / `wait`, never toasted on George's desktop.
-RECORD_ONLY_KINDS = frozenset({"gemma-step", "gate-new-kind", "nightly-missed", "clock-step", "safety-parked",
+# [LANE-HEARTBEAT-1] S7-CORE-92: lane-silent / lane-gap (scripts/lane_heartbeat.py) — Gemma's to act on, record only.
+RECORD_ONLY_KINDS = frozenset({"lane-silent", "lane-gap", "gemma-step", "gate-new-kind", "nightly-missed", "clock-step", "safety-parked",
                                "queue-dry", "finish-red"})
 WAIT_TIMEOUT_MIN, WAIT_POLL_S = 90.0, 30.0
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"

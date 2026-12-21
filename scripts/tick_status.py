@@ -18,6 +18,10 @@ max-consecutive:100 went unread (paused 01:06–01:25), 12-18 09:02 the max-cons
   One line, always: `tick-status: <VERDICT> — daemon_status=… paused_reason=… pid=… (alive|DEAD|none) current=…`;
   `--json` prints {verdict, exit, daemon_status, paused_reason, pid, pid_alive, current} instead.
 
+[LANE-HEARTBEAT-1] `--lanes <session dir>` prints one more line, scripts/lane_heartbeat.py's `lane-gap:` line (time since the
+last lane ended, authorable count, silent lanes) and lets it raise its record-only owner alerts; the exit code stays the
+queue's. Without --lanes nothing changes.
+
 It runs exactly `python3 queue_daemon.py status --json` in the orchestrator folder (a sub-command always — never a bare
 `queue_daemon.py`, which starts a daemon, L-856) and reads nothing else; it changes nothing.
 """
@@ -111,13 +115,23 @@ def main(argv: Optional[list] = None, run: Callable = subprocess.run, alive: Cal
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--orch", default=str(ORCH_DEFAULT))
     ap.add_argument("--timeout", type=float, default=TIMEOUT_S)
+    ap.add_argument("--lanes", help="the session folder: also print the lane-gap line (LANE-HEARTBEAT-1)")
     try:
         a = ap.parse_args(argv)
     except SystemExit as e:
         return EXIT_NOT_RUNNING if e.code else 0
     st, why = read_status(Path(a.orch), a.timeout, run)
     v = judge(st, why, alive)
+    lanes = None
+    if a.lanes:                                          # [LANE-HEARTBEAT-1]
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import lane_heartbeat
+        lanes = lane_heartbeat.tick_line(Path(a.lanes), Path(a.orch))
+        v = {**v, "lanes": lanes}
     out(json.dumps(v, indent=2, default=str) if a.json else line(v))
+    if lanes and not a.json:
+        out(lanes)
     return v["exit"]
 
 

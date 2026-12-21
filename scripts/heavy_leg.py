@@ -697,15 +697,56 @@ def in_nightly_window(at: datetime) -> bool:
     return (h0, m0) <= (t.hour, t.minute) < (h1, m1)
 
 
+# [NIGHTLY-WINDOW-LIVE-1] S7-CORE-92 Lane OE5 (dreams DR-2026-12-20-2 = DR-2026-12-21-5; George 2026-12-21 12:58 ET E-3,
+# D-S7CORE91-07): the window is a clock, so lanes sat idle after the gate had ended (12-21: finished 03:44:58, legs held to
+# 04:30). This SHORTENS a hold: the window reopens once the gate's own state file shows TODAY's nightly finished. Anything
+# else — a full gate running, no file, an unreadable one, yesterday's, another trigger, no end time — keeps the clock.
+NIGHTLY_LIVE_VAR = "NIGHTLY_WINDOW_LIVE"                # =off ⇒ the clock alone, as before
+NIGHTLY_GATE_STATE = Path("state") / "full-gate-clinical-mp.json"      # beside queue-state.json
+
+
+def _et(stamp) -> datetime:
+    """An ISO time as ET; one without a zone is this machine's own clock (orchestrator.py writes it so)."""
+    return datetime.fromisoformat(str(stamp)).astimezone(ET)
+
+
+def nightly_done(queue_state: Path, at: datetime) -> tuple[bool, str]:
+    """(today's nightly finished?, why). False on every doubt — the caller then keeps the clock."""
+    if os.environ.get(NIGHTLY_LIVE_VAR, "").strip().lower() == "off":
+        return False, "%s=off" % NIGHTLY_LIVE_VAR
+    try:
+        st = json.loads(Path(queue_state).read_text(encoding="utf-8"))
+        gate = json.loads((Path(queue_state).parent / NIGHTLY_GATE_STATE).read_text(encoding="utf-8"))
+        if not isinstance(st, dict) or not isinstance(gate, dict):
+            return False, "a state file is not a JSON object"
+        if st.get("full_gate_running"):
+            return False, "a full gate is running"
+        if gate.get("trigger") != "nightly" or not gate.get("started_at") or not gate.get("finished_at"):
+            return False, "the last full gate on record is not a finished nightly"
+        began, ended, now = _et(gate["started_at"]), _et(gate["finished_at"]), at.astimezone(ET)
+    except (OSError, ValueError, TypeError) as e:
+        return False, "state not read (%s)" % type(e).__name__
+    if began.date() != now.date() or not began <= ended <= now:
+        return False, "the last nightly on record is %s, not today's" % began.strftime("%Y-%m-%d %H:%M")
+    return True, "today's nightly finished %s ET (%s)" % (ended.strftime("%H:%M"), gate.get("outcome") or "no outcome")
+
+
+def cmd_nightly_done(a) -> int:
+    done, why = nightly_done(Path(a.queue_state), datetime.fromisoformat(a.at) if a.at else datetime.now().astimezone())
+    print("nightly %s: %s" % ("done" if done else "not done", why))
+    return 0 if done else 1
+
+
 def nightly_hold(queue_state: Path, at: datetime) -> str:
-    """Why a parked leg may not start now ('' when it may): the nightly full gate is running, or it is its window."""
+    """Why a parked leg may not start now ('' when it may): the nightly full gate is running, or it is its window and
+    today's nightly has not finished."""
     try:
         st = json.loads(Path(queue_state).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         st = {}
     if isinstance(st, dict) and st.get("full_gate_running"):
         return "the nightly full gate is running (%s)" % str(st.get("full_gate_running"))[:80]
-    if in_nightly_window(at):
+    if in_nightly_window(at) and not nightly_done(queue_state, at)[0]:
         return "it is the nightly full gate's 02:30–03:15 ET window (%s ET)" % at.astimezone(ET).strftime("%H:%M")
     return ""
 
@@ -1018,8 +1059,11 @@ def main(argv=None) -> int:
     s.add_argument("--state", required=True)
     q = sp.add_parser("gate")
     q.add_argument("--queue-state", default=str(QUEUE_STATE))
+    n = sp.add_parser("nightly-done")                  # [NIGHTLY-WINDOW-LIVE-1] exit 0 ⇒ today's nightly finished
+    n.add_argument("--queue-state", default=str(QUEUE_STATE))
+    n.add_argument("--at", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    return {"run": cmd_run, "stop": cmd_stop, "gate": cmd_gate}[a.verb](a)
+    return {"run": cmd_run, "stop": cmd_stop, "gate": cmd_gate, "nightly-done": cmd_nightly_done}[a.verb](a)
 
 
 if __name__ == "__main__":

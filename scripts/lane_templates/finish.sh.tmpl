@@ -6,7 +6,7 @@
 W=@@LANE_DIR@@
 MODE=${1:-dry}
 test -e @@SESSION_DIR@@/STOP && { echo "STOP marker present"; bash $W/log.sh "finish $MODE not started: STOP marker present"; exit 20; }
-HM=$(date +%H%M); if [ "$HM" -ge 0220 ] && [ "$HM" -lt 0430 ]; then echo "nightly window - not starting"; exit 22; fi
+HM=$(date +%H%M); if [ "$HM" -ge 0220 ] && [ "$HM" -lt 0430 ] && ! python3 @@ORCH_DIR@@/scripts/heavy_leg.py nightly-done >/dev/null 2>&1; then echo "nightly window - not starting"; exit 22; fi
 cd @@ORCH_DIR@@
 if [ "$MODE" = dry ]; then
   if [ -d $W/legs ]; then rm -rf $W/legs.pre; mv $W/legs $W/legs.pre; fi

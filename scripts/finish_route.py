@@ -169,6 +169,14 @@ PREVIEW_VAR = "FINISH_PREVIEW"               # [FINISH-PREVIEW-1] =off skips ste
 PREVIEW_TEXT = ("A2", "A8", "A9", "A10", "A11", "HDR", "OPX-1", "OPX-2", "OPX-3", "ASK", "MED", "SMOKE", "P2SCOPE",
                 "SELFCOUNT", "A0CHECK", "T1WATCH", "STEMCLASS", "TESTGUARD", "STUB", "OWNER",
                 "BUGROWS")                   # [BUG-ROWS-PREFIRE-1] the brief's own `## Bug rows:` line
+# [FINISH-PREVIEW-AUTHOR-LINES-1] S7-CORE-92 Lane OE5 (dream DR-2026-12-21-1; George 2026-12-21 12:58 ET E-3; adds a
+# stop): lines no leg or autofill writes — a SITSTR "not affected" line under '## RULE #8', a MOUNT test named in the DRY
+# RUN. They were counted "the legs must cover" at step 0 and went red at step 4, after the whole leg run (SIM10: 5 SITSTR,
+# 11 min of legs; SIM8b: 4 + 5, the same 9 at step 4). Now step 0 is red on them, each named, before any leg. CALLS stays
+# a leg line (autofill clears some) but is printed as "name these now".
+PREVIEW_AUTHOR = ("SITSTR", "MOUNT")
+PREVIEW_NAME_NOW = ("CALLS",)
+PREVIEW_AUTHOR_VAR = "FINISH_PREVIEW_AUTHOR_LINES"    # =off: they stay leg lines, as before, said
 # [FINISH-STUB-HINT-1] S7-CORE-87 (DR-2026-12-17-1 (b)): a step-0 red on these classes names the stub writer
 STUB_CLASSES = ("OPX-1", "ASK", "SMOKE")
 _CLASS = re.compile(r"^\W*([A-Z][A-Z0-9#-]*)")
@@ -844,11 +852,19 @@ class Finisher:
             raise Red("0 preview", "prefire --draft gave no report (exit %d) — %s" % (rc, out.strip()[-200:]))
         text, legs = preview_split(out)
         text, legs = self.preview_inputs(text, legs)                  # [FINISH-PREVIEW-INPUTS-1]
+        author, legs = self.preview_author(legs)                      # [FINISH-PREVIEW-AUTHOR-LINES-1]
         if legs:
             self.say("· step 0 preview: the legs and autofill must cover %d line(s) — %s"
                      % (len(legs), class_counts(legs)))
             for line in legs:
                 self.say("    · %s" % line[:240])
+        if author:
+            self.say("· step 0 preview: %d line(s) only the author can write — %s; write each in the draft now (SITSTR: a "
+                     "'not affected' or grant line naming the test under '## RULE #8'; MOUNT: run the test on the patched "
+                     "tree and name it in '## DRY RUN (pasted)'; `python3 prefire.py --pins <brief>` lists every one)"
+                     % (len(author), class_counts(author)))
+            for line in author:
+                self.say("    • %s" % line[:400])
         if text:
             for line in text:
                 self.say("    • %s" % line[:240])
@@ -856,10 +872,27 @@ class Finisher:
                 self.say("    → `python3 scripts/brief_autofill.py %s --stubs --write` writes a TODO-REASON stub where "
                          "each OPX-1 / ASK / SMOKE line is owed; fill each, then re-run" % self.s["draft"])
             raise Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
-                      "legs run (full report %s)" % (len(text), class_counts(text), self.work / "preview.out"))
+                      "legs run (full report %s)" % (len(text) + len(author), class_counts(text + author),
+                                                     self.work / "preview.out"))
+        if author:
+            raise Red("0 preview", "%d author-only line(s) no leg or autofill writes — %s; write them before the legs run "
+                      "(FINISH-PREVIEW-AUTHOR-LINES-1; full report %s)"
+                      % (len(author), class_counts(author), self.work / "preview.out"))
         self.leg_set_check("0 preview")                               # [FINISH-LEG-SET-EARLY-1]
         self.kanban_precheck("0 preview")                             # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
+
+    def preview_author(self, legs: list) -> tuple:
+        """[FINISH-PREVIEW-AUTHOR-LINES-1] (author-only lines, the other leg lines); prints the CALLS lines to name."""
+        if os.environ.get(PREVIEW_AUTHOR_VAR, "").strip().lower() == "off":
+            if any(problem_class(l) in PREVIEW_AUTHOR + PREVIEW_NAME_NOW for l in legs):
+                self.say("· step 0 preview: %s=off — SITSTR / MOUNT lines stay leg lines, said" % PREVIEW_AUTHOR_VAR)
+            return [], legs
+        name_now = [l for l in legs if problem_class(l) in PREVIEW_NAME_NOW]
+        if name_now:
+            self.say("· step 0 preview: name these now — %s (autofill clears only some)" % class_counts(name_now))
+        return ([l for l in legs if problem_class(l) in PREVIEW_AUTHOR],
+                [l for l in legs if problem_class(l) not in PREVIEW_AUTHOR])
 
     def preview_inputs(self, text: list, legs: list) -> tuple:
         """[FINISH-PREVIEW-INPUTS-1] (text, legs) with each INPUTS line naming another session's missing path moved
