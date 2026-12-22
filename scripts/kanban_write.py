@@ -36,6 +36,12 @@ file may span lines), and one `escaped N` line says how many. Only text it canno
 pipe) inside a cell cannot be told from a separator, so a row with more cells than the board's header is refused with
 the count, as is a file holding more than one `| NEW |` row. kanban_row's lint and prefire's Kanban reader treat `\\|`
 as a character of the cell, never a separator. KANBAN_ESCAPE=off: today's refusals.
+[KANBAN-QUIET-WAIT-1] S7-CORE-92 Lane OE6 (rule #10, D-S7CORE56-27 (4); route 000000mb1 refused at its fire 2026-12-21
+20:24, 6 s after a lane's backlog mint). `mint` and `close-backlog` on the board the daemon reads (kanban_dir of this
+repo's config) first wait, before any lock is taken, while a route was enqueued or fired in the last 60 s or a queued
+route is about to fire: at most QUIET_MAX_S, said in one line; still busy then ⇒ it writes, said (prefire A1 reads a
+moving board again, BOARD-READ-RETRY-1). `close` and close_rows (the daemon's auto-close) never wait. State that cannot
+be read ⇒ no wait, said. KANBAN_QUIET_WAIT=off: no wait.
 Config (config/repos.yaml): `kanban_dir` (as prefire), `kanban_locks` (a list of lock files; default the two session
 locks every session minter takes: ~/_eos/s7core63/kanban.lock, ~/_eos/s7core59/canon.lock).
 Exit: 0 written · 1 refused (a lint problem, a State not READY, a row missing, --expect wrong — nothing written) ·
@@ -195,6 +201,59 @@ def bump(edit: Callable[[list], tuple], by: str, kdir: Path, locks: list,
     finally:
         for f in held:
             f.close()
+
+
+QUIET_VAR = "KANBAN_QUIET_WAIT"              # [KANBAN-QUIET-WAIT-1]
+QUIET_GAP_S, QUIET_MAX_S, QUIET_STEP_S = 60, 150, 5
+
+
+def quiet_need(env, orch: Path) -> tuple:
+    """(seconds until the board may be written, why) — the finisher's own reading of rule #10, plus a queued route the
+    daemon is about to fire (nothing running, nothing it waits for). (0, '') when quiet."""
+    import finish_route
+    st = env.status(orch)
+    if not st:
+        raise ValueError("queue_daemon.py status gave nothing")
+    enq, fire = finish_route.last_activity(env, orch)
+    now = env.now()
+    left = max((enq + QUIET_GAP_S - now, "a route was enqueued %d s ago" % (now - enq)),
+               (fire + QUIET_GAP_S - now, "a route was fired %d s ago" % (now - fire)))
+    if left[0] > 0:
+        return left
+    ready = int(st.get("queue_count") or 0) - len(st.get("depends_waiting") or {})
+    if st.get("daemon_status") == "running" and not st.get("current_batch") and not st.get("waiting") and ready > 0:
+        return QUIET_STEP_S, "a queued route is about to fire"
+    return 0, ""
+
+
+def wait_quiet(kdir: Path, env=None, orch: Path = ROOT, say: Callable = lambda s: print(s, file=sys.stderr, flush=True)
+               ) -> float:
+    """Wait (bounded) until the board may be written; the seconds waited. Never raises, never refuses."""
+    waited = 0.0
+    try:
+        if os.path.realpath(kdir) != os.path.realpath(kanban_dir(orch / "config" / "repos.yaml")):
+            return waited                                # not the board the daemon reads (a test's, a copy)
+        if os.environ.get(QUIET_VAR, "").strip().lower() == "off":
+            say(f"quiet window: off ({QUIET_VAR}=off), said")
+            return waited
+        if env is None:
+            import finish_route
+            env = finish_route.Env()
+        while True:
+            need, why = quiet_need(env, orch)
+            if need <= 0:
+                return waited
+            if waited >= QUIET_MAX_S:
+                say(f"quiet window: still busy after {waited:.0f} s ({why}) — writing; prefire A1 reads a moving board again")
+                return waited
+            if not waited:
+                say(f"quiet window: {why} — waiting at most {QUIET_MAX_S} s before the board is written (rule #10)")
+            s = max(1.0, min(need, QUIET_STEP_S, QUIET_MAX_S - waited))
+            env.sleep(s)
+            waited += s
+    except Exception as e:
+        say(f"quiet window: not measured ({type(e).__name__}: {str(e)[:100]}) — writing as before")
+        return waited
 
 
 def _cells_of(lines: list) -> int:
@@ -466,6 +525,7 @@ def main(argv: list) -> int:
     kdir = Path(a.kanban_dir) if a.kanban_dir else kanban_dir(cfg)
     if a.cmd == "close-backlog":                                         # [KANBAN-CLOSE-BACKLOG-1]
         said: list = []
+        wait_quiet(kdir)                                                 # [KANBAN-QUIET-WAIT-1]
         try:
             name, words = bump(close_backlog_edit(a.row, a.via_row, a.by, said), a.by, kdir, kanban_locks(cfg),
                                a.lock_wait)
@@ -499,6 +559,7 @@ def main(argv: list) -> int:
         print(f"✗ {two[0]} holds more than one '| NEW |' row — one row per file", file=sys.stderr)
         return EXIT_REFUSED
     escaped: list = []
+    wait_quiet(kdir)                                         # [KANBAN-QUIET-WAIT-1]
     try:
         name, words = bump(mint_edit(rows, a.expect, a.state, escaped), a.by, kdir, kanban_locks(cfg), a.lock_wait)
     except Refused as e:

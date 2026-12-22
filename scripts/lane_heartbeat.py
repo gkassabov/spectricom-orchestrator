@@ -12,6 +12,10 @@ Reads one session folder: each D/lane-*/lane-log.md (its last clock-stamped line
 lane.json (scripts/lane_state.py) and the times of the files in its legs/ and finish/ folders. A lane is
   ended    its last log line starts DONE / STOP / stand down (a "Lane X —" before it is allowed), or lane.json says done
   silent   not ended, and no log line and no leg / finish file for --silent-min minutes (a lane in a long leg is alive)
+  stopped  the lane folder holds a file STOPPED ([LANE-STOPPED-MARK-1], S7-CORE-92 Lane OE6: George stopped lane-LG1 on
+           purpose and every tick called it silent); its first line is the reason. It wins over the other states, is
+           listed as "<lane> stopped: <reason>", and raises no alert — neither lane-silent nor a lane-gap counted from
+           it. Remove the file when the lane is resumed. No file: nothing changes.
   running  the rest
 Last sign of life older than 24 h: left out. Fewer running lanes than --slots ⇒ the slot is empty: the Kanban census
 (kanban_census.py --json --no-merge-check) says how many rows can be authored or enqueued.
@@ -41,6 +45,7 @@ import owner_alert  # noqa: E402
 OFF_VAR = "LANE_HEARTBEAT"
 SILENT_MIN, GAP_MIN, SLOTS, MAX_AGE_H = 45.0, 15.0, 1, 24
 CENSUS_TIMEOUT_S = 120
+STOPPED = "STOPPED"                              # [LANE-STOPPED-MARK-1] the marker file in a lane folder
 WORK = ("enqueue", "author")                     # kanban_census classes a lane can act on now
 _ENDED = re.compile(r"^\W*(?:lane\s+[\w.-]+\W+)?(?:done|stop(?:ped)?|st(?:and(?:s|ing)?|ood) down)\b", re.IGNORECASE)
 
@@ -61,6 +66,20 @@ def last_line(log: Path) -> tuple:
             at = datetime.fromisoformat(s[3]) + timedelta(minutes=s[2])
             return at, text.split(" — ", 1)[1] if " — " in text else ""
     return None, ""
+
+
+def stopped_mark(d: Path) -> tuple:
+    """(when, reason) of the lane's STOPPED file; (None, '') when there is none."""
+    p = d / STOPPED
+    try:
+        at = datetime.fromtimestamp(p.stat().st_mtime)
+    except OSError:
+        return None, ""
+    try:
+        words = [l.strip() for l in p.read_text(encoding="utf-8", errors="replace").splitlines() if l.strip()]
+    except OSError:
+        words = []
+    return at, words[0][:160] if words else "no reason written"
 
 
 def _lane_json(d: Path) -> dict:
@@ -93,6 +112,12 @@ def read_lanes(session: Path, now: datetime, silent_min: float = SILENT_MIN) -> 
             times.append(datetime.fromisoformat(js["updated_at"]).replace(tzinfo=None))
         except (KeyError, TypeError, ValueError):
             pass
+        mark, reason = stopped_mark(d)                                   # [LANE-STOPPED-MARK-1]
+        if mark:
+            if now - mark <= timedelta(hours=MAX_AGE_H):
+                out.append({"lane": d.name, "state": "stopped", "life": mark, "words": reason,
+                            "quiet_min": max(0, int((now - mark).total_seconds() / 60))})
+            continue
         if not times or now - max(times) > timedelta(hours=MAX_AGE_H):
             continue
         ended = js.get("status") == "done" or bool(_ENDED.match(words))
@@ -134,13 +159,15 @@ def beat(session: Path, orch: Path, now: Optional[datetime] = None, silent_min: 
         if over:
             last = max(over, key=lambda l: l["life"])
             r["last"], r["gap_min"] = last["lane"], last["quiet_min"]
-            if r["gap_min"] >= gap_min and r["authorable"] and not r["stop"]:
+            r["last_stopped"] = last["state"] == "stopped"
+            if r["gap_min"] >= gap_min and r["authorable"] and not r["stop"] and not r["last_stopped"]:
                 r["alerts"].append(("lane-gap", "%s: lane slot empty %d min since %s, %d row(s) to author or enqueue — "
                                     "launch the next lane or log why not (rule #11)"
                                     % (session.name, r["gap_min"], last["lane"], r["authorable"]),
                                     "lane-gap:%s:%s:%s" % (session.name, last["lane"],
                                                            last["life"].isoformat(timespec="minutes"))))
     r["silent"] = [(l["lane"], l["quiet_min"]) for l in silent]
+    r["stopped"] = [(l["lane"], l["words"]) for l in lanes if l["state"] == "stopped"]
     return r
 
 
@@ -148,11 +175,12 @@ def line(r: dict) -> str:
     n = len(r["running"])
     s = "lane-gap: %d of %d lane(s) running%s" % (n, r["slots"], " (%s)" % ", ".join(r["running"]) if n else "")
     if n < r["slots"]:
-        s += " · %s" % ("%d min since %s ended or went silent" % (r["gap_min"], r["last"]) if r["last"]
-                        else "no lane in the last %d h" % MAX_AGE_H)
+        s += " · %s" % ("%d min since %s %s" % (r["gap_min"], r["last"], "was stopped" if r.get("last_stopped")
+                                                else "ended or went silent") if r["last"] else "no lane in the last %d h" % MAX_AGE_H)
         s += " · authorable %s" % (r["authorable"] if r["authorable"] is not None else "not measured (%s)" % r["why"])
     if r["silent"]:
         s += " · silent: %s" % ", ".join("%s %d min" % x for x in r["silent"])
+    s += "".join(" · %s stopped: %s" % x for x in r.get("stopped") or [])
     return s + (" · STOP marker present" if r["stop"] else "")
 
 

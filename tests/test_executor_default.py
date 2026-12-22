@@ -38,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import queue_daemon
 
 ROOT = Path(__file__).parent.parent
-OPUS_55, FABLE = "claude-opus-5-5", "claude-fable-5-1"
+OPUS_55, FABLE = "claude-opus-5-6", "claude-fable-5-1"  # the default since ORCH-EXECUTOR-DEFAULT-56-1; the name is older
 ENV_VARS = ("TONI_MODEL", "TONI_EFFORT")
 MODEL_ID_RE = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-\d[\w.-]*")
 # The v1 direct-API agents. Nothing in the pipeline imports them, so they are not its executor, and

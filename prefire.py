@@ -145,6 +145,8 @@ import json
 import os
 import posixpath
 import re
+import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -948,6 +950,40 @@ def _state_word(state: str) -> str:
     return "'%s'" % state[:60] if state else "empty"
 
 
+# [BOARD-READ-RETRY-1] (S7-CORE-92 Lane OE6; route 000000mb1 refused 2026-12-21 20:24:00 "no SCP_Kanban_v*.md in …"
+# while kanban_write.py moved v0-2559 to Old/ after writing v0-2560). A board that is absent from an existing canon folder,
+# or cannot be read, is read again after each of BOARD_READ_WAITS_S; still so ⇒ the same refusal, word for word. A board
+# that was read is judged at once: a row missing or not READY never waits. PREFIRE_BOARD_RETRY=off: one read.
+BOARD_RETRY_ENV = "PREFIRE_BOARD_RETRY"
+BOARD_READ_WAITS_S = (0.5, 1.5, 3.0)
+
+
+def _read_board_once(canon: Path, family: str) -> tuple:
+    newest = disk_family(canon, re.escape(family), family).newest
+    if newest is None:
+        return None, None
+    try:
+        return newest, (canon / newest[1]).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return newest, None
+
+
+def read_board(canon: Path, family: str) -> tuple:
+    """(newest (version, filename) or None, its text or None) of the family's board in `canon`."""
+    newest, text = _read_board_once(canon, family)
+    if text is not None or os.environ.get(BOARD_RETRY_ENV, "").strip().lower() == "off" or not canon.is_dir():
+        return newest, text
+    for n, wait in enumerate(BOARD_READ_WAITS_S, 1):
+        print("  · A1: %s — read again in %g s (%d of %d; BOARD-READ-RETRY-1)"
+              % ("%s could not be read" % newest[1] if newest else "no %s board listed" % family, wait, n,
+                 len(BOARD_READ_WAITS_S)), file=sys.stderr)
+        time.sleep(wait)
+        newest, text = _read_board_once(canon, family)
+        if text is not None:
+            break
+    return newest, text
+
+
 def check_kanban(filepath: Path) -> tuple[Optional[str], str]:
     """A1. (failure line, "") or (None, the row it passed on). Never a silent pass: no header, no
     file, no row ⇒ a failure that says which."""
@@ -965,13 +1001,7 @@ def check_kanban(filepath: Path) -> tuple[Optional[str], str]:
         return (f"A1 KANBAN — '## Kanban: {family} row {row}' names no Kanban family "
                 f"({' or '.join(families)}), not READY"), ""
     canon = kanban_dir()
-    newest = disk_family(canon, re.escape(family), family).newest
-    text = None
-    if newest is not None:
-        try:
-            text = (canon / newest[1]).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = None
+    newest, text = read_board(canon, family)
     if text is None:
         where = f"{newest[1]} unreadable in {canon}" if newest else f"no {family}_v*.md in {canon}"
         return f"A1 KANBAN — {family} row {row} is unreadable ({where}), not READY", ""
@@ -1023,11 +1053,7 @@ def kanban_line_problems(filepath: Path) -> list[str]:
     if not others:
         return out
     canon = kanban_dir()
-    newest = disk_family(canon, re.escape(family), family).newest if family in kanban_families() else None
-    try:
-        text = (canon / newest[1]).read_text(encoding="utf-8", errors="replace") if newest else None
-    except OSError:
-        text = None
+    newest, text = read_board(canon, family) if family in kanban_families() else (None, None)
     if text is None:
         return out + ["KROWS ❌ %s — %s rows %s: the board is unreadable, not READY" % (KROWS_RULE, family,
                                                                                     ", ".join(others))]

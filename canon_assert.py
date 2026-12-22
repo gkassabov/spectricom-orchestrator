@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import stat
 import statistics
@@ -227,8 +228,12 @@ def read_lines(path: Path) -> Optional[list[str]]:
 
 
 def list_root(canon: Path) -> list[str]:
+    # [BOARD-READ-RETRY-1] one pass: scandir brings each entry's type with its name. Asking is_file() name by name took
+    # 6.5 s over the 2,833 files of the canon folder (9p), and a file moved to Old/ in that time was in neither place:
+    # the 2026-12-21 20:24 A1 refusal (the board's own question came 2.3 s after the listing that named it).
     try:
-        return sorted(p.name for p in canon.iterdir() if p.is_file())
+        with os.scandir(canon) as it:
+            return sorted(e.name for e in it if e.is_file())
     except OSError:
         return []
 
@@ -1418,7 +1423,7 @@ def clock_slow_note(leg_kind: str, clocks_start: LegClocks, clocks_end: LegClock
 # operator command sets it, it only records what an earlier daemon ran with — which is how an old
 # default outlived itself (L-8).
 
-DEFAULT_EXECUTOR_MODEL = "claude-opus-5-5"
+DEFAULT_EXECUTOR_MODEL = "claude-opus-5-6"
 DEFAULT_EXECUTOR_EFFORT = "high"
 EXECUTOR_ENV = {"model": "TONI_MODEL", "effort": "TONI_EFFORT"}
 
