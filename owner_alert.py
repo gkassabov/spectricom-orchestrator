@@ -60,18 +60,25 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "finish-red": "Spectricom: a lane's finish stopped red and nothing re-ran it (Gemma's step)",
          "lane-silent": "Spectricom: an authoring lane has gone silent (Gemma's step)",
          "lane-gap": "Spectricom: the lane slot is empty with authorable work on the Kanban (Gemma's step)",
+         "outage": "Spectricom: the queue was down",
+         "route-died": "Spectricom: a route died with its process",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
 # [GATE-FAILURE-FINGERPRINT-1] HX-2: a new gate failure kind is Gemma's to read (rule #17), recorded, not toasted.
-# [NIGHTLY-MISSED-FLAG-1] a missed nightly window: the daemon catches it up itself; Gemma reads it, recorded, not toasted.
+# [NIGHTLY-MISSED-FLAG-1] a missed nightly window: the daemon catches it up itself; toasted since OUTAGE-PUSH-1 (below).
 # [DAEMON-CLOCK-STEP-WATCH-1] a wall-clock step back: evidence for Gemma's read of a red, recorded, not toasted.
 # [SAFETY-RED-PARK-1] QS-1: a SAFETY route parked on a red it caused — the queue keeps firing, the re-cut is Gemma's
 # (RA-5); recorded for her tick, not toasted (status line 1 and qstat say it too).
 # [QUEUE-FEED-WAKE-1] S7-CORE-88 Lane OR2: queue-dry (QUEUE-DRY-AUTHOR-ALERT-1) and finish-red (FINISH-RED-WAKE-1) are
 # Gemma's to act on (rule #11) — recorded for her tick / `wait`, never toasted on George's desktop.
 # [LANE-HEARTBEAT-1] S7-CORE-92: lane-silent / lane-gap (scripts/lane_heartbeat.py) — Gemma's to act on, record only.
-RECORD_ONLY_KINDS = frozenset({"lane-silent", "lane-gap", "gemma-step", "gate-new-kind", "nightly-missed", "clock-step", "safety-parked",
+# [OUTAGE-PUSH-1] S7-CORE-93 Lane OE8 (dream DR-2026-12-22-3, George 2026-12-22 09:22 ET "yes", D-S7CORE92-15): on 12-22
+# the queue was dead about 7 h and nobody was told, because nightly-missed was record only and no Gemma was running to
+# read it. outage, nightly-missed and route-died are shown on the desktop; OUTAGE_PUSH=off makes nightly-missed record
+# only again (the other two are then not pushed at all).
+OUTAGE_VAR = "OUTAGE_PUSH"
+RECORD_ONLY_KINDS = frozenset({"lane-silent", "lane-gap", "gemma-step", "gate-new-kind", "clock-step", "safety-parked",
                                "queue-dry", "finish-red"})
 WAIT_TIMEOUT_MIN, WAIT_POLL_S = 90.0, 30.0
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
@@ -82,6 +89,10 @@ _CTRL = re.compile(r"[\x00-\x1f\x7f]+")
 
 def _off(var: str, env=None) -> bool:
     return "".join(str((os.environ if env is None else env).get(var, "")).split()).lower() == "off"
+
+
+def record_only(kind: str) -> bool:
+    return kind in RECORD_ONLY_KINDS or (kind == "nightly-missed" and _off(OUTAGE_VAR))
 
 
 def alert_dir(orch_dir=None) -> Path:
@@ -172,7 +183,7 @@ def push(kind: str, text: str, key: Optional[str] = None, orch_dir=None, toast: 
                "text": str(text)[:TEXT_MAX], "key": key, "at": at.isoformat(timespec="seconds"), "pid": os.getpid(),
                "state": "pending", "toast": None, "rule": RULE}
         _write(p, rec)
-        rec["toast"] = (RECORD_ONLY_TOAST if kind in RECORD_ONLY_KINDS
+        rec["toast"] = (RECORD_ONLY_TOAST if record_only(kind)
                         else (toast or show_toast)(rec["title"], rec["text"]))
         _write(p, rec)
         return "owner alert %s (%s) — %s" % (rec["id"], p.parent, rec["toast"])

@@ -327,10 +327,10 @@ def notify_slack(text: str) -> str:
 # state/owner-alerts/ (Gemma's tick: `owner_alert.py pending`, exit 1 while one waits) and one desktop toast. The re-fire
 # cap's refusal is pushed by prefire (refire_problems). notify_slack is unchanged (no webhook is configured on this
 # laptop: it says so). Never raises; OWNER_ALERT=off stops it.
-def owner_push(kind: str, text: str, key: Optional[str] = None) -> str:
+def owner_push(kind: str, text: str, key: Optional[str] = None, toast: Optional[Callable] = None) -> str:
     try:
         import owner_alert
-        return owner_alert.push(kind, text, key=key, orch_dir=ORCH_DIR)
+        return owner_alert.push(kind, text, key=key, orch_dir=ORCH_DIR, **({"toast": toast} if toast else {}))
     except Exception as e:
         return f"owner alert failed ({e})"
 
@@ -819,6 +819,115 @@ def stop_clock_watch(daemon) -> None:
     stop = getattr(daemon, "_clock_watch_stop", None)
     if stop is not None:
         stop.set()
+
+
+# [OUTAGE-PUSH-1] S7-CORE-93 Lane OE8 (dream DR-2026-12-22-3; Kanban 2248; George 2026-12-22 09:22 ET "yes",
+# D-S7CORE92-15). 2026-12-22 the laptop's WSL went away at 01:58 and came back 08:41: ms1 died in its SIT gate, the 02:30
+# nightly was missed, two routes waited about 7 h, and the one alert was a record nobody read. A thread beside the loop
+# writes state/daemon-heartbeat.json every HEARTBEAT_EVERY_S. A start whose last beat is more than OUTAGE_GAP_S old:
+#  · pushes ONE alert (owner_alert kind `outage`: record + desktop toast, and notify_slack, the only path to a phone this
+#    repo has; it says "not sent" while no webhook is configured) naming the gap, the routes that died and a missed nightly;
+#  · keeps a pause George or a safety stop set before the gap, under its own name (a start would rename it
+#    start:queue-non-empty, or drop it with an empty queue);
+#  · resumes the queue only when resume_refusal() finds nothing against it: the daemon was running and not paused by
+#    both its last beat and queue-state.json, the machine itself went away (another boot id: a daemon somebody stopped is
+#    not an outage), and no KILL, STOP marker, unread pause request, red-on-main, dead route's dirty tree, red last route,
+#    count at the cap, or route that already died in the outage before this one.
+# No heartbeat file (the first start after the merge): nothing. A gap under 30 min starts as before; a route that died
+# in it is pushed as `route-died`. OUTAGE_PUSH=off: no beat, no alert, no kept pause, no resume.
+OUTAGE_VAR = "OUTAGE_PUSH"                       # == owner_alert.OUTAGE_VAR (test-asserted)
+OUTAGE_GAP_S = 30 * 60
+HEARTBEAT_EVERY_S = 60
+HEARTBEAT_NAME = "daemon-heartbeat.json"
+OUTAGE_LAST_NAME = "outage-last.json"
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+
+
+def outage_off() -> bool:
+    return os.environ.get(OUTAGE_VAR, "").strip().lower() == "off"
+
+
+def heartbeat_file() -> Path:
+    """state/daemon-heartbeat.json, resolved per call like clock_steps_file()."""
+    return ORCH_DIR / "state" / HEARTBEAT_NAME
+
+
+def outage_last_file() -> Path:
+    return ORCH_DIR / "state" / OUTAGE_LAST_NAME
+
+
+def boot_id() -> str:
+    try:
+        return BOOT_ID.read_text().strip()
+    except OSError:
+        return ""
+
+
+def beat(daemon, now: Optional[datetime] = None) -> None:
+    """One heartbeat of the running daemon; nothing before run_loop made this object the daemon."""
+    if not daemon.is_daemon:
+        return
+    heartbeat_file().parent.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(heartbeat_file(), {
+        "at": (now or datetime.now()).isoformat(timespec="seconds"), "pid": os.getpid(), "boot_id": boot_id(),
+        "daemon_status": daemon.status, "paused_reason": daemon.paused_reason,
+        "batch": (daemon.current_batch or {}).get("file")})
+
+
+def start_heartbeat(daemon, every_s: Optional[float] = None, stop: Optional[threading.Event] = None
+                    ) -> Optional[threading.Thread]:
+    """Reads the last daemon's beat for run_loop (`daemon.prior_beat`), then beats until the loop ends."""
+    if outage_off():
+        print(f"[QUEUE] 💓 heartbeat: OFF ({OUTAGE_VAR}=off) — an outage is not told and nothing resumes by itself")
+        try:
+            heartbeat_file().unlink(missing_ok=True)   # a beat left behind would read as one long outage later
+        except OSError:
+            pass
+        return None
+    daemon.prior_beat = _read_json(heartbeat_file())
+    every, stop = every_s or HEARTBEAT_EVERY_S, stop or threading.Event()
+    daemon._heartbeat_stop = stop
+
+    def _loop():
+        while daemon.status != "stopped":
+            try:
+                beat(daemon)
+            except Exception as e:   # never takes the daemon down
+                print(f"[QUEUE] 💓 heartbeat not written ({e})")
+            if stop.wait(every if daemon.is_daemon else min(every, 1)):
+                return
+
+    t = threading.Thread(target=_loop, daemon=True, name="daemon-heartbeat")
+    t.start()
+    return t
+
+
+def stop_heartbeat(daemon) -> None:
+    stop = getattr(daemon, "_heartbeat_stop", None)
+    if stop is not None:
+        stop.set()
+
+
+def outage_since(prior_beat, now: datetime) -> Optional[datetime]:
+    """When the last daemon was last seen, if that is more than OUTAGE_GAP_S ago; None otherwise or with no beat."""
+    if outage_off() or not isinstance(prior_beat, dict):
+        return None
+    try:
+        at = datetime.fromisoformat(str(prior_beat.get("at")))
+        return at if (now - at).total_seconds() > OUTAGE_GAP_S else None
+    except (ValueError, TypeError):
+        return None
+
+
+def outage_kept_pause(prior: dict, req: dict) -> Optional[str]:
+    """The pause an outage may not lose: George's (`operator`, or a pause request no daemon read) or a safety stop."""
+    reason = str(prior.get("paused_reason") or "")
+    if prior.get("daemon_status") == "paused" and (reason == "operator" or owner_stop(reason)):
+        return reason
+    ack = prior.get("control_ack")
+    if req.get("action") == "pause" and isinstance(req.get("id"), int) and req["id"] > (ack if isinstance(ack, int) else 0):
+        return "operator"
+    return None
 
 
 # [EXECUTOR-DEFAULT-1] S7-CORE-16 · D-S7CORE15-01. A brief with no `#!queue model=… effort=…` header
@@ -2675,6 +2784,9 @@ class QueueDaemon:
         self.dry_census = None           # [DRY-SPELL-RESTART-1] at the first dry step, not loaded here
         self._dry_census_live = False
         self._saved_dry = None           # [DRY-SPELL-RESTART-1] {since, census} from the state file at load
+        self.prior_beat = None           # [OUTAGE-PUSH-1] the last daemon's heartbeat (start_heartbeat)
+        self._died = []                  # [OUTAGE-PUSH-1] [(route, repo)] whose dead marker this start cleared
+        self._outage_nightly = set()     # [OUTAGE-PUSH-1] (repo, day) the outage alert already names
         self._finish_red_at = None       # [FINISH-RED-WAKE-1] monotonic time of the last finish-red scan
         self.lock = threading.Lock()
         self._ensure_dirs()
@@ -3483,6 +3595,9 @@ class QueueDaemon:
         held, seen = None, set()
         for _, data in self._clear_stale_markers():
             name, branch = data.get("repo"), data.get("branch")
+            route = str(data.get("batch_id") or Path(str(data.get("batch_file") or "")).stem or branch or "?")
+            if (route, name) not in self._died:
+                self._died.append((route, name))               # [OUTAGE-PUSH-1]
             if not name or not branch or data.get("meta_fire_worktree") or data.get("route_worktree"):
                 continue
             if (name, branch) in seen:       # state/running.json mirrors the per-repo lock it names
@@ -3621,9 +3736,82 @@ class QueueDaemon:
         """[ORCH-LANE-1] O1: whether a brief naming `repo` must wait — see _fire_locks."""
         return bool(self._fire_locks(repo))
 
+    def _resume_refusal(self, prior: dict, held: Optional[str]) -> Optional[str]:
+        """[OUTAGE-PUSH-1] why a start after an outage does not resume the queue by itself; None when it may."""
+        seen, boot = self.prior_beat or {}, boot_id()
+        if prior.get("daemon_status") != "running" or prior.get("paused_reason"):
+            return f"the queue was {prior.get('daemon_status') or 'in no known state'} ({prior.get('paused_reason') or '-'})"
+        if seen.get("daemon_status") != "running" or seen.get("paused_reason"):
+            return f"the last heartbeat says {seen.get('daemon_status')} ({seen.get('paused_reason') or '-'})"
+        if not boot or not seen.get("boot_id") or seen["boot_id"] == boot:
+            return "the machine did not restart, so the daemon was stopped or died on its own"
+        if held:
+            return f"a dead route's tree needs a look ({held})"
+        if read_kill() is not None:
+            return "KILL is set"
+        markers = stop_markers()
+        if markers:
+            return "a STOP marker is present (" + ", ".join(str(p) for p in markers) + ")"
+        if self.red_on_main:
+            return "main is red (red-on-main)"
+        ended = [(str(e.get("finished_at") or ""), kind) for kind, es in (("ok", self.completed), ("ok", self.stopped),
+                 ("ok", self.held), ("red", self.failed)) for e in es if isinstance(e, dict)]
+        if ended and max(ended)[1] == "red":
+            return "the last route ended red (a second red in a row stops the queue, and a restart forgets the first)"
+        try:
+            if int(self.consecutive_count) >= int(self.config["max_consecutive"]):
+                return f"the consecutive count is at its cap ({self.consecutive_count})"
+        except (TypeError, ValueError):
+            return "the consecutive count cannot be read"
+        again = sorted({r for r, _ in self._died} & set(_read_json(outage_last_file()).get("died") or []))
+        if again:
+            return f"{', '.join(again)} also died in the outage before this one"
+        return None
+
+    def _tell_outage(self, down: Optional[datetime], no_resume: Optional[str]) -> None:
+        """[OUTAGE-PUSH-1] the one alert of an outage, or a route-died alert for a shorter gap. Never raises."""
+        if outage_off():
+            return
+        try:
+            died = [f"{r} ({repo or '?'})" for r, repo in self._died]
+            if not down:
+                for r, repo in self._died:
+                    print(f"[QUEUE] 💀 {owner_push('route-died', f'{r} ({repo}) died with its process; its brief is still queued unless the queue shows otherwise. Queue: {self.status}.', key=f'route-died:{r}:{self.started_at}')}")
+                return
+            now, missed = datetime.now(), []
+            for repo, (hh, mm, hhmm) in sorted(full_gate_schedule().items()):
+                day = missed_window(self.full_gate.get(repo) or {}, hh, mm, now)
+                if day:
+                    missed.append(f"{repo} {day} {hhmm}")
+                    self._outage_nightly.add((repo, day))
+            mins = int((now - down).total_seconds() // 60)
+            queued = len(self._scan_queue())
+            if self.status == "paused":
+                state = (f"paused ({self.paused_reason})" + (f", not resumed by itself: {no_resume}" if no_resume else "")
+                         + f"; lift it with: {resume_command(str(self.paused_reason))}")
+            else:
+                state = "running again by itself" if queued else "running, nothing queued"
+            text = (f"The queue was down {down.strftime('%m-%d %H:%M')} to {now.strftime('%m-%d %H:%M')} ({mins // 60} h "
+                    f"{mins % 60} min). Died on the way: {', '.join(died) or 'no route'}. Nightly missed: "
+                    f"{', '.join(missed) or 'none'}. Queue now: {state}; {queued} queued.")
+            phone = notify_slack(text)
+            print(f"[QUEUE] 🚨 outage: {text} Phone: {phone}")
+            said = owner_push("outage", f"{text} Phone: {phone}.", key=f"outage:{down.isoformat()}")
+            print(f"[QUEUE] 🚨 {said}")
+            for r, repo in self._died:
+                owner_push("route-died", f"{r} ({repo}) died in the outage of {down.strftime('%m-%d %H:%M')}.",
+                           key=f"route-died:{r}:{down.isoformat()}", toast=lambda *_: "named in the outage alert")
+            outage_last_file().parent.mkdir(parents=True, exist_ok=True)
+            _write_json_atomic(outage_last_file(), {"from": down.isoformat(), "to": now.isoformat(timespec="seconds"),
+                                                    "died": [r for r, _ in self._died], "missed": missed,
+                                                    "resumed": self.status == "running" and bool(queued)})
+        except Exception as e:                      # an alert never takes the daemon down
+            print(f"[QUEUE] 🚨 outage alert failed ({e})")
+
     def run_loop(self):
         """Main daemon loop. Call from a background thread."""
         self._ensure_dirs()
+        prior, prior_req = read_persisted_state(), _read_json(control_file())      # [OUTAGE-PUSH-1] before any save
         # QUEUE-RETIRE-1 / T3 — B6 before the first batch, never after it.
         self.retire_merged_briefs()
         # [QUEUE-PAUSE-OPAQUE] from here this object's state IS the daemon's. A control request left
@@ -3637,7 +3825,22 @@ class QueueDaemon:
         # queued fires nothing until told (L-46) — `resume`, or a start with --start-running.
         held = self._recover_dead_routes()
         queued = len(self._scan_queue())
-        if held:
+        down = outage_since(self.prior_beat, datetime.now())          # [OUTAGE-PUSH-1]
+        kept = outage_kept_pause(prior, prior_req) if down else None
+        no_resume = self._resume_refusal(prior, held) if down and queued and not kept else None
+        if kept:
+            self._mark_paused(kept, say=False, detail=f"also: {held}" if held else None)
+            if prior.get("paused_reason") == kept and prior.get("paused_at"):
+                self.paused_at = prior["paused_at"]                   # the same stop, not a new one
+                self._write_pause_notice(f"also: {held}" if held else None)
+            start = (f"PAUSED ({kept}) — set before the outage and kept" + (f"; also {held}" if held else "")
+                     + f"; nothing fires until: {resume_command(kept)}")
+        elif down and queued and no_resume is None and not self.start_running:
+            self.status = "running"
+            self.paused_reason = self.paused_at = None
+            self._clear_pause_notice()
+            start = f"the queue was running before the outage — running again; {queued} brief(s) queued"
+        elif held:
             self._mark_paused(held, say=False)
             why = ("is on its route branch and could not be returned to its merge target"
                    if held.startswith("start:route-branch:") else "is dirty and was left as it is")
@@ -3671,6 +3874,7 @@ class QueueDaemon:
               f"{admission.ROUTE_WALL_SLACK_S}s slack (ORCH-CAPACITY-1 C4)"
               + (f"; persisted timeout_seconds={self.persisted_timeout} not applied" if self.persisted_timeout else ""))
         print(f"[QUEUE] 🛡 start: {start}")
+        self._tell_outage(down, no_resume)                            # [OUTAGE-PUSH-1]
 
         while self.status != "stopped":
             self._poll_control()
@@ -4156,7 +4360,8 @@ class QueueDaemon:
                 plan = f"today's {hhmm} window (in {mins} min) runs a full gate over the same main — it covers it"
             line = f"full-gate {repo}: MISSED {day} {hhmm} — no daemon was running at the window ({prior}); {plan}"
             print(f"[QUEUE] 🌙 {line}")
-            print(f"[QUEUE] 🌙 {owner_push('nightly-missed', line, key=f'nightly-missed:{repo}:{day}')}")
+            named = (lambda *_: "named in the outage alert") if (repo, day) in self._outage_nightly else None
+            print(f"[QUEUE] 🌙 {owner_push('nightly-missed', line, key=f'nightly-missed:{repo}:{day}', toast=named)}")
         return False
 
     def _run_full_gate(self, repo: str, hhmm: str) -> int:
@@ -4695,6 +4900,7 @@ def main(argv: list) -> int:
         d.start_running = bool(argv)   # [ORCH-CONTROL-SCOPE-1] C2
         start_auth_watch(d)            # [EXECUTOR-AUTH-WATCH-1] beside the loop, routes running or not
         start_clock_watch(d)           # [DAEMON-CLOCK-STEP-WATCH-1] beside the loop too
+        start_heartbeat(d)             # [OUTAGE-PUSH-1] reads the last beat first, then beats beside the loop
         try:
             d.run_loop()
         except KeyboardInterrupt:
@@ -4703,6 +4909,7 @@ def main(argv: list) -> int:
         finally:
             stop_auth_watch(d)         # [EXECUTOR-AUTH-WATCH-1] the watch ends with the loop
             stop_clock_watch(d)        # [DAEMON-CLOCK-STEP-WATCH-1]
+            stop_heartbeat(d)          # [OUTAGE-PUSH-1]
         return 0
     cmd = argv[0]
     if cmd in ("kill", "unkill"):

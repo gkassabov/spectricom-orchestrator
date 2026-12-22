@@ -78,7 +78,7 @@ def test_nm1_reboot_replay_says_missed_and_runs(night, capsys):
             "(last full gate PASS 2026-12-14T03:43); the catch-up full gate runs at the next idle moment today") in out
     al = night.alerts()
     assert len(al) == 1 and al[0]["kind"] == "nightly-missed" and al[0]["key"] == "nightly-missed:clinical-mp:2026-12-15"
-    assert al[0]["toast"] == owner_alert.RECORD_ONLY_TOAST
+    assert al[0]["toast"] != owner_alert.RECORD_ONLY_TOAST      # OUTAGE-PUSH-1: shown, never record only
     assert night.d.full_gate["clinical-mp"]["ran_day"] == "2026-12-15"
 
 
@@ -124,4 +124,4 @@ def test_nm5_kill_switch(night, capsys, monkeypatch):
 
 
 def test_nm6_owner_alert_kind():
-    assert "nightly-missed" in owner_alert.KINDS and "nightly-missed" in owner_alert.RECORD_ONLY_KINDS
+    assert "nightly-missed" in owner_alert.KINDS and not owner_alert.record_only("nightly-missed")

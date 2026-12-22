@@ -3,12 +3,15 @@
 # pre-merge-gate / nightly / load checks (the lanes' hleg.sh / legrun.sh, made once).
 # Usage: legrun.sh <outdir> <name> <dir> <cmd...>   writes <outdir>/<name>.log, .rc and a line in <outdir>/summary.txt
 # SMALL=1 skips the pre-merge-gate wait (a short python leg).
+# [LEG-ENV-SIGNAL-1] a red under an environment signal runs only the named file once more; a pass there is marked FLAKY
+# (scripts/leg_env.py says when; never a `red…` leg; LEG_ENV_SIGNAL=off leaves every red as it is).
 # [LEG-REUSE-1] what already passed on this very tree is not run again (scripts/leg_reuse.py; LEG_REUSE=off runs all).
 O=$1; N=$2; D=$3; shift 3
 mkdir -p "$O"
 H="python3 @@ORCH_DIR@@/scripts/heavy_leg.py"
 LOCK=@@HEAVY_LOCK@@
 R="python3 @@ORCH_DIR@@/scripts/leg_reuse.py"
+E="python3 @@ORCH_DIR@@/scripts/leg_env.py"
 test -e @@SESSION_DIR@@/STOP || { $R plan --out "$O" --name "$N" --dir "$D" -- "$@"; [ $? = 10 ] && exit 0; }
 while :; do
   test -e @@SESSION_DIR@@/STOP && { echo "STOP marker — stand down $(date +%T)" >> "$O/summary.txt"; exit 20; }
@@ -27,10 +30,22 @@ $R plan --out "$O" --name "$N" --dir "$D" -- "$@" > "$O/$N.plan.out"; P=$?     #
 if [ $P = 10 ]; then cat "$O/$N.plan.out"; exit 0; fi
 if [ $P = 11 ]; then mapfile -d "" -t A < "$O/$N.argv"; set -- "${A[@]}"; fi
 echo "== $N start $(date +%T) load $(cut -d' ' -f1 /proc/loadavg)" >> "$O/summary.txt"
+EV=0; WP=""
+case $N in red*) ;; *) $E begin --out "$O" --name "$N" > /dev/null 2>&1 && EV=1;; esac
+[ $EV = 1 ] && { $E watch --out "$O" --name "$N" > /dev/null 2>&1 < /dev/null & WP=$!; }
 ( cd "$D" && $H run --state "$O/$N.state" --lock "$LOCK" --priority normal --expect-min 5 --log "$O/$N.log" -- "$@" )
 RC=$?
+[ -n "$WP" ] && { kill $WP 2>/dev/null; wait $WP 2>/dev/null; }
 $R record --out "$O" --name "$N" --dir "$D" --rc $RC; Q=$?
 [ $RC = 0 ] && [ $P = 11 ] && [ $Q != 0 ] && RC=1     # only a part-reused leg can be made red here
+if [ $RC != 0 ] && [ $EV = 1 ] && [ $Q = 0 ]; then          # after record: a red is never stored as a green
+  $E judge --out "$O" --name "$N" --dir "$D" --rc $RC -- "$@"
+  if [ $? = 10 ]; then
+    mapfile -d "" -t F < "$O/$N.rerun.argv"
+    ( cd "$D" && $H run --state "$O/$N.rerun.state" --lock "$LOCK" --priority normal --expect-min 2 --log "$O/$N.rerun.log" -- "${F[@]}" )
+    $E settle --out "$O" --name "$N" --dir "$D" --rc $? && RC=0
+  fi
+fi
 echo "$RC" > "$O/$N.rc"
 echo "== $N exit $RC $(date +%T)" >> "$O/summary.txt"
 sed 's/\x1b\[[0-9;]*m//g' "$O/$N.log" 2>/dev/null | grep -E "passed|failed|error|Test Files|Tests  |error TS" | tail -3 | sed 's/^/   /' >> "$O/summary.txt"

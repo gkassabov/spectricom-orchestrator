@@ -14,7 +14,7 @@ VA="npx --no-install vitest run --project app --maxWorkers=2"
 VS="npx --no-install vitest run --config vitest.sit.config.ts --maxWorkers=2"
 mkdir -p $O
 line() { sed 's/\x1b\[[0-9;]*m//g' $O/$1.log | grep -E '^ *(Test Files|Tests) ' | sed 's/^ *//' | tr '\n' ' '; }
-if [ -z "$NEW" ] && [ "$1" != pins ] && [ "$1" != pinset ]; then echo "leg.sh: NEW is empty — name the new test files first"; exit 2; fi
+if [ -z "$NEW" ] && [ "$1" != pins ] && [ "$1" != pinset ] && [ "$1" != callset ]; then echo "leg.sh: NEW is empty — name the new test files first"; exit 2; fi
 case $1 in
   red)   for f in $NEW; do mkdir -p $B/$(dirname $f); cp $D/$f $B/$f; done
          $L $O red $B $VA $NEW; r=$?
@@ -46,5 +46,7 @@ case $1 in
          exit $rc;;
   pinset) [ -s $W/pinset.txt ] || { echo "pinset.txt is empty"; exit 2; }
          bash $W/leg.sh pins $(cat $W/pinset.txt); exit $?;;
-  *) echo "usage: leg.sh compile|red|green|pins <files>|pinset"; exit 2;;
+  callset) [ -s $W/callset.txt ] || { echo "callset.txt is empty"; exit 2; }
+         bash $W/leg.sh pins $(cat $W/callset.txt); exit $?;;
+  *) echo "usage: leg.sh compile|red|green|pins <files>|pinset|callset"; exit 2;;
 esac

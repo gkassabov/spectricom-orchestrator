@@ -132,6 +132,19 @@ state/queue-enqueued.json — said on one line; anything else stays the red it w
 and 3 copy those lines from the logs of the spec legs, and of a pin_leg / run_leg of this run, into the work copy's DRY
 RUN block, so the brief says which results were reused; a brief with no such block is a red. A leg that ran in full
 adds nothing. FINISH_REUSE_LINES=off writes none, said.
+[FINISH-GUARDS-FIRST-1] S7-CORE-93 Lane OE8 (dream DR-2026-12-22-1; Kanban 2246; RA-3: only adds a leg): on 12-21 seven
+dry runs in six lanes went red on an existing source-guard test after minutes of other legs (about 2 h). With step 0 on
+and a `pin_leg` (or a `guard_leg` of the same shape), step 1 first runs the guard tests that read source text and cover
+what the patch changes: the SCANLIT and GUARD files `prefire.py --pins` lists for the patch, whatever the draft already
+says of them, less SIT / browser files, on the patched tree. A red names the failing files and no other leg runs.
+FINISH_GUARDS_FIRST=off skips it, said.
+[FINISH-PREVIEW-CALLS-SIT-1] S7-CORE-93 Lane OE8 (dream DR-2026-12-22-4; Kanban 2249; extends FINISH-PREVIEW-AUTHOR-
+LINES-1): step 0 of a spec with a `pin_leg` also (a) adds each CALLS-named file that is neither in `ran` nor in the
+lane's `callset` (spec key; default <lane>/callset.txt) to that file and is red until the callset runs and the draft
+names each; (b) lists every SIT file pin_leg would be handed when the lane's leg.sh refuses SIT, as a red, with the
+RULE #8 line to write. SW1 12-21 15:16 (CALLS 11 after 10 min of legs), SIM14 14:20 (4 sit/ files).
+FINISH_PREVIEW_AUTHOR_LINES=off skips both, said.
+[LEG-ENV-SIGNAL-1] a leg result scripts/leg_env.py marked FLAKY is copied into the DRY RUN block; no switch.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -239,6 +252,13 @@ RENDERED_NAME = "rendered.json"
 # [FINISH-REUSE-LINES-1] scripts/leg_reuse.py's lines, copied into the DRY RUN block
 REUSE_VAR = "FINISH_REUSE_LINES"
 REUSE_SAID = "· leg reuse: "                 # == leg_reuse.SAID (test-asserted)
+FLAKY_SAID = "· leg FLAKY: "                 # == leg_env.FLAKY_SAID (test-asserted)
+GUARDS_VAR = "FINISH_GUARDS_FIRST"           # [FINISH-GUARDS-FIRST-1]
+_PIN_NAMED = re.compile(r"^(PIN|SCANLIT|GUARD|CALLS) ❌ .*? — ([^\s(]+\.\w+)(?=\s|:|$)")
+_LIVE_TEST = re.compile(r"(?:^|/)sit/|playwright", re.IGNORECASE)
+_SIT_REFUSED = re.compile(r"sit/\*\)(?:(?!;;).)*?\bexit\s+[1-9]", re.DOTALL)
+_SECTION = re.compile(r"^#{1,2}[ \t]")
+_JUDGED = re.compile(r"^##[ \t]+(?:DRY RUN \(pasted\)|RULE #8)[ \t]*$")
 
 
 def legs_missing(texts: list, legs: list) -> list:
@@ -557,6 +577,40 @@ def reuse_said(log: Path) -> list:
                               if l.strip().startswith(REUSE_SAID) and " — from " in l))
 
 
+def flaky_said(log: Path) -> list:
+    """[LEG-ENV-SIGNAL-1] the '· leg FLAKY: …' lines of a leg's output, once each, prefix cut."""
+    try:
+        text = _ANSI.sub("", log.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return []
+    return list(dict.fromkeys(l[len(FLAKY_SAID):].strip() for l in text.splitlines() if l.startswith(FLAKY_SAID)))
+
+
+def named_files(lines: list) -> dict:
+    """{class: [test files]} of prefire's PIN / SCANLIT / GUARD / CALLS problem lines."""
+    out: dict = {}
+    for line in lines:
+        m = _PIN_NAMED.match(line)
+        if m and m.group(2) not in out.setdefault(m.group(1), []):
+            out[m.group(1)].append(m.group(2))
+    return out
+
+
+def without_judged(text: str) -> str:
+    """The brief with its DRY RUN and RULE #8 bodies emptied, so `--pins` lists every guard the patch reaches."""
+    out, fenced, drop = [], False, False
+    for raw in text.split("\n"):
+        if _FENCE.match(raw):
+            fenced = not fenced
+        elif not fenced and _SECTION.match(raw):
+            drop = bool(_JUDGED.match(raw))
+            out.append(raw)
+            continue
+        if not drop:
+            out.append(raw)
+    return "\n".join(out)
+
+
 def fill(text: str, values: dict) -> str:
     return _PLACE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
 
@@ -633,6 +687,7 @@ class Finisher:
         self.ran = self.work / "ran.txt"
         self.values: dict = {}
         self.main_sha = ""
+        self.previewed = False                                 # [FINISH-GUARDS-FIRST-1] step 0 made the work copy
         self.drywhen_ran: list = []                            # [FINISH-REUSE-LINES-1] run_leg logs of this run
 
     # -- helpers ---------------------------------------------------------------------------------------------------
@@ -763,9 +818,67 @@ class Finisher:
                       % (tree, rc, last, log))
         self.say("· step 1 deps: %s" % last)
 
+    def pins(self, brief: Path, log: str) -> Optional[dict]:
+        """{class: [files]} of `prefire.py --pins <brief>` (uncapped); None, said, when it gives no list."""
+        rc, out = self.py("pins", "prefire.py", "--pins", str(brief), log=log)
+        if "=== " not in out:
+            self.say("· prefire --pins gave no list (exit %d) — %s" % (rc, out.strip()[-160:]))
+            return None
+        return named_files(problem_lines(out))
+
+    def step_guards(self) -> None:
+        """[FINISH-GUARDS-FIRST-1] the repo's source-guard tests over this patch, before every other leg."""
+        leg = self.s.get("guard_leg") or self.s.get("pin_leg")
+        if self.no_legs or not leg or not self.previewed:
+            return
+        log = self.work / "legs" / "guards.log"
+        log.unlink(missing_ok=True)                                 # a line of an earlier run is not this run's
+        if os.environ.get(GUARDS_VAR, "").strip().lower() == "off":
+            self.say("· step 1 guards: %s=off — the source-guard tests run with the other legs only, said" % GUARDS_VAR)
+            return
+        brief = self.work / "guards" / self.s["brief"]
+        brief.parent.mkdir(parents=True, exist_ok=True)
+        brief.write_text(without_judged(self.copy.read_text(encoding="utf-8")), encoding="utf-8")
+        got = self.pins(brief, "guards.out")
+        if got is None:
+            self.say("· step 1 guards: not listed, so not run first — the other legs run as before, said")
+            return
+        cwd = leg.get("cwd")
+        files = sorted(f for f in set(got.get("GUARD", []) + got.get("SCANLIT", [])) if not _LIVE_TEST.search(f)
+                       and (not cwd or self.env.is_file(os.path.join(str(cwd), f))))
+        if not files:
+            self.say("· step 1 guards: no source-guard test covers what the patch changes")
+            return
+        began = time.time()
+        rc, out = self.env.run("guards", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(files))], cwd=cwd,
+                               timeout=leg.get("timeout_s", 7200), log=log)
+        if rc != 0:
+            bad = self.failed_files(out, began, files)
+            raise Red("1 legs", "source guards first: exit %d on %d file(s) — %s; no other leg ran (log %s; "
+                      "FINISH-GUARDS-FIRST-1)" % (rc, len(files), "red: " + ", ".join(bad) if bad else
+                                                  "no failing file named in the log: " + (leg_summary(log) or "?"), log))
+        self.say("· step 1 guards: %d source-guard file(s) pass on the patched tree — %s" % (len(files), leg_summary(log)))
+
+    def failed_files(self, out: str, since: float, asked: list) -> list:
+        """The asked files a red names: in the leg's output, else in the lane's own leg logs written since."""
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import leg_env  # noqa: E402 — the one reader of a vitest / pytest red
+        texts = [out]
+        for p in sorted((self.work.parent / "legs").glob("*.log")):
+            try:
+                if p.stat().st_mtime >= since - 1:
+                    texts.append(p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        named = [f for t in texts for f in leg_env.failing_files(t)]
+        named += [f for l in out.splitlines() if l.startswith(leg_env.RED_SAID) for f in asked if f in l]
+        return sorted({f for f in named if f in asked})
+
     def step_legs(self) -> None:
         self.leg_set_check("1 legs")                                # [FINISH-LEG-SET-EARLY-1]
         self.step_deps()                                            # [FINISH-DEPS-1]
+        self.step_guards()                                          # [FINISH-GUARDS-FIRST-1]
         legs = self.s.get("legs") or []
         if self.no_legs or not legs:
             self.say("· step 1 legs: skipped (%s), said" % ("--no-legs" if self.no_legs else "the spec names no leg"))
@@ -884,6 +997,9 @@ class Finisher:
                      % (len(author), class_counts(author)))
             for line in author:
                 self.say("    • %s" % line[:400])
+        late = self.preview_calls_sit(legs)                           # [FINISH-PREVIEW-CALLS-SIT-1]
+        for line in late:
+            self.say("    • %s" % line)
         if text:
             for line in text:
                 self.say("    • %s" % line[:240])
@@ -897,9 +1013,14 @@ class Finisher:
             raise Red("0 preview", "%d author-only line(s) no leg or autofill writes — %s; write them before the legs run "
                       "(FINISH-PREVIEW-AUTHOR-LINES-1; full report %s)"
                       % (len(author), class_counts(author), self.work / "preview.out"))
+        if late:
+            raise Red("0 preview", "%d CALLS / SIT line(s) that would go red after the legs — %s; fix the draft before the "
+                      "legs run (FINISH-PREVIEW-CALLS-SIT-1; full list %s)"
+                      % (len(late), class_counts(late), self.work / "preview.out"))
         self.leg_set_check("0 preview")                               # [FINISH-LEG-SET-EARLY-1]
         self.kanban_precheck("0 preview")                             # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
+        self.previewed = True
 
     def preview_author(self, legs: list) -> tuple:
         """[FINISH-PREVIEW-AUTHOR-LINES-1] (author-only lines, the other leg lines); prints the CALLS lines to name."""
@@ -912,6 +1033,57 @@ class Finisher:
             self.say("· step 0 preview: name these now — %s (autofill clears only some)" % class_counts(name_now))
         return ([l for l in legs if problem_class(l) in PREVIEW_AUTHOR],
                 [l for l in legs if problem_class(l) not in PREVIEW_AUTHOR])
+
+    def preview_calls_sit(self, legs: list) -> list:
+        """[FINISH-PREVIEW-CALLS-SIT-1] the CALLS and SIT lines that would go red after the legs, one per file; writes
+        the CALLS files no leg runs into the lane's callset."""
+        leg = self.s.get("pin_leg")
+        if not leg or not {problem_class(l) for l in legs} & {"PIN", "SCANLIT", "GUARD", "CALLS"}:
+            return []
+        if os.environ.get(PREVIEW_AUTHOR_VAR, "").strip().lower() == "off":
+            self.say("· step 0 preview: %s=off — the callset and the SIT files are not checked, said" % PREVIEW_AUTHOR_VAR)
+            return []
+        got = self.pins(self.copy, "pins.out") if any(" — (+" in l for l in legs) else named_files(legs)
+        if got is None:
+            return []
+        ran = set(self.ran.read_text(encoding="utf-8").split())
+        hits = {f for k in ("PIN", "SCANLIT", "GUARD") for f in got.get(k, [])}
+        out = []
+        calls = got.get("CALLS", [])
+        callset = Path(os.path.expanduser(self.s.get("callset") or str(self.work.parent / "callset.txt")))
+        have = callset.read_text(encoding="utf-8").split() if callset.is_file() else []
+        lacking = [f for f in calls if f not in ran and f not in have]
+        if lacking:
+            callset.write_text("\n".join(have + lacking) + "\n", encoding="utf-8")
+            self.say("· step 0 preview: %d CALLS file(s) written into %s" % (len(lacking), callset))
+        run_by = any("callset" in str(l.get("cmd")) for l in self.s.get("legs") or [])
+        for f in calls:
+            why = []
+            if f in lacking:
+                why.append("the callset lacked it (now written there)")
+            if f not in ran and not run_by:
+                why.append("no spec leg runs the callset: add one (`leg.sh callset`)")
+            if f not in hits:                                          # autofill writes RULE #8 lines for hits only
+                why.append("name it in '## DRY RUN (pasted)'")
+            if why:
+                out.append("CALLS ❌ %s — %s" % (f, "; ".join(why)))
+        sit = sorted(f for f in hits if _LIVE_TEST.search(f) and f not in ran)
+        if sit and self.sit_refused(leg):
+            out += ["SIT ❌ %s — pin_leg would be handed it and this lane's leg.sh refuses SIT: write \"`%s` — not affected: "
+                    "read, not run: <why>\" under '## RULE #8'" % (f, f) for f in sit]
+        elif sit:
+            self.say("· step 0 preview: pin_leg will be handed %d SIT file(s) — %s" % (len(sit), ", ".join(sit)))
+        return out
+
+    def sit_refused(self, leg: dict) -> bool:
+        """Whether a script pin_leg's command names refuses sit/ files (a `sit/*)` arm that exits non-zero)."""
+        for tok in re.findall(r"[^\s'\"]+\.sh\b", str(leg.get("cmd") or "")):
+            try:
+                if _SIT_REFUSED.search(Path(os.path.expanduser(tok)).read_text(encoding="utf-8", errors="replace")):
+                    return True
+            except OSError:
+                continue
+        return False
 
     def preview_inputs(self, text: list, legs: list) -> tuple:
         """[FINISH-PREVIEW-INPUTS-1] (text, legs) with each INPUTS line naming another session's missing path moved
@@ -997,12 +1169,30 @@ class Finisher:
         self.copy.write_text(text, encoding="utf-8")
         self.say("· step %s: %d reused leg result(s) written into the DRY RUN block" % (step, len(add)))
 
+    def flaky_lines(self, step: str, logs: list) -> None:
+        """[LEG-ENV-SIGNAL-1] each FLAKY leg result, written into the work copy's DRY RUN block (once each); a brief that
+        cannot say it is red. No switch: a second run is always shown."""
+        found = [(name, l) for name in logs for l in flaky_said(self.work / "legs" / ("%s.log" % name))]
+        if not found:
+            return
+        text = self.copy.read_text(encoding="utf-8")
+        add = [l for l in ("- FLAKY, run a second time (leg %s): %s" % f for f in found) if l not in text]
+        if not add:
+            return
+        text = with_dry_lines(text, add)
+        if text is None:
+            raise Red(step, "%d leg result(s) are FLAKY, but the brief has no '## DRY RUN (pasted)' block to say so in"
+                      % len(add))
+        self.copy.write_text(text, encoding="utf-8")
+        self.say("· step %s: %d FLAKY leg result(s) written into the DRY RUN block" % (step, len(add)))
+
     def step_autofill(self) -> None:
         self.prepare()
         self.stacked_check("2 autofill")
         self.kanban_precheck("2 autofill")                      # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.drywhen_legs("2 autofill")                         # [FINISH-DRYWHEN-AUTOLEG-1]
         self.reuse_lines("2 autofill", [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
+        self.flaky_lines("2 autofill", ["guards"] + [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
         review = self.autofill("2 autofill")
         if review and not self.s.get("pin_leg"):
             raise Red("2 autofill", "%d PIN hit(s) no leg ran: %s — run them unedited on the patched tree and add them "
@@ -1045,6 +1235,7 @@ class Finisher:
                 f.write("\n".join(review) + "\n")
             self.s["ran_result"] = leg_summary(log) or "passed"
             self.reuse_lines("3 pin", ["pin_leg"])                         # [FINISH-REUSE-LINES-1]
+            self.flaky_lines("3 pin", ["pin_leg"])                         # [LEG-ENV-SIGNAL-1]
             left = self.autofill("3 pin")
             if left:
                 raise Red("3 pin", "PIN hit(s) still unnamed after the pin_leg: %s" % ", ".join(left[:6]))
