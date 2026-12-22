@@ -3,10 +3,13 @@
 # pre-merge-gate / nightly / load checks (the lanes' hleg.sh / legrun.sh, made once).
 # Usage: legrun.sh <outdir> <name> <dir> <cmd...>   writes <outdir>/<name>.log, .rc and a line in <outdir>/summary.txt
 # SMALL=1 skips the pre-merge-gate wait (a short python leg).
+# [LEG-REUSE-1] what already passed on this very tree is not run again (scripts/leg_reuse.py; LEG_REUSE=off runs all).
 O=$1; N=$2; D=$3; shift 3
 mkdir -p "$O"
 H="python3 @@ORCH_DIR@@/scripts/heavy_leg.py"
 LOCK=@@HEAVY_LOCK@@
+R="python3 @@ORCH_DIR@@/scripts/leg_reuse.py"
+test -e @@SESSION_DIR@@/STOP || { $R plan --out "$O" --name "$N" --dir "$D" -- "$@"; [ $? = 10 ] && exit 0; }
 while :; do
   test -e @@SESSION_DIR@@/STOP && { echo "STOP marker — stand down $(date +%T)" >> "$O/summary.txt"; exit 20; }
   FG=0
@@ -20,9 +23,14 @@ while :; do
   awk -v l="$L" 'BEGIN{exit !(l<=12)}' && break
   echo "   load $L, wait 90 s $(date +%T)" >> "$O/summary.txt"; sleep 90
 done
+$R plan --out "$O" --name "$N" --dir "$D" -- "$@" > "$O/$N.plan.out"; P=$?     # again: the tree as it is after the wait
+if [ $P = 10 ]; then cat "$O/$N.plan.out"; exit 0; fi
+if [ $P = 11 ]; then mapfile -d "" -t A < "$O/$N.argv"; set -- "${A[@]}"; fi
 echo "== $N start $(date +%T) load $(cut -d' ' -f1 /proc/loadavg)" >> "$O/summary.txt"
 ( cd "$D" && $H run --state "$O/$N.state" --lock "$LOCK" --priority normal --expect-min 5 --log "$O/$N.log" -- "$@" )
 RC=$?
+$R record --out "$O" --name "$N" --dir "$D" --rc $RC; Q=$?
+[ $RC = 0 ] && [ $P = 11 ] && [ $Q != 0 ] && RC=1     # only a part-reused leg can be made red here
 echo "$RC" > "$O/$N.rc"
 echo "== $N exit $RC $(date +%T)" >> "$O/summary.txt"
 sed 's/\x1b\[[0-9;]*m//g' "$O/$N.log" 2>/dev/null | grep -E "passed|failed|error|Test Files|Tests  |error TS" | tail -3 | sed 's/^/   /' >> "$O/summary.txt"

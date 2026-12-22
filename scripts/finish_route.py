@@ -127,6 +127,11 @@ text" (attempt 1's own render) and stopped. Step 7 now records each render it wr
 <work>/rendered.json). A --rows re-run may replace the file only when that record names the same brief and the same
 rows, the file's sha256 is still the recorded one (finisher-rendered, unedited since) and the brief is not in
 state/queue-enqueued.json — said on one line; anything else stays the red it was. FINISH_RERENDER=off keeps it a red.
+[FINISH-REUSE-LINES-1] S7-CORE-92 Lane OE7: a lane's legrun.sh does not run again what already passed on the same tree
+(scripts/leg_reuse.py, LEG-REUSE-1) and prints one "· leg reuse: …" line naming the run each green came from. Steps 2
+and 3 copy those lines from the logs of the spec legs, and of a pin_leg / run_leg of this run, into the work copy's DRY
+RUN block, so the brief says which results were reused; a brief with no such block is a red. A leg that ran in full
+adds nothing. FINISH_REUSE_LINES=off writes none, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -231,6 +236,9 @@ KLINE_VAR = "FINISH_KANBAN_PRECHECK"
 # [FINISH-RERENDER-SAME-ROWS-1] a --rows re-run may replace its own unedited render of the same rows
 RERENDER_VAR = "FINISH_RERENDER"
 RENDERED_NAME = "rendered.json"
+# [FINISH-REUSE-LINES-1] scripts/leg_reuse.py's lines, copied into the DRY RUN block
+REUSE_VAR = "FINISH_REUSE_LINES"
+REUSE_SAID = "· leg reuse: "                 # == leg_reuse.SAID (test-asserted)
 
 
 def legs_missing(texts: list, legs: list) -> list:
@@ -539,6 +547,16 @@ def leg_summary(log: Path) -> str:
     return hits[-1] if hits else ""
 
 
+def reuse_said(log: Path) -> list:
+    """[FINISH-REUSE-LINES-1] the leg_reuse.py lines of one leg log that name a source run, each once."""
+    try:
+        lines = _ANSI.sub("", log.read_text(encoding="utf-8", errors="replace")).splitlines()
+    except OSError:
+        return []
+    return list(dict.fromkeys(l.strip()[len(REUSE_SAID):] for l in lines
+                              if l.strip().startswith(REUSE_SAID) and " — from " in l))
+
+
 def fill(text: str, values: dict) -> str:
     return _PLACE.sub(lambda m: values.get(m.group(1), m.group(0)), text)
 
@@ -615,6 +633,7 @@ class Finisher:
         self.ran = self.work / "ran.txt"
         self.values: dict = {}
         self.main_sha = ""
+        self.drywhen_ran: list = []                            # [FINISH-REUSE-LINES-1] run_leg logs of this run
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def py(self, kind: str, script: str, *args, log: Optional[str] = None) -> tuple:
@@ -940,6 +959,7 @@ class Finisher:
                           "— give the spec a leg that shows it" % (r["name"], ", ".join(r.get("why") or [])[:160], cwd,
                                                                    r["pattern"]))
             log = self.work / "legs" / ("drywhen-%d.log" % i)
+            self.drywhen_ran.append("drywhen-%d" % i)
             rc, o = self.env.run("drywhen-leg", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(files))],
                                  cwd=cwd, timeout=leg.get("timeout_s", 3600), log=log)
             summary = (leg_summary(log) or (o.strip().splitlines() or [""])[-1][:160]).replace(";", ",")
@@ -957,11 +977,32 @@ class Finisher:
             raise Red(step, "DRYWHEN runs ran, but the brief has no '## DRY RUN (pasted)' block to write them into")
         self.copy.write_text(text, encoding="utf-8")
 
+    def reuse_lines(self, step: str, logs: list) -> None:
+        """[FINISH-REUSE-LINES-1] what the legs reused, written into the work copy's DRY RUN block (once each)."""
+        found = [(name, l) for name in logs for l in reuse_said(self.work / "legs" / ("%s.log" % name))]
+        if not found:
+            return
+        if os.environ.get(REUSE_VAR, "").strip().lower() == "off":
+            self.say("· step %s: %s=off — %d reused leg result(s) not written into the brief, said"
+                     % (step, REUSE_VAR, len(found)))
+            return
+        text = self.copy.read_text(encoding="utf-8")
+        add = [l for l in ("- Reused, not run again (leg %s): %s" % f for f in found) if l not in text]
+        if not add:
+            return
+        text = with_dry_lines(text, add)
+        if text is None:
+            raise Red(step, "%d leg result(s) were reused, but the brief has no '## DRY RUN (pasted)' block to say so in"
+                      % len(add))
+        self.copy.write_text(text, encoding="utf-8")
+        self.say("· step %s: %d reused leg result(s) written into the DRY RUN block" % (step, len(add)))
+
     def step_autofill(self) -> None:
         self.prepare()
         self.stacked_check("2 autofill")
         self.kanban_precheck("2 autofill")                      # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.drywhen_legs("2 autofill")                         # [FINISH-DRYWHEN-AUTOLEG-1]
+        self.reuse_lines("2 autofill", [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
         review = self.autofill("2 autofill")
         if review and not self.s.get("pin_leg"):
             raise Red("2 autofill", "%d PIN hit(s) no leg ran: %s — run them unedited on the patched tree and add them "
@@ -1003,6 +1044,7 @@ class Finisher:
             with self.ran.open("a", encoding="utf-8") as f:
                 f.write("\n".join(review) + "\n")
             self.s["ran_result"] = leg_summary(log) or "passed"
+            self.reuse_lines("3 pin", ["pin_leg"])                         # [FINISH-REUSE-LINES-1]
             left = self.autofill("3 pin")
             if left:
                 raise Red("3 pin", "PIN hit(s) still unnamed after the pin_leg: %s" % ", ".join(left[:6]))
