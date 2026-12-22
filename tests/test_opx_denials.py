@@ -29,6 +29,8 @@ SETTINGS = ROOT / "executor" / "settings"
 REPOS = sorted(yaml.safe_load((ROOT / "config" / "repos.yaml").read_text())["repos"])
 DENIAL_CMD = ('f="${TONI_GUARDS_HOME:-$HOME/spectricom-orchestrator}/executor/hooks/denial_log.py"; '
               '[ -r "$f" ] && command -v python3 >/dev/null && python3 "$f"; exit 0')
+GATE_CMD = ('f="${TONI_GUARDS_HOME:-$HOME/spectricom-orchestrator}/executor/hooks/stop_gate.py"; '
+            '{ [ -r "$f" ] && command -v python3 >/dev/null; } || exit 0; python3 "$f"')
 BASH_DENIED = "Permission to use Bash with command cat secret.txt has been denied."
 READ_DENIED = "<tool_use_error>File is in a directory that is denied by your permission settings.</tool_use_error>"
 
@@ -204,7 +206,9 @@ def test_D3_anything_but_two_positive_numbers_is_off(monkeypatch, tmp_path, burs
 @pytest.mark.parametrize("event", ["Stop", "SessionEnd"])
 def test_D4_every_settings_file_runs_the_logger(repo, event):
     cfg = json.loads((SETTINGS / f"{repo}.json").read_text())
-    assert cfg["hooks"][event] == [{"hooks": [{"type": "command", "command": DENIAL_CMD}]}]
+    logger = {"hooks": [{"type": "command", "command": DENIAL_CMD}]}
+    gate = {"hooks": [{"type": "command", "command": GATE_CMD}]}           # TONI-STOP-GATE-1: Stop only, after the logger
+    assert cfg["hooks"][event] == ([logger, gate] if event == "Stop" else [logger])
 
 
 def test_D4_the_wired_command_exits_0_even_with_no_logger(tmp_path):

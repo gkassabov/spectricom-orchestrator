@@ -92,6 +92,14 @@
             "command": "f=\"${TONI_GUARDS_HOME:-$HOME/spectricom-orchestrator}/executor/hooks/denial_log.py\"; [ -r \"$f\" ] && command -v python3 >/dev/null && python3 \"$f\"; exit 0"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "f=\"${TONI_GUARDS_HOME:-$HOME/spectricom-orchestrator}/executor/hooks/stop_gate.py\"; { [ -r \"$f\" ] && command -v python3 >/dev/null; } || exit 0; python3 \"$f\""
+          }
+        ]
       }
     ],
     "SessionEnd": [

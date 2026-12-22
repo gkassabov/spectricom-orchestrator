@@ -15,7 +15,11 @@ one waits) and one Windows desktop toast (powershell.exe through WSL interop; th
         gemma-step ([CAP-STALL-ALERT-1] a queue held by the consecutive cap: Gemma's step, so the record only — no
         desktop toast; Gemma's tick reads it with `pending`).
 
-  python3 owner_alert.py pending [--json]       Gemma's tick: the alerts not yet acknowledged; exit 1 when any, 0 none
+  python3 owner_alert.py pending [--full | --json]   Gemma's tick: the alerts not yet acknowledged; exit 1 when any, 0
+                                                none. [ALERTS-SHORT-1] short by default: the newest SHORT_PER_KIND of each
+                                                kind and how many older ones wait (2026-12-22: 1,997 alerts, 1,966 of them
+                                                clock-step, printed 784,679 characters at every tick). --full = every one,
+                                                as before; --json = every one, for a machine. OWNER_ALERT_SHORT=off = --full
   python3 owner_alert.py ack (ID … | --all) --by <who>   moves each into state/owner-alerts/acked/ (said; exit 0)
   python3 owner_alert.py test                   one test toast + record (George's go: it shows on his desktop)
   python3 owner_alert.py wait [--kinds K,K] [--timeout-min N] [--poll-s S]
@@ -195,6 +199,27 @@ def pending(orch_dir=None) -> list[dict]:
     return [r for r in _records(alert_dir(orch_dir), acked=False) if r.get("state") == "pending"]
 
 
+SHORT_VAR, SHORT_PER_KIND, SHORT_TEXT = "OWNER_ALERT_SHORT", 3, 300        # [ALERTS-SHORT-1]
+
+
+def short_lines(rs: list) -> list:
+    """[ALERTS-SHORT-1] the kinds George is shown first, then the record-only ones; each kind's newest alerts with
+    their ids, and one line counting its older ones. Every kind that waits is named."""
+    kinds: dict = {}
+    for r in sorted(rs, key=lambda r: str(r.get("at") or ""), reverse=True):
+        kinds.setdefault(str(r.get("kind")), []).append(r)
+    out = []
+    for kind in sorted(kinds, key=lambda k: (record_only(k), k)):
+        for r in kinds[kind][:SHORT_PER_KIND]:
+            text = " ".join(str(r.get("text") or "").split())
+            out.append("🚨 %s %s — %s%s" % (r.get("id"), kind, text[:SHORT_TEXT], "…" if len(text) > SHORT_TEXT else ""))
+        older = kinds[kind][SHORT_PER_KIND:]
+        if older:
+            out.append("   … and %d older %s alert(s) since %s: `owner_alert.py pending --full`"
+                       % (len(older), kind, str(older[-1].get("at"))[:16]))
+    return out
+
+
 def ack(ids: list, by: str, orch_dir=None, all_: bool = False, now: Optional[datetime] = None) -> list[str]:
     d, out = alert_dir(orch_dir), []
     for r in pending(orch_dir):
@@ -229,6 +254,7 @@ def main(argv: Optional[list] = None, orch_dir=None, sleep: Callable = None, clo
     sub = ap.add_subparsers(dest="cmd")
     p1 = sub.add_parser("pending")
     p1.add_argument("--json", action="store_true")
+    p1.add_argument("--full", action="store_true", help="every alert, uncut")
     p2 = sub.add_parser("ack")
     p2.add_argument("ids", nargs="*")
     p2.add_argument("--all", action="store_true")
@@ -248,8 +274,9 @@ def main(argv: Optional[list] = None, orch_dir=None, sleep: Callable = None, clo
             print(json.dumps([{k: v for k, v in r.items() if not k.startswith("_")} for r in rs], indent=2,
                              ensure_ascii=False))
         else:
-            for r in rs:
-                print("🚨 %s %s — %s [%s]" % (r.get("id"), r.get("kind"), r.get("text"), r.get("toast")))
+            for line in (["🚨 %s %s — %s [%s]" % (r.get("id"), r.get("kind"), r.get("text"), r.get("toast")) for r in rs]
+                         if a.full or _off(SHORT_VAR) else short_lines(rs)):
+                print(line)
             print("%d owner alert(s) pending in %s" % (len(rs), alert_dir(orch_dir)))
         return EXIT_PENDING if rs else EXIT_OK
     if a.cmd == "ack":

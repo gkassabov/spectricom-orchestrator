@@ -1105,6 +1105,45 @@ def _toni_trailer(out_log: Path, exit_note: str):
         log.error(f"Toni log trailer not written ({out_log}): {e}")
 
 
+# [TONI-STOP-GATE-1] (Kanban 2244; Anthropic guides review U-2; George 2026-12-22 08:53 ET "agree with all 8",
+# D-S7CORE92-13): what executor/hooks/stop_gate.py asks before the executor's turn may end — the handback written in this
+# fire, a type check after the last TypeScript change, and the preflight only while the prompt asks for one
+# (ORCH-LEAN-GATE-1: by default it does not). The hook reads it from the fire's env; TONI_STOP_HOOK=off sets none, and
+# the hook then lets every turn end, as before.
+STOP_GATE_VAR = "TONI_STOP_GATE"                     # == executor/hooks/stop_gate.VAR (test-asserted)
+STOP_HOOK_VAR = "TONI_STOP_HOOK"
+
+
+def stop_gate_env(batch_file: Path, project: Path, preflight_asked: bool) -> Optional[str]:
+    """The TONI_STOP_GATE value for this fire, or None (said): off, a brief that names no handback, or not readable."""
+    if os.environ.get(STOP_HOOK_VAR, "").strip().lower() == "off":
+        log.info(f"🛡 stop gate: OFF ({STOP_HOOK_VAR}=off) — the executor's turn may end at any time")
+        return None
+    try:
+        if ".handback.md" not in batch_file.read_text(encoding="utf-8"):
+            log.info("🛡 stop gate: not set — the brief names no handback")
+            return None
+        project = Path(project)
+        d, stem = project / ACTIVE_REPO_CONFIG.get("briefs_subdir", "briefs"), batch_file.stem
+        paths = [d / f"{stem}.handback.md"]
+        if re.match(r"0+\d", stem):                       # the zero-less name route_handback_path accepts too
+            paths.append(d / f"{re.sub(r'^0+(?=\d)', '', stem)}.handback.md")
+        base = _git_read("git rev-parse HEAD", project)
+        if not base:
+            raise ValueError("the project's HEAD cannot be read")
+        gate = {"handback": [str(p) for p in paths], "since": time.time() - 1, "project": str(project), "base": base,
+                "typecheck": (project / "tsconfig.json").is_file(), "preflight": None}
+        if preflight_asked:
+            branch = _git_read("git rev-parse --abbrev-ref HEAD", project)
+            gate["preflight"] = str(_running_marker_dir() / PREFLIGHT_DIR / f"{_marker_repo_slug(branch)}.json")
+        log.info(f"🛡 stop gate: ON (handback{', type check' if gate['typecheck'] else ''}"
+                 f"{', preflight' if gate['preflight'] else ''} before the turn may end; {STOP_HOOK_VAR}=off stops it)")
+        return json.dumps(gate)
+    except Exception as e:
+        log.warning(f"🛡 stop gate: not set ({type(e).__name__}: {e}) — the turn may end at any time")
+        return None
+
+
 def fire_toni(batch_file: Path, project: Path=PROJECT_ROOT) -> tuple[int, str]:
     route_timeout_s = TONI_TIMEOUT  # TONI-BG-CEILING-1: read once — the wait bound and the ceiling cannot diverge
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1159,6 +1198,10 @@ def fire_toni(batch_file: Path, project: Path=PROJECT_ROOT) -> tuple[int, str]:
         except Exception as e:
             env.pop("TONI_DEP_CHANGES", None)
             log.warning(f"Dependency change not read ({type(e).__name__}): no install is allowed for this fire")
+        env.pop(STOP_GATE_VAR, None)                 # [TONI-STOP-GATE-1] an inherited value never survives
+        stop_gate = stop_gate_env(batch_file, project, "orchestrator.py preflight" in preflight_ask)
+        if stop_gate:
+            env[STOP_GATE_VAR] = stop_gate
     v = check_bg_ceiling_invariants("orchestrator.fire_toni", env, route_timeout_s)
     if v:
         log.error(f"⛔ Toni NOT fired — bg-wait ceiling: {v[0]}")

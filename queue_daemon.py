@@ -100,7 +100,7 @@ PAUSE_NOTICE_NAME = "queue-paused.json"
 # [ORCH-CONTROL-SCOPE-1] S7-CORE-18 L-46: a restarted daemon fired the first queued brief at once (95, out
 # of order). A start with work queued is a pause, until an operator resumes it or starts it --start-running.
 START_PAUSED_REASON = "start:queue-non-empty"
-USAGE = ("Usage: python3 queue_daemon.py [--start-running] | enqueue <file> | status [--json] | pause | "
+USAGE = ("Usage: python3 queue_daemon.py [--start-running] | enqueue <file> | status [--json | --full] | pause | "
          "resume [--reset-consecutive] [--reason <paused_reason>] | owner-resume --reason <paused_reason> --by George "
          "--words \"<his words>\" | config <key> <value> | check | check-logs "
          "| clear | kill [--reason \"<text>\"] | unkill --reason \"<text>\" | override <repo> <route branch> "
@@ -4894,6 +4894,34 @@ def _override_args(args: list) -> Optional[tuple]:
     return repo, branch, opts["--verdict"], opts["--by"], opts["--reason"]
 
 
+# [STATUS-SHORT-1] S7-CORE-93 Lane OE9 (Kanban 2245; Anthropic guides review U-3; George 2026-12-22 08:53 ET "agree with
+# all 8", D-S7CORE92-13): `status` printed 18,538 characters on 2026-12-22, 12,107 of them the last 25 ended routes with
+# every field. Plain `status` keeps line 1 and every key, and cuts only the long histories to their newest
+# STATUS_KEEP entries; `status --full` is the old output and `status --json` (scripts, tick_status.py) is unchanged.
+# STATUS_SHORT=off = --full.
+STATUS_SHORT_VAR = "STATUS_SHORT"
+STATUS_KEEP = 2
+STATUS_ROUTE_LISTS = ("completed", "failed", "stopped", "held")
+STATUS_ROUTE_KEYS = ("file", "exit_code", "outcome", "status", "reason", "started_at", "finished_at")
+
+
+def short_status(r: dict) -> dict:
+    """[STATUS-SHORT-1] `r` with its histories cut; every key stays and each cut list is counted in `cut`."""
+    out, cut = dict(r), {}
+    for k in STATUS_ROUTE_LISTS + ("clock_steps", "owner_resumes"):
+        v = r.get(k)
+        if not isinstance(v, list) or not v:
+            continue
+        keep = v[-STATUS_KEEP:]
+        if k in STATUS_ROUTE_LISTS:
+            keep = [{x: e[x] for x in STATUS_ROUTE_KEYS if x in e} if isinstance(e, dict) else e for e in keep]
+        if len(v) > len(keep):
+            cut[k] = len(v) - len(keep)
+        out[k] = keep
+    out["cut"] = {"older_entries": cut, "full": "queue_daemon.py status --full (or --json)"}
+    return out
+
+
 def main(argv: list) -> int:
     if not argv or argv == ["--start-running"]:
         d = QueueDaemon()
@@ -4986,7 +5014,7 @@ def main(argv: list) -> int:
         print(json.dumps(r, indent=2, ensure_ascii=False))
         if not r["ok"]:
             return 1                  # [ORCH-PREFIRE-DRYRUN-GATE-1] a refused enqueue is not a success
-    elif cmd == "status" and argv[1:] in ([], ["--json"]):
+    elif cmd == "status" and argv[1:] in ([], ["--json"], ["--full"]):
         # [QUEUE-PAUSE-OPAQUE] P-PAUSE: this process is not the daemon. Line 1 and every daemon field
         # below come from what the daemon persisted, never from this object's own "idle".
         # [ORCH-CONTROL-SCOPE-1] C6: `--json` prints the JSON alone, for a machine reader.
@@ -5019,7 +5047,7 @@ def main(argv: list) -> int:
         strand = stranded_record()                 # [LANE-STRANDED-LINE-1]
         lead = " | ".join(s for s in (safety_parked_line(safety_parked_files(parked)),   # [SAFETY-RED-PARK-1]
                                       stranded_line(strand), queue_dry_line(st)) if s)   # [QUEUE-DRY-LINE-1]
-        if not argv[1:]:
+        if argv[1:] != ["--json"]:
             print((f"{lead} | " if lead else "") + status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
                   + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
@@ -5044,6 +5072,8 @@ def main(argv: list) -> int:
         r["overload_runs"] = ovl_sum          # [GATE-OVERLOAD-STATUS-1] the last 24 h's OVERLOADED runs and re-runs
         r["queue_dry_min"] = queue_dry_minutes(st)   # [QUEUE-DRY-LINE-1] None when not dry (or no record)
         r["stranded"] = strand                # [LANE-STRANDED-LINE-1] the last scan's stranded routes ([] when none)
+        if not argv[1:] and os.environ.get(STATUS_SHORT_VAR, "").strip().lower() != "off":
+            r = short_status(r)                # [STATUS-SHORT-1]
         print(json.dumps(r, indent=2, default=str))
     elif cmd in ("pause", "resume"):
         opts = _control_args(cmd, argv[1:])
