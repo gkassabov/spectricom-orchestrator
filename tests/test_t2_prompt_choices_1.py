@@ -123,6 +123,7 @@ class TestC6Main:
         p = tmp_path / "p.md"
         p.write_text(prompt('Press "Sign the note".'))
         monkeypatch.setenv("T2_PROMPT_CHOICES", "off")
+        monkeypatch.setenv("T2_PROMPT_WALK", "off")          # TP1-G1: this test judges the older rules only
         assert t2.main([str(p), "--source", str(src.path), "--ref", src.ref, "--no-store"]) == 0
         assert "choices not judged (T2_PROMPT_CHOICES=off)" in capsys.readouterr().out
 

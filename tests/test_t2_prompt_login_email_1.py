@@ -147,6 +147,7 @@ class TestLE8Off:
     def test_le8_the_off_switch_is_said_and_skips_the_rule(self, src, tmp_path, capsys, monkeypatch):
         monkeypatch.setenv(t2.LOGIN_VAR, "off")
         monkeypatch.setenv(t2.CHOICES_VAR, "off")
+        monkeypatch.setenv("T2_PROMPT_WALK", "off")          # TP1-G1: this test judges the older rules only
         p = tmp_path / "p.md"
         p.write_text(prompt(sign="Sign in yourself with the saved sign-in.", login=""))
         assert t2.main([str(p), "--source", str(src.path), "--ref", src.ref],

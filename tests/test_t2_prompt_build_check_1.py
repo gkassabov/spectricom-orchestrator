@@ -195,7 +195,8 @@ class TestT5NotJudged:
                        store_factory=lambda *a: fake) == 2
         assert "not the dev project" in capsys.readouterr().out and fake.paths == []
 
-    def test_the_cli_passes_with_the_dev_project(self, src, tmp_path, capsys):
+    def test_the_cli_passes_with_the_dev_project(self, src, tmp_path, capsys, monkeypatch):
+        monkeypatch.setenv("T2_PROMPT_WALK", "off")          # TP1-G1: this test judges the older rules only
         p = tmp_path / "p.md"
         p.write_text(GOOD)
         assert t2.main([str(p), "--source", str(src.path), "--ref", src.ref, "--json"],

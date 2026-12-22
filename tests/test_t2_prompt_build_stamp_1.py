@@ -81,6 +81,7 @@ def test_bs6_not_judged(src):
 
 def test_bs7_main(src, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("T2_PROMPT_CHOICES", "off")
+    monkeypatch.setenv("T2_PROMPT_WALK", "off")          # TP1-G1: this test judges the older rules only
     monkeypatch.delenv("T2_PROMPT_STAMP", raising=False)
     first = src.ref
     (src.path / "src/Other.tsx").write_text("x\n")

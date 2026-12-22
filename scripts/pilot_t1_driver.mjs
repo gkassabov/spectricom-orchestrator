@@ -17,6 +17,7 @@ const browser = await chromium.launch({ headless: true });
 let ctx;
 let page;
 const consoleErrors = [];
+const blocked = [];   // [T2-WALK-1] writes naming another patient, stopped
 
 async function fresh() {
   if (ctx) await ctx.close();
@@ -154,6 +155,110 @@ async function run(c) {
       });
       return { n: all.length, items };
     }, { sel: c.sel, max: c.max ?? 20 });
+    // [T2-WALK-1] from here on, a write (anything but GET) that names a patient other than c.id is stopped in the browser;
+    // `blocked` answers what was stopped. Reads that go by POST (a GraphQL query, a batch of GETs) pass.
+    case 'onlypatient': {
+      const want = String(c.id).toLowerCase();
+      await ctx.route('**/*', async (route) => {
+        const q = route.request();
+        if (['GET', 'HEAD', 'OPTIONS'].includes(q.method())) return route.fallback();
+        const said = decodeURIComponent(q.url()) + ' ' + (q.postData() || '');
+        const other = (said.match(/Patient\/[0-9a-f]{8}-[0-9a-f-]{27}/gi) || []).find((p) => p.slice(8).toLowerCase() !== want);
+        let read = /\$graphql|\/_search$/.test(q.url());
+        try { const b = JSON.parse(q.postData() || '{}'); read = read || (b.resourceType === 'Bundle' && (b.entry || []).every((e) => (e.request || {}).method === 'GET')); } catch { /* not JSON: a write */ }
+        if (!other || read) return route.fallback();
+        blocked.push(q.method() + ' ' + new URL(q.url()).pathname.slice(0, 80) + ' names ' + other);
+        return route.abort();
+      });
+      return { ok: true };
+    }
+    case 'blocked': return { b: blocked.slice() };
+    // [T2-WALK-1] find a control by the words a tester prompt uses, as a person reads the screen: c.kind press | type |
+    // choose, c.names (any one), c.near (the row / card holding that text), c.sel (only those elements), c.look (find, do
+    // nothing). Answers what it found, or what the screen offers instead. Only visible controls count.
+    case 'control': {
+      const r = await page.evaluate(({ kind, names, near, sel, nth }) => {
+        const norm = (x) => String(x || '').replace(/[’]/g, "'").replace(/[→▸▾›»⌄⌃]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase().replace(/^[ .,:;*…]+|[ .,:;*…]+$/g, '');
+        const vis = (e) => { const b = e.getBoundingClientRect(); const c = getComputedStyle(e); return b.width > 0 && b.height > 0 && c.visibility !== 'hidden' && c.display !== 'none'; };
+        const own = (e) => Array.from(e.childNodes).filter((n) => n.nodeType === 3).map((n) => n.textContent).join(' ').trim();
+        const labelled = (e) => (e.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map((i) => (document.getElementById(i) || {}).textContent).join(' ');
+        const isBox = (e) => e.matches('textarea, select, [contenteditable=true], [role=textbox], [role=combobox], input:not([type=checkbox]):not([type=radio]):not([type=button]):not([type=submit]):not([type=hidden]):not([type=file])');
+        // the words above or before a box that no attribute names: the nearest visible text in the smallest ancestor holding any
+        const heading = (e) => {
+          for (let a = e.parentElement, i = 0; a && i < 7; a = a.parentElement, i += 1) {
+            const texts = Array.from(a.querySelectorAll('*')).filter((x) => !x.contains(e) && !e.contains(x) && own(x) && vis(x)
+              && !x.closest('button, [contenteditable=true], textarea, option') && (x.compareDocumentPosition(e) & Node.DOCUMENT_POSITION_FOLLOWING));
+            if (texts.length) return own(texts[texts.length - 1]);
+          }
+          return '';
+        };
+        const called = (e) => {
+          const l = e.labels ? Array.from(e.labels).map((x) => x.textContent) : [];
+          const base = [e.getAttribute('aria-label'), labelled(e), ...l];
+          if (isBox(e)) return [...base, e.getAttribute('placeholder'), heading(e)].filter(Boolean);
+          return [...base, e.textContent, e.getAttribute('title'), e.value && e.matches('input[type=button], input[type=submit]') ? e.value : ''].filter(Boolean);
+        };
+        const role = (e) => e.getAttribute('role') || (e.matches('[contenteditable=true]') ? 'textbox' : e.matches('a') ? 'link' : e.matches('input') ? (e.type || 'textbox') : e.tagName.toLowerCase());
+        const pieces = (n) => norm(n).split(/\s*(?:…|\.\.\.)\s*/).filter(Boolean);
+        const inOrder = (t, ps) => { let at = 0; for (const p of ps) { const i = t.indexOf(p, at); if (i < 0) return false; at = i + p.length; } return true; };
+        // 3 the same words · 2 starts with them · 1 holds them (a press of two words or more, or a … in the name) · 0 no
+        const score = (t0, n0) => {
+          const t = norm(t0), n = norm(n0), ps = pieces(n0);
+          if (!t || !n) return 0;
+          if (t === n) return 3;
+          if (ps.length > 1 || /…|\.\.\./.test(n0)) return inOrder(t, ps) ? 1 : 0;
+          const edge = (i) => !/[a-z0-9]/.test(t[i] || ' ');
+          // a box, or a one-word button: only a count, a bracket or a mark may follow (“Continue” is not “Continue all”)
+          if (t.startsWith(n) && edge(n.length)) return isBox0 || !n.includes(' ') ? (/^\s*[(*·—:\-\d]/.test(t.slice(n.length)) ? 2 : 0) : 2;
+          if (!isBox0 && !n.includes(' ') && t.startsWith(n) && /^\d+\+?$/.test(t.slice(n.length))) return 2;   // “Problems3”
+          if (!isBox0 && n.includes(' ') && t.includes(n)) return 1;
+          return 0;
+        };
+        const isBox0 = kind === 'type';
+        const PRESS = 'button, a[href], summary, label, input[type=button], input[type=submit], input[type=checkbox], input[type=radio], [role=button], [role=tab], [role=link], [role=menuitem], [role=option], [role=switch], [role=checkbox], [role=radio]';
+        const all = (q) => Array.from(document.querySelectorAll(q)).filter(vis);
+        let pool; let found = [];
+        document.querySelectorAll('[data-walk]').forEach((e) => e.removeAttribute('data-walk'));
+        if (sel) {
+          pool = all(sel);
+          found = pool.map((e) => ({ e, s: names.length ? Math.max(...names.flatMap((n) => (isBox(e) ? called(e) : [e.textContent, ...called(e)]).map((t) => score(t, n)))) : 3 })).filter((x) => x.s);
+        } else if (kind === 'type') {
+          pool = Array.from(document.querySelectorAll('textarea, select, input, [contenteditable=true], [role=textbox], [role=combobox]')).filter((e) => isBox(e) && vis(e));
+          found = pool.map((e) => ({ e, s: Math.max(...names.flatMap((n) => called(e).map((t) => score(t, n)))) })).filter((x) => x.s > 0);
+        } else {
+          pool = all(PRESS);
+          found = pool.map((e) => ({ e, s: Math.max(0, ...names.flatMap((n) => called(e).map((t) => score(t, n)))) })).filter((x) => x.s > 0);
+          if (kind === 'choose') {
+            const opts = all('select').filter((e) => Array.from(e.options).some((o) => names.some((n) => norm(o.textContent) === norm(n))));
+            found = [...opts.map((e) => ({ e, s: 3 })), ...found];
+            pool = [...all('select'), ...pool];
+          }
+        }
+        // a card or row: the control whose nearest ancestor holding `near` is the closest
+        if (near) {
+          const want = norm(near);
+          found = found.map((x) => { let d = 0; let a = x.e; if (called(a).some((t) => norm(t).includes(want))) return { ...x, d: 0 }; while (a && !norm(a.textContent).includes(want)) { a = a.parentElement; d += 1; } return { ...x, d: a && a !== document.body && a !== document.documentElement ? d : 99 }; }).filter((x) => x.d < 12);
+        }
+        found.sort((x, y) => (x.d || 0) - (y.d || 0) || y.s - x.s);
+        const inMain = pool.filter((e) => e.closest('main, [role=dialog]'));
+        const seen = Array.from(new Set((inMain.length ? inMain : pool).map((e) => (e.matches('select') && kind === 'choose' ? Array.from(e.options).map((o) => o.textContent).join(' / ') : called(e)[0] || '')).map((t) => String(t).replace(/\s+/g, ' ').trim().slice(0, 60)).filter(Boolean))).slice(0, 40);
+        const hit = found[nth || 0];
+        if (!hit) return { found: false, n: found.length, seen };
+        hit.e.setAttribute('data-walk', '1');
+        const nm = called(hit.e).find((t) => names.some((n) => score(t, n))) || called(hit.e)[0] || hit.e.textContent;
+        return { found: true, n: found.length, control: role(hit.e), on_screen: String(nm || '').replace(/\s+/g, ' ').trim().slice(0, 90), disabled: !!hit.e.disabled || hit.e.getAttribute('aria-disabled') === 'true', select: hit.e.matches('select'), box: isBox(hit.e), tick: hit.e.matches('input[type=checkbox], input[type=radio]') };
+      }, { kind: c.kind, names: c.names || [], near: c.near || '', sel: c.sel || '', nth: c.nth ?? 0 });
+      r.url = page.url();
+      if (!r.found || c.look) return r;
+      if (r.disabled) return { ...r, error: 'it is greyed out' };
+      const loc = page.locator('[data-walk="1"]').first();
+      if (c.kind === 'type' && !r.select) await loc.fill(String(c.value ?? ''), { timeout: t });
+      else if (r.select) await loc.selectOption({ label: String(c.value ?? c.names[0]) }, { timeout: t });
+      else if (r.tick) await loc.check({ timeout: t });
+      else await loc.click({ timeout: t });
+      await page.waitForTimeout(c.ms ?? 1500);
+      return { ...r, done: true, after: page.url() };
+    }
     case 'errors': return { e: consoleErrors.splice(0) };
     default: return { error: 'unknown op ' + c.op };
   }
