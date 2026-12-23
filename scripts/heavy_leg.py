@@ -53,10 +53,17 @@ Three lessons, turned into code checks (SD-6):
     at or above the admission floor (6 GiB), and 2 below. An explicit `--gate-workers N` is read as before. Delete
     the two keys to go back to 4 / 2; gate_workers 2 undoes both.
 
+  * THE LINE (HEAVY-LEG-WAIT-OFF-LOCK-1, HEAVY-LEG-SAFETY-FIRST-1, HEAVY-LEG-WAITERS-CLEAR-1, HEAVY-LEG-LINE-SAID-1;
+    S7-CORE-95 Lane OC 2026-12-23, L-931): see `wait_in_line`. A leg of a SAFETY brief goes first whatever is queued; the
+    others in the order they came (queue empty: rank, as above). A leg that waits for a gate stays in line without holding
+    heavy.lock; the gate is read once more under the lock before the leg starts. `heavy_leg.py line` says who holds the
+    slot, since when, and who is next. HEAVY_LEG_LINE=off is the old wait.
+
 Usage:
+  heavy_leg.py line [--lock PATH]               (one line: who holds the slot, since when, who is next)
   heavy_leg.py run --state S [--lock PATH | --lock-held PATH] [--lock-wait SEC] [--files-from LIST] [--whole-suite]
                    [--gate-call route-gate|full-gate|nightly|on-demand-full-gate] [--granted-files LIST]
-                   [--priority refill|normal|parked] [--expect-min N] [--queue-dir DIR]
+                   [--priority safety|refill|normal|parked] [--expect-min N] [--queue-dir DIR]
                    [--gate-workers N] [--config FILE] [--queue-state FILE] [--log FILE] -- CMD [ARG …]
                    ({files} in CMD = the list)
   heavy_leg.py stop --state S
@@ -123,7 +130,7 @@ U1_WHERE = ('George 2026-12-10 15:12 ET, AUTHORING-RULES TIGHTENED: no hand-buil
 U1_LEAN = ("tsc (+ tsc -p server) + the change's own new tests (RED at base, GREEN after) + eslint on changed files "
            "(+ no-clinical-literals / the scan files the change adds an entry to)")
 QUEUE_DIR = ORCH_DIR / "queue"
-PRIORITIES = ("refill", "normal", "parked")            # rank order: a lower index takes heavy.lock first (rule (o))
+PRIORITIES = ("safety", "refill", "normal", "parked")  # rank order: a lower index takes heavy.lock first (rule (o))
 POLL_S = 0.5
 ET = ZoneInfo("America/New_York")
 NIGHTLY_WINDOW = ((2, 30), (3, 15))                     # ET, the 02:30 nightly full gate's window (rule (n); SB rule #14)
@@ -546,22 +553,21 @@ def _ancestors(pid: int) -> list[int]:
     return seen
 
 
-def lock_held_by_ancestor(lock: Path, proc_locks: Path = Path("/proc/locks"), pid: int = 0) -> bool:
-    """True when an flock on `lock` is held by this process or one of its ancestors (`flock LOCK bash -c …`)."""
+def lock_holders(lock: Path, proc_locks: Path = Path("/proc/locks")) -> list[int]:
+    """The pids an flock on `lock` is recorded for (waiters left out); [] when it is free or cannot be read."""
     try:
         s = os.stat(lock)
         table = proc_locks.read_text()
     except OSError:
-        return False
+        return []
     key = "%02x:%02x:%d" % (os.major(s.st_dev), os.minor(s.st_dev), s.st_ino)
-    mine = set(_ancestors(pid or os.getpid()))
-    for line in table.splitlines():
-        f = line.split()
-        if "->" in f:                                   # a waiter, not a holder
-            continue
-        if len(f) >= 6 and f[1] == "FLOCK" and f[5] == key and f[4].isdigit() and int(f[4]) in mine:
-            return True
-    return False
+    rows = [line.split() for line in table.splitlines() if "->" not in line.split()]        # `->`: a waiter
+    return [int(f[4]) for f in rows if len(f) >= 6 and f[1] == "FLOCK" and f[5] == key and f[4].isdigit()]
+
+
+def lock_held_by_ancestor(lock: Path, proc_locks: Path = Path("/proc/locks"), pid: int = 0) -> bool:
+    """True when an flock on `lock` is held by this process or one of its ancestors (`flock LOCK bash -c …`)."""
+    return bool(set(lock_holders(lock, proc_locks)) & set(_ancestors(pid or os.getpid())))
 
 
 def take_lock(lock: Path, wait_s: float, wanted=None, wake_s: float = POLL_S):
@@ -625,7 +631,9 @@ def waiters_dir(lock: Path) -> Path:
 
 
 def read_waiters(lock: Path) -> list[dict]:
-    """The live waiters for `lock` (a dead pid's file is dropped and removed)."""
+    """The live waiters for `lock` (a dead pid's file is dropped and removed). [HEAVY-LEG-WAITERS-CLEAR-1] A leg in the line
+    touches its file while it waits: one silent for SILENT_S holds nobody back (stopped, or its pid is another process now),
+    one silent for GONE_S is removed; a leg that wakes writes it again."""
     out = []
     d = waiters_dir(lock)
     for f in sorted(d.glob("*.json")) if d.is_dir() else []:
@@ -640,6 +648,15 @@ def read_waiters(lock: Path) -> list[dict]:
             except OSError:
                 pass
             continue
+        if w.get("line"):
+            try:
+                silent = time.time() - f.stat().st_mtime
+                if silent > GONE_S:
+                    f.unlink()
+            except OSError:
+                continue
+            if silent > SILENT_S:
+                continue
         out.append(w)
     return out
 
@@ -688,6 +705,187 @@ def take_lock_ranked(lock: Path, wait_s: float, me: dict, queue_dir: Path, poll_
             mine.unlink()
         except OSError:
             pass
+
+
+# ── the line (S7-CORE-95 Lane OC 2026-12-23; L-931) ──────────────────────────────────────────────────────────────────
+# Measured 2026-12-23: safety repair DA2 waited from 10:57 as a refill leg. (1) With work queued the rank above is not read:
+# each leg blocks on heavy.lock. (2) That was not even first come, first served: the orphan check wakes each wait every 0.5 s,
+# the kernel puts a woken waiter at the end of its list, so the next holder was chance (11:55: a leg in line since 11:33 got
+# it, DA2 did not). (3) From 11:48 to 11:55 the holder ran nothing: it had the lock and waited for a route's gate. (4) 16 of
+# 22 waiter files were of dead legs, since they are cleared only while the queue is empty.
+LINE_ENV = "HEAVY_LEG_LINE"                     # =off ⇒ take_lock_ranked and the gate wait under the lock, as before
+BEAT_S, SILENT_S, GONE_S = 10, 60, 600
+GATE_WAKE_S = 5                                 # how often a leg that waits for a gate wakes (orphan check, its file)
+SAFETY_BRIEF = re.compile(r"0{7}(?!0)")         # queue_daemon.SAFETY_TIER, restated (test-asserted): exactly 7 leading zeros
+HEAVY_LOCK_DEFAULT = Path.home() / "_eos" / "s7core59" / "heavy.lock"
+
+
+def lane_brief(st_path: Path) -> str:
+    """The brief of the lane a leg's state file is in: `brief` of the nearest route.json up to three folders above; else ''."""
+    for d in list(Path(st_path).absolute().parents)[:3]:
+        try:
+            spec = json.loads((d / "route.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        return str(spec.get("brief") or "") if isinstance(spec, dict) else ""
+    return ""
+
+
+def line_priority(asked: str, st_path: Path) -> str:
+    """[HEAVY-LEG-SAFETY-FIRST-1] `safety` for a leg of a SAFETY brief's lane, whatever it asked; a parked leg stays parked."""
+    return "safety" if asked != "parked" and SAFETY_BRIEF.match(lane_brief(st_path)) else asked
+
+
+def line_key(w: dict, empty: bool) -> tuple:
+    """The order of the line: safety by arrival; then, queue empty, `rank`; else by arrival."""
+    came = (float(w.get("since", 0)), int(w.get("pid", 0)))
+    if w.get("priority") == "safety":
+        return (0,) + came
+    return (1,) + (rank(w) if empty else came)
+
+
+def ahead(me: dict, waiters: list[dict], empty: bool, gate_on: bool = False) -> list[dict]:
+    """The waiters before `me`. With work queued a waiter with no `line` mark (a leg of the older code) blocks in the kernel
+    and is not counted. While a gate runs, a gate's own run (--gate-call) waits for no lane leg: those may not start."""
+    return sorted((w for w in waiters if int(w.get("pid", -1)) != int(me["pid"]) and (empty or w.get("line"))
+                   and not (gate_on and me.get("gate_call") and not w.get("gate_call"))
+                   and line_key(w, empty) < line_key(me, empty)), key=lambda w: line_key(w, empty))
+
+
+def _put_waiter(path: Path, me: dict) -> None:
+    tmp = path.with_suffix(".tmp")                      # whole or not there: a half-written file would let others pass
+    tmp.write_text(json.dumps(me), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def wait_in_line(a, lock: Path, me: dict, st_path: Path, st: dict, wanted=None):
+    """(the fd that holds heavy.lock, None), or (None, exit code): nothing run, the reason said. The leg's waiter file stands
+    for the whole wait. [HEAVY-LEG-WAIT-OFF-LOCK-1] While a gate runs a lane leg keeps its place and does not touch the lock;
+    when it takes the lock it reads the gate once more, and gives the lock back when one has begun. So a leg starts under the
+    same check as before: gate read under the lock, last thing before the start. Two clocks: --lock-wait for the time with no
+    gate, heavy_leg.gate_phase_wait_s for the time in gates."""
+    lane, queue_dir = not a.gate_call, Path(a.queue_dir)
+    pol, gate_max, why = gate_phase_policy(a.config)
+    d = waiters_dir(lock)
+    d.mkdir(parents=True, exist_ok=True)
+    mine = d / ("%d.json" % me["pid"])
+    me = dict(me, line=1, **({"gate_call": a.gate_call} if a.gate_call else {}))
+    _put_waiter(mine, me)
+    used = {True: 0.0, False: 0.0}                      # seconds waited: in gates / not
+    gate_on, detail, look_at, beat_at, said = False, "", 0.0, time.monotonic() + BEAT_S, False
+    last = time.monotonic()
+    try:
+        while True:
+            if wanted is not None and not wanted():
+                raise LegOrphaned()
+            t = time.monotonic()
+            used[gate_on and lane] += t - last
+            last = t
+            if t >= beat_at:
+                beat_at = t + BEAT_S
+                try:
+                    os.utime(mine)
+                except OSError:
+                    _put_waiter(mine, me)
+            if t >= look_at:
+                look_at = t + a.gate_poll
+                phase, det = daemon_phase(Path(a.queue_state))
+                if lane and phase == "gate" and pol == "refuse":
+                    st["state"] = "refused"
+                    say(st_path, st, "REFUSED — GATE PHASE: the daemon is in a gate (%s); a lane leg never runs beside a route "
+                                     "or full gate (GATE-PHASE-MACHINE-CLEAR-1; %s); nothing run" % (det, why))
+                    return None, EXIT_GATE_PHASE
+                if lane and phase == "gate" and not gate_on:
+                    st["state"] = "waiting-gate"
+                    say(st_path, st, "waiting — GATE PHASE: the daemon is in a gate (%s); a lane leg never runs beside a route "
+                                     "or full gate (GATE-PHASE-MACHINE-CLEAR-1; %s); polling every %gs, in line, heavy.lock left "
+                                     "free" % (det, why, a.gate_poll))
+                elif lane and phase != "gate" and gate_on:
+                    st["state"] = "waiting-lock"
+                    say(st_path, st, "gate phase over after %ds (now %s: %s)" % (used[True], phase, det))
+                gate_on, detail = phase == "gate", det
+            if gate_on and lane:
+                if used[True] >= gate_max:
+                    st["state"] = "refused"
+                    say(st_path, st, "REFUSED — GATE PHASE: still in a gate after %ds (%s); nothing run" % (gate_max, detail))
+                    return None, EXIT_GATE_PHASE
+                time.sleep(min(a.gate_poll, GATE_WAKE_S))
+                continue
+            before = ahead(me, read_waiters(lock), queue_empty(queue_dir), gate_on)
+            if not before:
+                fd = take_lock(lock, 0)
+                if fd is not None:
+                    if not lane or daemon_phase(Path(a.queue_state))[0] != "gate":
+                        return fd, None
+                    os.close(fd)                        # a gate began since the last look: back in line, the lock free
+                    look_at = 0.0
+                    continue
+            if used[False] >= a.lock_wait:
+                st["state"] = "refused"
+                say(st_path, st, "REFUSED — %s not taken within %ds; nothing run" % (lock, a.lock_wait))
+                return None, EXIT_LOCK
+            if not said:
+                said = True
+                say(st_path, st, "in line, %d before this leg — %s" % (len(before), slot_line(lock, Path(a.queue_state), queue_dir)))
+            time.sleep(min(a.poll, max(a.lock_wait - used[False], 0.01)))
+    finally:
+        try:
+            mine.unlink()
+        except OSError:
+            pass
+
+
+def _clock(epoch) -> str:
+    at = datetime.fromtimestamp(float(epoch)).astimezone(ET)
+    return at.strftime("%H:%M" if at.date() == datetime.now(ET).date() else "%m-%d %H:%M") + " ET"
+
+
+def leg_name(state) -> str:
+    """`DA2 all` for …/lane-DA2/all.state, `OD1 pins` for …/lane-OD1/legs/pins.state."""
+    p = Path(str(state))
+    lane = next((x.name[5:] for x in p.parents if x.name.startswith("lane-")), p.parent.name)
+    return ("%s %s" % (lane, p.stem)).strip()
+
+
+def _holder_said(pid: int) -> str:
+    """One holder of the slot in words, from its own command line and the state file that names."""
+    try:
+        argv = Path("/proc/%d/cmdline" % pid).read_text(errors="replace").split("\0")
+    except OSError:
+        return "pid %d's leg (its runner has ended)" % pid
+    if "--state" not in argv[:-1]:
+        return "pid %d (%s)" % (pid, " ".join(argv).strip()[:60])
+    state = argv[argv.index("--state") + 1]
+    try:
+        st = json.loads((Path(os.readlink("/proc/%d/cwd" % pid)) / state).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        st = {}
+    words = {"running": "running", "waiting-gate": "only waiting for a gate"}.get(st.get("state"), str(st.get("state") or "?"))
+    if st.get("priority") == "safety":
+        words += ", safety"
+    return "%s since %s (%s)" % (leg_name(state), _clock(st["lock_since"]) if st.get("lock_since") else "a time not recorded", words)
+
+
+def slot_line(lock: Path, queue_state: Path, queue_dir: Path) -> str:
+    """[HEAVY-LEG-LINE-SAID-1] Who holds the one test slot, since when, and who is next. One line; dead waiters' files are
+    cleared by the read."""
+    empty = queue_empty(queue_dir)
+    line = sorted(read_waiters(lock), key=lambda w: line_key(w, empty))
+    holders = lock_holders(lock)
+    out = "test slot: %s" % (" and ".join(_holder_said(p) for p in holders) if holders else "free")
+    if line:
+        n = line[0]
+        out += " · next: %s (%s, in line since %s) · %d in line" % (
+            leg_name(n.get("state") or "?"), n.get("priority", "normal"), _clock(n.get("since", 0)), len(line))
+    else:
+        out += " · nobody in line"
+    phase, detail = daemon_phase(queue_state)
+    return out + (" · no leg starts before the gate ends (%s)" % detail if phase == "gate" else "")
+
+
+def cmd_line(a) -> int:
+    print(slot_line(Path(a.lock or os.environ.get("HEAVY_LOCK") or HEAVY_LOCK_DEFAULT), Path(a.queue_state), Path(a.queue_dir)))
+    return 0
 
 
 # ── the nightly hold (Kanban 1018, rule (n)) ─────────────────────────────────────────────────────────────────────────
@@ -899,7 +1097,7 @@ def cmd_run(a) -> int:
             say(st_path, st, "REFUSED — PARKED LEG HELD: %s; a leg for parked or held work (a HOLD-* brief, a parked or "
                              "go-pending row) waits for the nightly's report (rule (n)); nothing run" % why)
             return EXIT_NIGHTLY
-    lock_fd = None
+    lock_fd, in_line = None, "".join(os.environ.get(LINE_ENV, "").split()).lower() != "off"
     if a.lock_held:
         if not lock_held_by_ancestor(Path(a.lock_held)):
             say(st_path, st, "REFUSED — --lock-held %s: no flock on it is held by this process or an ancestor; "
@@ -913,16 +1111,21 @@ def cmd_run(a) -> int:
             print("heavy_leg: name heavy.lock: --lock PATH, --lock-held PATH or $HEAVY_LOCK", file=sys.stderr)
             return EXIT_USAGE
         st["state"] = "waiting-lock"
-        st["priority"] = a.priority
+        st["priority"] = line_priority(a.priority, st_path) if in_line else a.priority
         say(st_path, st, "waiting for %s (up to %ds; priority %s%s)" % (
-            lock, a.lock_wait, a.priority, ", ~%g min" % a.expect_min if a.expect_min is not None else ""))
-        me = {"pid": os.getpid(), "priority": a.priority, "expect_min": a.expect_min, "since": time.time(),
-              "state": str(st_path)}
+            lock, a.lock_wait, st["priority"], ", ~%g min" % a.expect_min if a.expect_min is not None else ""))
+        me = {"pid": os.getpid(), "priority": st["priority"], "expect_min": a.expect_min, "since": time.time(),
+              "state": str(Path(st_path).absolute())}
         parent = os.getppid()
         off = "".join(os.environ.get(ORPHAN_ENV, "").split()).lower() == "off"
+        wanted = None if off else (lambda: os.getppid() == parent)
         try:
-            lock_fd = take_lock_ranked(Path(lock), a.lock_wait, me, Path(a.queue_dir), a.poll,
-                                       None if off else (lambda: os.getppid() == parent))
+            if in_line:
+                lock_fd, refused = wait_in_line(a, Path(lock), me, st_path, st, wanted)
+                if refused is not None:
+                    return refused
+            else:
+                lock_fd = take_lock_ranked(Path(lock), a.lock_wait, me, Path(a.queue_dir), a.poll, wanted)
         except LegOrphaned:
             st["state"] = "refused"
             say(st_path, st, "REFUSED — %s: the shell that started this leg (pid %d) is gone while it waited for %s "
@@ -933,11 +1136,12 @@ def cmd_run(a) -> int:
             st["state"] = "refused"
             say(st_path, st, "REFUSED — %s not taken within %ds; nothing run" % (lock, a.lock_wait))
             return EXIT_LOCK
-        st["lock"] = "%s (taken)" % lock
+        st["lock"], st["lock_since"] = "%s (taken)" % lock, time.time()
     try:
-        held = gate_phase_hold(a, st_path, st)          # [GATE-PHASE-MACHINE-CLEAR-1]
-        if held is not None:
-            return held
+        if lock_fd is None or not in_line:              # wait_in_line has read the gate under the lock
+            held = gate_phase_hold(a, st_path, st)      # [GATE-PHASE-MACHINE-CLEAR-1]
+            if held is not None:
+                return held
         phase, detail = daemon_phase(Path(a.queue_state))
         st["phase_at_start"] = "%s: %s" % (phase, detail)
         if phase != "idle":
@@ -1059,11 +1263,16 @@ def main(argv=None) -> int:
     s.add_argument("--state", required=True)
     q = sp.add_parser("gate")
     q.add_argument("--queue-state", default=str(QUEUE_STATE))
+    w = sp.add_parser("line")                          # [HEAVY-LEG-LINE-SAID-1]
+    w.add_argument("--lock")
+    w.add_argument("--queue-state", default=str(QUEUE_STATE))
+    w.add_argument("--queue-dir", default=str(QUEUE_DIR))
     n = sp.add_parser("nightly-done")                  # [NIGHTLY-WINDOW-LIVE-1] exit 0 ⇒ today's nightly finished
     n.add_argument("--queue-state", default=str(QUEUE_STATE))
     n.add_argument("--at", default=None, help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
-    return {"run": cmd_run, "stop": cmd_stop, "gate": cmd_gate, "nightly-done": cmd_nightly_done}[a.verb](a)
+    return {"run": cmd_run, "stop": cmd_stop, "gate": cmd_gate, "line": cmd_line,
+            "nightly-done": cmd_nightly_done}[a.verb](a)
 
 
 if __name__ == "__main__":

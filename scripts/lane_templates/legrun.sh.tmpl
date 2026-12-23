@@ -2,7 +2,8 @@
 # @@LANE_NAME@@ (lane_bootstrap.py): one lean E1 leg through heavy_leg.py under heavy.lock, after the STOP / full-gate /
 # pre-merge-gate / nightly / load checks (the lanes' hleg.sh / legrun.sh, made once).
 # Usage: legrun.sh <outdir> <name> <dir> <cmd...>   writes <outdir>/<name>.log, .rc and a line in <outdir>/summary.txt
-# SMALL=1 skips the pre-merge-gate wait (a short python leg).
+# A route's pre-merge gate is waited out by heavy_leg.py itself, in line and without holding heavy.lock (HEAVY-LEG-WAIT-OFF-LOCK-1);
+# a loop here kept a leg out of the line meanwhile. SMALL=1 is read no more.
 # [LEG-ENV-SIGNAL-1] a red under an environment signal runs only the named file once more; a pass there is marked FLAKY
 # (scripts/leg_env.py says when; never a `red…` leg; LEG_ENV_SIGNAL=off leaves every red as it is).
 # [LEG-REUSE-1] what already passed on this very tree is not run again (scripts/leg_reuse.py; LEG_REUSE=off runs all).
@@ -19,7 +20,6 @@ while :; do
   pgrep -f "^python3[^ ]* [^ ]*orchestrator.py full-gate" >/dev/null && FG=1
   python3 @@ORCH_DIR@@/queue_daemon.py status --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get('full_gate_running') else 1)" && FG=1
   if [ $FG = 1 ]; then echo "   full gate running, wait 120 s $(date +%T)" >> "$O/summary.txt"; sleep 120; continue; fi
-  if [ "${SMALL:-0}" != 1 ] && $H gate 2>/dev/null | grep -q "pre-merge gate"; then echo "   a route is in its pre-merge gate, wait 60 s $(date +%T)" >> "$O/summary.txt"; sleep 60; continue; fi
   HM=$(date +%H%M)
   if [ "$HM" -ge 0225 ] && [ "$HM" -lt 0430 ] && ! $H nightly-done >/dev/null 2>&1; then echo "   nightly window, wait $(date +%T)" >> "$O/summary.txt"; sleep 300; continue; fi
   L=$(cut -d' ' -f1 /proc/loadavg)
