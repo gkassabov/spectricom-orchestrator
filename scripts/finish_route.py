@@ -154,6 +154,11 @@ and the callset are written into the brief as tests for the gate: one RULE #8 li
 `## GATE TESTS` section, which the route gate adds to what it runs (orchestrator.py GATE-NAMED-TESTS-1). Nothing says
 "ran" for a test that did not. Source guards that cannot be listed or are switched off are a red. --no-legs after a
 short dry needs the short path again: the full set was never run. FINISH_SHORT_PATH=off: the full set, said.
+
+[FINISH-OVERLAP-FIRST-1] S7-CORE-94 Lane ORC (L-926): before the mint, scripts/patch_overlap.py names each other lane that is
+testing a file this patch changes. One with more test minutes goes first: BLOCKED(environment), exit 3, nothing minted; a dry
+run says it. A safety or privacy route does not wait for a normal one. The spec's `overlap_ok` (a reason) goes on, said.
+OVERLAP_FIRST=off: not asked. A lane that cannot be read is said and holds nothing.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -568,6 +573,7 @@ def load_spec(path: Path) -> dict:
     spec["stage_log"] = os.path.expanduser(spec.get("stage_log") or os.path.join(session, STAGES_NAME))
     spec["session_log"] = os.path.expanduser(spec.get("session_log") or os.path.join(session, "session-log.md"))
     spec.setdefault("max_wait_s", 1800)
+    spec["spec_path"] = str(path)                                             # [FINISH-OVERLAP-FIRST-1]
     return spec
 
 
@@ -1062,6 +1068,27 @@ class Finisher:
         self.kanban_precheck("0 preview")                             # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
         self.previewed = True
+
+    def overlap_check(self) -> None:                     # [FINISH-OVERLAP-FIRST-1] L-926
+        """A lane with more test minutes behind it that changes one of this patch's files goes first: BLOCKED, nothing
+        minted (scripts/patch_overlap.py). A dry run says it and goes on."""
+        try:
+            if str(HERE) not in sys.path:
+                sys.path.insert(0, str(HERE))
+            import patch_overlap  # noqa: E402
+            say, wait = patch_overlap.verdict(self.s["spec_path"], self.s["orch_dir"])
+        except Exception as e:  # noqa: BLE001 — said, holds nothing
+            self.say("· shared files with other lanes not looked at (%s: %s)" % (type(e).__name__, e))
+            return
+        for line in say:
+            self.say("· shared files: %s (FINISH-OVERLAP-FIRST-1)" % line)
+        if not wait:
+            return
+        if self.dry:
+            self.say("· shared files: a full run would wait — %s (FINISH-OVERLAP-FIRST-1)" % wait)
+            return
+        raise Blocked("5 mint", "another lane goes first, nothing minted: %s — run again when it is merged, or say why not "
+                      "in the spec's `overlap_ok` (FINISH-OVERLAP-FIRST-1)" % wait)
 
     # -- [FINISH-SHORT-PATH-1] -------------------------------------------------------------------------------------
     @staticmethod
@@ -1694,6 +1721,7 @@ class Finisher:
                     return 0
             self.step_legs()
             self.step_autofill()
+            self.overlap_check()                                    # [FINISH-OVERLAP-FIRST-1]
             if self.dry:
                 self.step_pin()
                 self.step_draft()

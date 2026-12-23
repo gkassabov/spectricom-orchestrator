@@ -3,6 +3,7 @@
 #                                                      nothing minted)
 #                                     finish.sh full -> finish_route.py --no-legs (the dry ran the legs: mint -> wait -> enqueue)
 # The CURRENT main finish_route.py, never a patched copy. Two full attempts at most (finish.attempts); a third is refused.
+# [FINISH-WAIT-NOT-ATTEMPT-1] a full run that stopped only because another lane goes first ran nothing and minted nothing: no attempt.
 W=@@LANE_DIR@@
 MODE=${1:-dry}
 test -e @@SESSION_DIR@@/STOP && { echo "STOP marker present"; bash $W/log.sh "finish $MODE not started: STOP marker present"; exit 20; }
@@ -21,6 +22,7 @@ elif [ "$MODE" = full ]; then
   echo "$(date '+%F %T %Z') start" >> $W/finish.attempts
   OUT=$W/finish$N.out
   python3 scripts/finish_route.py $W/route.json --no-legs > $OUT 2>&1; rc=$?
+  if [ $rc = 3 ] && grep -q 'another lane goes first, nothing minted' $OUT; then sed -i '$ s/ start$/ waited for another lane/' $W/finish.attempts; fi
   echo "$(date '+%F %T %Z') rc=$rc" >> $W/finish.attempts
   echo "finish rc=$rc" >> $OUT
   ST=$(python3 @@ORCH_DIR@@/queue_daemon.py status --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); print('daemon_status=%s queue_count=%s current=%s' % (d.get('daemon_status'), d.get('queue_count'), d.get('current')))")
