@@ -33,6 +33,8 @@ of the repo becomes a leg named from the run (`agent-gate tests (…)` → `agen
 files matching its pattern>` (`git ls-files`, read-only), before pinset; a run with no matching file is a ⚠ line and
 no leg. After route.json is written or kept, one line per DRYWHEN run says whether the leg set covers it (⚠ when not).
 A repo with no `dry_required_runs_when` keeps the four legs, nothing said.
+[FINISH-SHORT-PATH-1] S7-CORE-94 (D-S7CORE93-02): route.json asks for the short pre-queue path (`"pre_queue": "short"`);
+scripts/pre_queue.py grants it or not from the patch, so a safety or privacy route keeps the full set.
 """
 import argparse
 import json
@@ -177,7 +179,7 @@ def route_spec(v: dict, rows: int, base: str, extra_legs: tuple = ()) -> dict:
             "briefs_dir": f"{v['SESSION_DIR']}/briefs", "by": f"{v['SESSION']} {v['LANE_NAME']} (lane_bootstrap.py)",
             "lane": f"lane-{v['LANE_ID'][4:]}", "work": f"{w}/finish", "orch_dir": v["ORCH_DIR"],
             "stop_markers": [f"{v['SESSION_DIR']}/STOP"], "stage_log": f"{v['SESSION_DIR']}/finish-stages.jsonl",
-            "base": base, "preview": True, "max_wait_s": 3600, "legs": legs,
+            "base": base, "preview": True, "pre_queue": "short", "max_wait_s": 3600, "legs": legs,
             "ran": f"{w}/pinset.txt", "ran_leg": "pinset", "pin_leg": pin}
     if v["KIND"] == "node":
         spec["run_leg"] = dict(pin, timeout_s=7200)

@@ -145,6 +145,15 @@ names each; (b) lists every SIT file pin_leg would be handed when the lane's leg
 RULE #8 line to write. SW1 12-21 15:16 (CALLS 11 after 10 min of legs), SIM14 14:20 (4 sit/ files).
 FINISH_PREVIEW_AUTHOR_LINES=off skips both, said.
 [LEG-ENV-SIGNAL-1] a leg result scripts/leg_env.py marked FLAKY is copied into the DRY RUN block; no switch.
+[FINISH-SHORT-PATH-1] S7-CORE-94 Lane ORC (George 2026-12-22 18:09 ET "all recs", D-S7CORE93-02): a spec with
+`"pre_queue": "short"` asks to run only the `compile` leg and the source guards before the queue. scripts/pre_queue.py
+reads the patch, the brief's header lines and the row files, and says full for a safety or privacy route; then, and
+without that key, every step is as before. On the short path the other legs are not run (their {LEG:<name>} says so); a
+DRYWHEN run the patch calls for still runs; every test file prefire names (PIN, CALLS, MOUNT, SIT), the spec's `ran` file
+and the callset are written into the brief as tests for the gate: one RULE #8 line each, one DRY RUN line and a
+`## GATE TESTS` section, which the route gate adds to what it runs (orchestrator.py GATE-NAMED-TESTS-1). Nothing says
+"ran" for a test that did not. Source guards that cannot be listed or are switched off are a red. --no-legs after a
+short dry needs the short path again: the full set was never run. FINISH_SHORT_PATH=off: the full set, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -258,6 +267,11 @@ _PIN_NAMED = re.compile(r"^(PIN|SCANLIT|GUARD|CALLS) ❌ .*? — ([^\s(]+\.\w+)(
 _LIVE_TEST = re.compile(r"(?:^|/)sit/|playwright", re.IGNORECASE)
 _SIT_REFUSED = re.compile(r"sit/\*\)(?:(?!;;).)*?\bexit\s+[1-9]", re.DOTALL)
 _SECTION = re.compile(r"^#{1,2}[ \t]")
+# [FINISH-SHORT-PATH-1]
+SHORT_LEG = "compile"
+SHORT_NOT_RUN = "not run before the queue (short path, D-S7CORE93-02): the route gate runs it"
+GATE_TESTS_HEAD = "## GATE TESTS (named by the author for the route gate; short path, D-S7CORE93-02)"
+_SHORT_NAMED = re.compile(r"^(PIN|SCANLIT|GUARD|CALLS|MOUNT) ❌ .*? — ([^\s(]+\.\w+)(?=\s|:|$)")
 _JUDGED = re.compile(r"^##[ \t]+(?:DRY RUN \(pasted\)|RULE #8)[ \t]*$")
 
 
@@ -689,6 +703,9 @@ class Finisher:
         self.main_sha = ""
         self.previewed = False                                 # [FINISH-GUARDS-FIRST-1] step 0 made the work copy
         self.drywhen_ran: list = []                            # [FINISH-REUSE-LINES-1] run_leg logs of this run
+        self.short = False                                     # [FINISH-SHORT-PATH-1] set by path_check
+        self.short_why = ""
+        self.gate_tests: list = []
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def py(self, kind: str, script: str, *args, log: Optional[str] = None) -> tuple:
@@ -832,6 +849,8 @@ class Finisher:
         if self.no_legs or not leg or not self.previewed:
             return
         log = self.work / "legs" / "guards.log"
+        ran = self.work / "legs" / "guards.files"                   # [FINISH-SHORT-PATH-1] what --no-legs reads
+        ran.unlink(missing_ok=True)
         log.unlink(missing_ok=True)                                 # a line of an earlier run is not this run's
         if os.environ.get(GUARDS_VAR, "").strip().lower() == "off":
             self.say("· step 1 guards: %s=off — the source-guard tests run with the other legs only, said" % GUARDS_VAR)
@@ -841,12 +860,17 @@ class Finisher:
         brief.write_text(without_judged(self.copy.read_text(encoding="utf-8")), encoding="utf-8")
         got = self.pins(brief, "guards.out")
         if got is None:
+            if self.short:                                          # [FINISH-SHORT-PATH-1]
+                raise Red("1 legs", "the short path runs the source guards before the queue, and prefire gave no list of "
+                          "them; nothing else ran (FINISH-SHORT-PATH-1)")
             self.say("· step 1 guards: not listed, so not run first — the other legs run as before, said")
             return
         cwd = leg.get("cwd")
         files = sorted(f for f in set(got.get("GUARD", []) + got.get("SCANLIT", [])) if not _LIVE_TEST.search(f)
                        and (not cwd or self.env.is_file(os.path.join(str(cwd), f))))
+        ran.parent.mkdir(parents=True, exist_ok=True)
         if not files:
+            ran.write_text("", encoding="utf-8")
             self.say("· step 1 guards: no source-guard test covers what the patch changes")
             return
         began = time.time()
@@ -857,6 +881,7 @@ class Finisher:
             raise Red("1 legs", "source guards first: exit %d on %d file(s) — %s; no other leg ran (log %s; "
                       "FINISH-GUARDS-FIRST-1)" % (rc, len(files), "red: " + ", ".join(bad) if bad else
                                                   "no failing file named in the log: " + (leg_summary(log) or "?"), log))
+        ran.write_text("\n".join(files) + "\n", encoding="utf-8")
         self.say("· step 1 guards: %d source-guard file(s) pass on the patched tree — %s" % (len(files), leg_summary(log)))
 
     def failed_files(self, out: str, since: float, asked: list) -> list:
@@ -882,7 +907,12 @@ class Finisher:
         legs = self.s.get("legs") or []
         if self.no_legs or not legs:
             self.say("· step 1 legs: skipped (%s), said" % ("--no-legs" if self.no_legs else "the spec names no leg"))
+        later = [l["name"] for l in legs if self.short and l["name"] != SHORT_LEG]      # [FINISH-SHORT-PATH-1]
+        if later and not self.no_legs:
+            self.say("· step 1 legs: short path — left to the route gate: %s" % ", ".join(later))
         for leg in [] if self.no_legs else legs:
+            if leg["name"] in later:
+                continue
             log = self.work / "legs" / ("%s.log" % leg["name"])
             rc, out = self.env.run("leg", ["bash", "-c", leg["cmd"]], cwd=leg.get("cwd"),
                                    timeout=leg.get("timeout_s", 3600), log=log)
@@ -895,18 +925,24 @@ class Finisher:
         mark = self.work / "legs" / "patch.sha256"                  # [FINISH-NO-LEGS-SAME-PATCH-1]
         if legs and not self.no_legs:
             mark.parent.mkdir(parents=True, exist_ok=True)
-            mark.write_text(self.patch_sha() + "\n", encoding="utf-8")
+            mark.write_text(self.patch_sha() + (" short" if self.short else "") + "\n", encoding="utf-8")
         elif legs:
             try:
                 ran_on = mark.read_text(encoding="utf-8").strip()
             except OSError:
                 raise Red("1 legs", "--no-legs, but %s records no leg run — run the legs" % mark)
+            if ran_on.endswith(" short"):                           # [FINISH-SHORT-PATH-1]
+                if not self.short:
+                    raise Red("1 legs", "--no-legs, but the dry run took the short path and this route needs the full set (%s)"
+                              " — run the legs" % self.short_why)
+                ran_on = ran_on[:-len(" short")]
             now = self.patch_sha()
             if ran_on != now:
                 raise Red("1 legs", "--no-legs, but the legs ran on patch %s and the patch is now %s — run the legs "
                           "again on this patch" % (ran_on[:8], now[:8]))
         for leg in legs:
-            self.values["LEG:%s" % leg["name"]] = leg_summary(self.work / "legs" / ("%s.log" % leg["name"]))
+            self.values["LEG:%s" % leg["name"]] = SHORT_NOT_RUN if leg["name"] in later else \
+                leg_summary(self.work / "legs" / ("%s.log" % leg["name"]))
 
     def patch_sha(self) -> str:
         sha = self.env.run("sha", ["sha256sum", self.s["patch"]])[1].split()[:1]
@@ -954,7 +990,11 @@ class Finisher:
         text = with_depends(fill(text, self.values), self.s["depends_on"])
         self.copy.parent.mkdir(parents=True, exist_ok=True)
         self.copy.write_text(text, encoding="utf-8")
-        ran = Path(self.s["ran"]).read_text(encoding="utf-8").split() if self.s.get("ran") else []
+        if self.short:                                          # [FINISH-SHORT-PATH-1] only the source guards ran
+            self.s["ran_leg"], ran = "source-guard", self.words(self.work / "legs" / "guards.files")
+            self.s["ran_result"] = leg_summary(self.work / "legs" / "guards.log") or "passed"
+        else:
+            ran = Path(self.s["ran"]).read_text(encoding="utf-8").split() if self.s.get("ran") else []
         self.ran.write_text("\n".join(ran) + "\n", encoding="utf-8")
 
     def autofill(self, step: str) -> list:
@@ -984,6 +1024,7 @@ class Finisher:
             raise Red("0 preview", "prefire --draft gave no report (exit %d) — %s" % (rc, out.strip()[-200:]))
         text, legs = preview_split(out)
         text, legs = self.preview_inputs(text, legs)                  # [FINISH-PREVIEW-INPUTS-1]
+        legs = self.preview_gate_tests(legs)                          # [FINISH-SHORT-PATH-1]
         author, legs = self.preview_author(legs)                      # [FINISH-PREVIEW-AUTHOR-LINES-1]
         if legs:
             self.say("· step 0 preview: the legs and autofill must cover %d line(s) — %s"
@@ -997,7 +1038,7 @@ class Finisher:
                      % (len(author), class_counts(author)))
             for line in author:
                 self.say("    • %s" % line[:400])
-        late = self.preview_calls_sit(legs)                           # [FINISH-PREVIEW-CALLS-SIT-1]
+        late = [] if self.short else self.preview_calls_sit(legs)     # [FINISH-PREVIEW-CALLS-SIT-1]
         for line in late:
             self.say("    • %s" % line)
         if text:
@@ -1021,6 +1062,97 @@ class Finisher:
         self.kanban_precheck("0 preview")                             # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
         self.previewed = True
+
+    # -- [FINISH-SHORT-PATH-1] -------------------------------------------------------------------------------------
+    @staticmethod
+    def words(path: Path) -> list:
+        try:
+            return path.read_text(encoding="utf-8").split()
+        except OSError:
+            return []
+
+    def path_check(self) -> None:
+        """Which path this route takes before the queue. Only a spec that asks for the short one is judged; every doubt is
+        the full set."""
+        asked = self.s.get("pre_queue")
+        if asked is None:
+            return
+        leg = self.s.get("guard_leg") or self.s.get("pin_leg")
+        why = ""
+        if asked != "short":
+            why = "pre_queue is %r, not \"short\"" % (asked,)
+        elif SHORT_LEG not in [l.get("name") for l in self.s.get("legs") or []]:
+            why = "the spec has no `%s` leg" % SHORT_LEG
+        elif not self.s.get("preview") or not leg:
+            why = "the spec has no preview or no pin_leg, so the source guards cannot run first"
+        elif any(os.environ.get(v, "").strip().lower() == "off" for v in (PREVIEW_VAR, GUARDS_VAR)):
+            why = "%s or %s is off" % (PREVIEW_VAR, GUARDS_VAR)
+        if not why:
+            if str(HERE) not in sys.path:
+                sys.path.insert(0, str(HERE))
+            import pre_queue  # noqa: E402
+            try:
+                draft = Path(self.s["draft"]).read_text(encoding="utf-8")
+                texts = [draft] + [Path(r).read_text(encoding="utf-8") for r in self.s["rows"]]
+            except OSError as e:
+                why = "the brief or a row file cannot be read (%s)" % e
+            else:
+                m = re.search(r"^#!queue\b.*?\brepo=(\S+)", draft, re.MULTILINE)
+                self.short, why = pre_queue.verdict(m.group(1) if m else None, [self.s["patch"], *self.s["base_patches"]],
+                                                    texts, self.s.get("full_set"))
+        self.short_why = why
+        self.say("· pre-queue path: %s — %s (FINISH-SHORT-PATH-1)" % ("SHORT, type check and source check only" if self.short
+                                                                     else "FULL", why))
+
+    def preview_gate_tests(self, legs: list) -> list:
+        """The short path's gate tests, collected at step 0: each file a PIN / CALLS / MOUNT line names, the spec's `ran`
+        file and the callset. Returns the lines still to be shown."""
+        if not self.short:
+            return legs
+        rc, out = self.py("pins", "prefire.py", "--pins", str(self.copy), log="pins.out")
+        if "=== " not in out:
+            raise Red("0 preview", "the short path names its other tests from `prefire --pins`, which gave no list (exit %d)"
+                      " (FINISH-SHORT-PATH-1)" % rc)
+        named = [m.group(2) for m in map(_SHORT_NAMED.match, problem_lines(out)) if m]
+        callset = Path(os.path.expanduser(self.s.get("callset") or str(self.work.parent / "callset.txt")))
+        pinset = self.words(Path(self.s["ran"])) if self.s.get("ran") else []
+        files = list(dict.fromkeys(named + pinset + self.words(callset)))
+        cwd = (self.s.get("pin_leg") or {}).get("cwd")
+        gone = [f for f in files if cwd and not self.env.is_file(os.path.join(str(cwd), f))]
+        if gone:
+            raise Red("0 preview", "%d test file(s) named for the gate are not in %s: %s (FINISH-SHORT-PATH-1)"
+                      % (len(gone), cwd, ", ".join(gone[:6])))
+        (self.work / "gate-tests.txt").write_text("\n".join(files) + "\n", encoding="utf-8")
+        self.say("· step 0 preview: short path — %d test file(s) named for the route gate" % len(files))
+        return [l for l in legs if problem_class(l) not in ("PIN", "SCANLIT", "GUARD", "CALLS", "MOUNT")]
+
+    def name_gate_tests(self, step: str, files: list) -> None:
+        """Writes each file the lane did not run into the work copy: RULE #8, the DRY RUN block and `## GATE TESTS`."""
+        ran = set(self.ran.read_text(encoding="utf-8").split())
+        self.gate_tests = [f for f in dict.fromkeys(self.gate_tests + files) if f not in ran]
+        text = self.copy.read_text(encoding="utf-8")
+        i = text.find("\n" + GATE_TESTS_HEAD)
+        text = (text[:i] if i >= 0 else text).rstrip("\n") + "\n"
+        said = "- Pre-queue path: short"
+        text = "\n".join(l for l in text.split("\n") if not l.startswith(said) and "— for the route gate: " not in l)
+        dry = [said + " (George 2026-12-22 18:09 ET \"all recs\", D-S7CORE93-02): the type check and the source check ran; "
+               "scripts/pre_queue.py read the patch: %s." % self.short_why]
+        if self.gate_tests:
+            dry.append(said + ", for the route gate and not run here: %s." % ", ".join("`%s`" % f for f in self.gate_tests))
+        text = with_dry_lines(text, dry)
+        if text is None:
+            raise Red(step, "the short path must say what did not run, and the brief has no '## DRY RUN (pasted)' block")
+        if self.gate_tests:
+            rows = text.split("\n")
+            at = next((k for k, l in enumerate(rows) if re.match(r"^##[ \t]+RULE #8\b", l)), None)
+            if at is None:
+                raise Red(step, "the brief has no '## RULE #8' section to name the gate's tests under")
+            rows[at + 1:at + 1] = ["- `%s` — for the route gate: it runs there on the patched tree, not before the queue" % f
+                                   for f in self.gate_tests]
+            text = "\n".join(rows).rstrip("\n") + "\n\n" + GATE_TESTS_HEAD + "\n" + \
+                "".join("- `%s`\n" % f for f in self.gate_tests)
+        self.copy.write_text(text, encoding="utf-8")
+        self.say("· step %s: short path — %d test file(s) named for the route gate" % (step, len(self.gate_tests)))
 
     def preview_author(self, legs: list) -> tuple:
         """[FINISH-PREVIEW-AUTHOR-LINES-1] (author-only lines, the other leg lines); prints the CALLS lines to name."""
@@ -1193,7 +1325,12 @@ class Finisher:
         self.drywhen_legs("2 autofill")                         # [FINISH-DRYWHEN-AUTOLEG-1]
         self.reuse_lines("2 autofill", [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
         self.flaky_lines("2 autofill", ["guards"] + [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
+        if self.short:                                          # [FINISH-SHORT-PATH-1]
+            self.name_gate_tests("2 autofill", self.words(self.work / "gate-tests.txt"))
         review = self.autofill("2 autofill")
+        if review and self.short:
+            self.name_gate_tests("2 autofill", review)
+            review = self.autofill("2 autofill")
         if review and not self.s.get("pin_leg"):
             raise Red("2 autofill", "%d PIN hit(s) no leg ran: %s — run them unedited on the patched tree and add them "
                       "to `ran`, grant them, or give the spec a pin_leg; never written for you"
@@ -1216,6 +1353,12 @@ class Finisher:
                       % (ref, self.main_sha[:8], " + %d base patch(es)" % len(self.s["base_patches"])
                          if self.s["base_patches"] else "", out.strip()[-200:]))
         review = self.autofill("3 pin")
+        if review and self.short:                                            # [FINISH-SHORT-PATH-1]
+            self.name_gate_tests("3 pin", review)
+            review = self.autofill("3 pin")
+            if review:
+                raise Red("3 pin", "test file(s) prefire still asks for after they were named for the gate: %s"
+                          % ", ".join(review[:6]))
         if review:
             leg = self.s.get("pin_leg")
             if not leg:
@@ -1542,6 +1685,7 @@ class Finisher:
         self.stage(pre + "started")                       # [LANE-STRANDED-LINE-1]
         try:
             self.stop_check("0 stop")
+            self.path_check()                                      # [FINISH-SHORT-PATH-1]
             if self.s.get("preview") or self.preview_only:         # [FINISH-PREVIEW-1]
                 self.step_preview()
                 if self.preview_only:

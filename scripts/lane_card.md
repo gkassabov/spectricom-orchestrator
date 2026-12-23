@@ -15,7 +15,8 @@ canon: grep them at the point of use for a rule number, a D-id or an L-id; do no
    census) — do not spend tokens picking by hand. Stem zeros by class: SAFETY `0000000` · L / Dr K fix `000000` ·
    ORCH `00000` · clinical / Yorsie `00`.
 5. **Legs only through `leg.sh`** (`scripts/heavy_leg.py` under heavy.lock, STOP marker, nightly window). Lean E1: py_compile or
-   tsc, the change's own tests (RED on main, GREEN patched), the pinset unedited. Never a full suite.
+   tsc, the change's own tests (RED on main, GREEN patched), the pinset unedited. Never a full suite. The finisher runs only
+   compile + the source guards unless `scripts/pre_queue.py` reads a safety or privacy route; it names the rest for the gate.
 6. **Finish only via `finish_route.py`** (`scripts/finish_route.py`, run by `finish.sh`): `finish.sh dry` (legs, autofill, PIN refresh, `prefire --draft`; nothing
    minted), then one `finish.sh full` (mint, wait, enqueue). Never mint Kanban rows or enqueue by hand.
 7. **Two failed attempts → stop.** `finish.sh full` refuses a third; report the evidence instead of retrying.

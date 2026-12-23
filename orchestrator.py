@@ -2863,6 +2863,7 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     (e) [GATE-RELATED-LINKS-1] related_helper_links — SIT files sharing a mock / fixture helper with the change.
     (f) [GATE-RELATED-LINKS-1] sit_member_policy_links — the member-token SITs for a member AccessPolicy change.
     (g) [MEMBER-SIT-SWEEP-GATE-1] sit_member_read_links — every member-token SIT for a member read-path change.
+    (h) [GATE-NAMED-TESTS-1] the SIT files the route's own brief names under `## GATE TESTS`.
     A diff that changes the SIT config named by `--config` is said; the nightly full gate runs the whole suite on it."""
     if diff is None or diff.paths is None or not diff.base:
         return None, f"the branch's diff is unknown ({diff.error if diff else 'not computed'})"
@@ -2890,10 +2891,13 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     chosen |= policy
     reads, reads_said = _sit_member_read_links(repo_path, plan.files, changed, chosen)   # (g) [MEMBER-SIT-SWEEP-GATE-1]
     chosen |= reads
+    named, named_said = _gate_named_tests(repo_path, changed, suite, chosen, "SIT")   # (h) [GATE-NAMED-TESTS-1]
+    chosen |= named
     files = [f for f in plan.files if f in chosen]
     return files, (f"{len(affected)} directly import a changed {'/'.join(SIT_DIRECT_ROOTS)} file (one hop), "
                    f"{len(touched)} changed by the branch, "
-                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + links_said + policy_said + reads_said + cfg_said)
+                   f"{len([f for f in core if f in suite])} core ({SIT_CORE_FILES_KEY})" + extra_said + links_said + policy_said + reads_said
+                   + named_said + cfg_said)
 
 
 # ── [ORCH-SIT-ENUM-PARALLEL-1] 1a · the SIT enumeration beside the build (D-S7CORE33-36 fix #4) ──────────────────
@@ -6080,6 +6084,57 @@ def _unit_scope(repo_path: Path, test_cmd: str, diff: "BranchDiff") -> UnitScope
                             f"the full suite runs nightly")
 
 
+# ── [GATE-NAMED-TESTS-1] the gate runs the tests a brief names for it (S7-CORE-94; D-S7CORE93-02) ──────────────────
+# A route on the finisher's short path is queued with its type check and source check only; its brief names every other
+# test under `## GATE TESTS`, one "- `<path>`" a line. The branch carries its brief (briefs_subdir), so the related set of
+# both legs reads that section and adds each file its suite holds. Only ever adds files (RA-3); a brief with no such
+# section changes nothing. A named file neither suite holds is one warning. ORCH_GATE_NAMED=off: not read, said.
+GATE_NAMED_VAR = "ORCH_GATE_NAMED"
+_GATE_NAMED_HEAD_RE = re.compile(r"^##[ \t]+GATE TESTS\b")
+_GATE_NAMED_LINE_RE = re.compile(r"^-[ \t]+`([^`\s]+)`[ \t]*$")
+
+
+def _gate_named_in(text: str) -> list:
+    """The files of a brief's `## GATE TESTS` section (to the next # / ## heading), in order."""
+    out, on = [], False
+    for line in text.splitlines():
+        if re.match(r"^#{1,2}[ \t]", line):
+            on = bool(_GATE_NAMED_HEAD_RE.match(line))
+            continue
+        m = _GATE_NAMED_LINE_RE.match(line) if on else None
+        if m:
+            out.append(_norm_test_path(m.group(1)))
+    return out
+
+
+def _gate_named_tests(repo_path: Path, changed: set, suite: set, chosen: set, leg: str) -> tuple:
+    """(the suite's files the branch's brief names for the gate, not chosen yet, how said or "")."""
+    sep = "; " if leg == "SIT" else ", "
+    try:
+        briefs = _active_briefs_subdir()
+        names: list = []
+        for p in sorted(changed):
+            if _under_subdir(p, briefs) and p.endswith(".md") and not p.endswith(".handback.md") \
+                    and (Path(repo_path) / p).is_file():
+                names += _gate_named_in((Path(repo_path) / p).read_text(encoding="utf-8", errors="replace"))
+        names = list(dict.fromkeys(names))
+        if not names:
+            return set(), ""
+        if os.environ.get(GATE_NAMED_VAR, "").strip().lower() == "off":
+            return set(), f"{sep}{GATE_NAMED_VAR}=off: {len(names)} test(s) the brief names not added"
+        gone = [f for f in names if not (Path(repo_path) / f).is_file()]
+        if gone:
+            log.warning(f"⚠️  {leg} gate: the brief names {len(gone)} test file(s) that do not exist: "
+                        f"{', '.join(gone[:6])}")
+        held = [f for f in names if f in suite]
+        add = set(held) - chosen
+        return add, f"{sep}+ {len(add)} named by the brief for the gate ({len(held)} of {len(names)} in this suite)"
+    except Exception as e:   # noqa: BLE001 — the set as before, said
+        log.warning(f"⚠️  {leg} gate: the brief's named tests not read ({type(e).__name__}: {e}) — the related set is "
+                    f"as before")
+        return set(), ""
+
+
 def _source_paths(paths) -> list:
     """The paths of a diff that are neither test files, docs, nor under briefs_subdir — what a guard scanner reads."""
     briefs = _active_briefs_subdir()
@@ -6109,10 +6164,12 @@ def _unit_related_files(repo_path: Path, list_cmd: str, diff: "BranchDiff") -> t
     chosen |= reads
     always, always_said = _unit_always(member, chosen) if _source_paths(changed) else (set(), "")
     chosen |= always
+    named, named_said = _gate_named_tests(repo_path, changed, member, chosen, "Unit")   # [GATE-NAMED-TESTS-1]
+    chosen |= named
     files = tuple(f for f in suite if f in chosen)
     return files, len(suite), (f"{len(direct)} directly import a changed file (one hop), {len(changed & member)} "
                                f"changed by the branch" + wider_said + extra_said + links_said + reads_said
-                               + always_said)
+                               + always_said + named_said)
 
 
 # ── [GATE-RELATED-LINKS-1] the merged route's gate reaches what it can break (weekly retro 12-04 → 12-11 §6 fix 3) ──

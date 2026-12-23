@@ -648,8 +648,9 @@ def stop_auth_watch(daemon) -> None:
 # and nothing on the pipeline said the clock had moved: a lane found it by hand from service logs. A thread beside the
 # loop (as the executor-auth watch) reads wall − monotonic every CLOCK_WATCH_EVERY_S; the monotonic clock is never
 # stepped, so a drop of CLOCK_STEP_BACK_S or more is the wall clock stepping back. Each step: one log line, one
-# record in state/clock-steps.json (newest CLOCK_STEPS_KEEP), one record-only owner alert `clock-step` (Gemma reads
-# it; no toast). `status` line 1 says the newest step of the last CLOCK_STEP_SHOW_H hours; `status --json` carries
+# record in state/clock-steps.json (newest CLOCK_STEPS_KEEP), one record-only owner alert `clock-step` an hour
+# ([CLOCK-ALERT-HOURLY-1] S7-CORE-94: 3,332 alerts waited on 2026-12-22, one every 31 s; Gemma reads it; no toast).
+# `status` line 1 says the newest step of the last CLOCK_STEP_SHOW_H hours; `status --json` carries
 # them as `clock_steps`. A forward jump (host sleep / resume) is not a step back and is not said. Reads, never
 # changes a verdict, a pause or a route. ORCH_CLOCK_WATCH=off: no thread.
 CLOCK_WATCH_VAR = "ORCH_CLOCK_WATCH"
@@ -697,7 +698,9 @@ def record_clock_step(s: dict) -> str:
         _write_json_atomic(clock_steps_file(), steps[-CLOCK_STEPS_KEEP:])
     except OSError as e:
         print(f"[QUEUE] could not write {clock_steps_file()}: {e}")
-    return owner_push(CLOCK_STEP_KIND, f"Clock step: {text}", key=f"{CLOCK_STEP_KIND}:{s['at']}")
+    # [CLOCK-ALERT-HOURLY-1] the key is the clock hour, so a restarted daemon keeps to one alert too
+    return owner_push(CLOCK_STEP_KIND, f"Clock step: {text}. One alert an hour; the newest steps are in state/{CLOCK_STEPS_NAME}",
+                      key=f"{CLOCK_STEP_KIND}:{str(s['at'])[:13]}")
 
 
 def clock_steps() -> list:
