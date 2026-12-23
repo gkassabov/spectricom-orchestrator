@@ -2487,6 +2487,7 @@ class SitIsolation:
     skipped: Optional[str] = None  # why isolation was owed-shaped but not attempted (the cap)
     batches: Optional[int] = None  # how many batches the gate ran, for `batch 2/3`
     alone: dict = field(default_factory=dict)       # file -> `3/3` tests passed alone
+    at_base: str = ""              # [SIT-RED-AT-BASE-1] _sit_red_at_base's words about the confirmed files
     clock: Optional[ClockViolation] = None          # [GATE-CLOCK-1] the leg's clocks disagree
 
     def where(self, f: str) -> str:
@@ -3152,6 +3153,95 @@ def _sit_named_files(text: str) -> dict:
     return named
 
 
+def _sit_file_alone(sit_cmd: str, root: Path, f: str, budget: int) -> tuple:
+    """One SIT file, alone, in the tree `root`: (True passed / False failed / None not measured, `3/4`, why not measured).
+    The one reading of such a run: _sit_isolate on the branch, _sit_red_at_base at the merge base."""
+    cmd = f"{sit_cmd} -- {shlex.quote(f)}"
+    try:
+        r = _run_tree(_gate_shell_cmd(cmd, root), shell=True, capture_output=True,
+                      text=True, cwd=str(root), timeout=budget)
+    except (subprocess.TimeoutExpired, OSError) as e:
+        return None, "", (f"timeout — exceeded its {budget}s budget"
+                          if isinstance(e, subprocess.TimeoutExpired) else type(e).__name__)
+    raw = (r.stdout or "") + "\n" + (r.stderr or "")
+    c, t = _parse_vitest_summary(raw), _parse_vitest_tallies(raw)
+    tf, sig = _sit_tests_failed(c, t), _sit_env_signal(raw)
+    tally = f"{c['tests_passed']}/{c['tests_total']}"
+    if sig:
+        return None, "", f"F-20 signal '{sig}' in its own output"
+    if c["test_files_total"] != 1:
+        return None, "", f"collected {'?' if c['test_files_total'] is None else c['test_files_total']} files, not 1"
+    if r.returncode == 0 and tf == 0:
+        return True, tally, None
+    if r.returncode != 0 and tf is not None and tf >= 1:
+        return False, tally, None
+    return None, "", f"exit {r.returncode} with {'unknown' if tf is None else tf} failed assertions"
+
+
+# [SIT-RED-AT-BASE-1] S7-CORE-94: a live test confirmed failing alone on the route's branch runs once more, alone, at the
+# route's merge base. It answers "was it red before this route?" and changes no verdict: the red stays FAIL(product).
+SIT_BASE_CHECK_VAR = "ORCH_SIT_BASE_CHECK"      # `off` ⇒ no merge-base run, the verdict's words as before
+SIT_BASE_CHECK_SAID = "live-test merge-base check"
+SIT_BASE_WORKTREE_PREFIX = "orch-sit-base-"
+
+
+def _sit_red_at_base(repo_path: Path, base_sha: str, sit_cmd: str, files: tuple) -> str:
+    """The words the verdict carries: which of `files` are red at `base_sha` too and which are green there, each run alone
+    in one detached worktree (its dependency trees and local files linked, as the full gate's). A file that is not at the
+    base, or a run that cannot be read, is named as such. Never raises; "" when the switch is off."""
+    if os.environ.get(SIT_BASE_CHECK_VAR, "").strip().lower() == "off":
+        return ""
+    sha, started = str(base_sha)[:7], time.time()
+
+    def not_measured(why: str) -> str:
+        note = f"{SIT_BASE_CHECK_SAID}: not measured at merge-base {sha} ({why})"
+        log.warning(f"⚠️  SIT gate: {note}")
+        return note
+    if ISOLATED_DEPS:
+        return not_measured("this route builds its own dependencies")
+    links = []
+
+    def git(*args) -> subprocess.CompletedProcess:
+        return subprocess.run(" ".join(["git", "-C", shlex.quote(str(repo_path)), *(shlex.quote(str(a)) for a in args)]),
+                              shell=True, capture_output=True, text=True)     # as _run_unit_baseline
+    try:
+        there = [f for f in files if git("cat-file", "-e", f"{base_sha}:{f}").returncode == 0]
+        if not there:
+            return not_measured(f"none of {', '.join(files)} exists there — new on this route")
+        budget = _unit_repo_timeout(SIT_ISOLATION_TIMEOUT_KEY, SIT_TIMEOUT)
+        with tempfile.TemporaryDirectory(prefix=SIT_BASE_WORKTREE_PREFIX) as td:
+            wt = Path(td) / "wt"
+            add = git("worktree", "add", "--detach", wt, base_sha)
+            try:
+                if add.returncode != 0:
+                    return not_measured("the detached worktree could not be made")
+                links = _link_unit_deps(repo_path, wt)
+                links += _link_full_gate_files(repo_path, wt).links
+                red, green, unread = [], [], []
+                for f in there:
+                    ok, _, why = _sit_file_alone(sit_cmd, wt, f, budget)
+                    if why:
+                        unread.append(f"{f}: {why}")
+                    else:
+                        (green if ok else red).append(f)
+            finally:
+                _unit_links_forget(wt)
+                for d in links:
+                    d.unlink(missing_ok=True)
+                git("worktree", "remove", "--force", wt)
+                git("worktree", "prune")
+        if unread:
+            return not_measured("; ".join(unread).replace(";", ","))
+        new = [f for f in files if f not in there]
+        note = (f"{SIT_BASE_CHECK_SAID}: merge-base {sha} run of {len(there)} file(s), each alone, in "
+                f"{time.time() - started:.1f}s — red there too: {', '.join(red) or 'none'}; green there: "
+                f"{', '.join(green) or 'none'}" + (f"; not there, new on this route: {', '.join(new)}" if new else ""))
+        log.info(f"🔬 SIT gate: {note}")
+        return note
+    except Exception as e:  # noqa: BLE001 — a question about the base never changes or loses the verdict
+        return not_measured(f"{type(e).__name__}")
+
+
 def _sit_isolate(sit_cmd: str, repo_path: Path, plan: SitPlan, files: list,
                  archive: Optional[Path] = None, named_from: Optional[dict] = None) -> SitIsolation:
     """[GATE-SIT-2] Re-run each failing file ALONE — one `sit_cmd -- <file>` invocation per file,
@@ -3184,30 +3274,10 @@ def _sit_isolate(sit_cmd: str, repo_path: Path, plan: SitPlan, files: list,
     contaminated, confirmed = [], []
     budget = _unit_repo_timeout(SIT_ISOLATION_TIMEOUT_KEY, SIT_TIMEOUT)   # [FULLGATE-UNIT-BUDGET-1] one file, alone
     for f in files:
-        cmd = f"{sit_cmd} -- {shlex.quote(f)}"
-        why = None
-        try:
-            r = _run_tree(_gate_shell_cmd(cmd, repo_path), shell=True, capture_output=True,
-                          text=True, cwd=str(repo_path), timeout=budget)
-        except (subprocess.TimeoutExpired, OSError) as e:
-            r, why = None, (f"timeout — exceeded its {budget}s budget"
-                            if isinstance(e, subprocess.TimeoutExpired) else type(e).__name__)
-        if r is not None:
-            raw = (r.stdout or "") + "\n" + (r.stderr or "")
-            c, t = _parse_vitest_summary(raw), _parse_vitest_tallies(raw)
-            tf, sig = _sit_tests_failed(c, t), _sit_env_signal(raw)
-            if sig:
-                why = f"F-20 signal '{sig}' in its own output"
-            elif c["test_files_total"] != 1:
-                why = f"collected {'?' if c['test_files_total'] is None else c['test_files_total']} files, not 1"
-            elif r.returncode == 0 and tf == 0:
-                contaminated.append(f)
-                iso.alone[f] = f"{c['tests_passed']}/{c['tests_total']}"
-            elif r.returncode != 0 and tf is not None and tf >= 1:
-                confirmed.append(f)
-                iso.alone[f] = f"{c['tests_passed']}/{c['tests_total']}"
-            else:
-                why = f"exit {r.returncode} with {'unknown' if tf is None else tf} failed assertions"
+        green, tally, why = _sit_file_alone(sit_cmd, repo_path, f, budget)
+        if green is not None:
+            (contaminated if green else confirmed).append(f)
+            iso.alone[f] = tally
         if why:
             iso.error = "isolation-unmeasurable"
             iso.detail = f"{f} could not be measured alone ({why}) — batch contamination cannot be told from a product failure"
@@ -3375,6 +3445,8 @@ def run_sit_post_merge(repo_path: Path, archive_path: Optional[Path] = None,
             if suspects:
                 isolation = _sit_isolate(sit_cmd, repo_path, plan, suspects, archive,
                                          named_from={f: named[_norm_test_path(f)] for f in suspects})
+                if isolation.confirmed and not isolation.error and diff is not None:     # [SIT-RED-AT-BASE-1]
+                    isolation.at_base = _sit_red_at_base(repo_path, diff.base, sit_cmd, isolation.confirmed)
                 clock = clock or isolation.clock
             else:
                 # D2: owed-shaped, and no file to re-run — the verdict below is HEAD's, and the log says why
@@ -7268,7 +7340,8 @@ def _classify_gate_failure(gate: str, output: str, repo_path: Path, exit_code: i
             other = (f"; another leg's clock ({clock}) does not void a file confirmed alone"
                      if clock is not None and clock is not isolation.clock else "")
             product = (f"no F-20 environment signal in gate output{seen}; confirmed failing alone: "
-                       f"{', '.join(isolation.confirmed)}{own}{also}{other} — product verdict stands")
+                       f"{', '.join(isolation.confirmed)}{own}{also}{other}"
+                       f"{f'; {isolation.at_base}' if isolation.at_base else ''} — product verdict stands")
             if clock is not None:
                 log.info(f"🔎 F-20 {gate} gate: confirmed failing alone, the clock does not void it — {clock}")
             return GateVerdict(GateOutcome.FAIL_PRODUCT, gate, f"exit {exit_code}", product)

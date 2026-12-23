@@ -1530,6 +1530,33 @@ def _qs1_names(text: str) -> list:
     return out
 
 
+_QS1_SIT_GATE = " — sit: exit "
+_QS1_SIT_CHECK = "live-test merge-base check: "        # orchestrator.py SIT_BASE_CHECK_SAID, pinned by a round trip test
+_QS1_SIT_ALONE = re.compile(r"; confirmed failing alone: ([^;]+?)(?:;| — product verdict stands)")
+_QS1_SIT_BASE = re.compile(r"; live-test merge-base check: merge-base ([0-9a-f]{7,40}) run of \d+ file\(s\), each alone, "
+                           r"in [\d.]+s — red there too: ([^;]+); green there: ([^;]+?)(?:;| — product verdict stands)")
+
+
+def _sit_red_judgement(error: str, repo: Optional[str] = None) -> tuple:
+    """[SAFETY-SIT-RED-PARK-1] (George's go: see the row) the same question for a red live test: (True, why) only when the
+    gate ran every file it confirmed failing alone once more at the merge base and each was green there."""
+    alone, base = _QS1_SIT_ALONE.search(error), _QS1_SIT_BASE.search(error)
+    if not alone or not base:
+        return False, "the live-test red was not measured against the merge base — route-caused not shown"
+    if "implausible clock" in error:
+        return False, "the live-test red was measured on a clock that jumped"
+    names, (sha, red, green) = _qs1_names(alone.group(1)), base.groups()
+    if red.strip() != "none":
+        return False, f"red at merge-base {sha} too ({red.strip()}) — main is red, not only the route"
+    if set(names) != set(_qs1_names(green)):
+        return False, f"not every failing live test ran at merge-base {sha} — green on main not shown"
+    scans = [n for n in names if any(prefire.path_matches(n, g) for g in safety_scan_globs(repo))]
+    if scans:
+        return False, f"a safety scan failed: {', '.join(scans)}"
+    return True, (f"route-caused: {', '.join(names)} failing alone on the branch and green alone at merge-base {sha}; no "
+                  f"safety scan among them")
+
+
 def safety_red_judgement(record: Optional[dict], repo: Optional[str] = None) -> tuple:
     """[SAFETY-RED-PARK-1] (True, why) when a SAFETY-tier FAIL(product)'s own record shows the red is the route's —
     a unit regression newly failing against the merge base, green on main there, no safety scan among the files —
@@ -1543,6 +1570,8 @@ def safety_red_judgement(record: Optional[dict], repo: Optional[str] = None) -> 
         return False, "a leg was killed (exit -<n>) — a machine fault, not a verdict"
     if ALREADY_RED_SIGNAL in error:
         return False, "the red is already on main"
+    if _QS1_SIT_GATE in error and _QS1_SIT_CHECK in error:     # [SAFETY-SIT-RED-PARK-1]
+        return _sit_red_judgement(error, repo)
     if _QS1_REGRESSION not in error:
         gate = error.split(" — ", 1)[1].split(":", 1)[0] if " — " in error else "?"
         return False, (f"the {gate} gate's FAIL(product) is not a unit regression measured against the merge base — "
