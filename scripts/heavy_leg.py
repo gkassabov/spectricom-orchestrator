@@ -1018,7 +1018,7 @@ def cmd_stop(a) -> int:
     killed = _alive(pgid)
     if killed:
         os.killpg(pgid, signal.SIGKILL)
-    st["state"] = "stopped"
+    st["state"], st["finished"] = "stopped", now()      # [HEAVY-LEG-STOP-TIME-1] a reader can tell when it ended
     say(st_path, st, "stopped pgid %d (pid %s) by id — TERM%s" % (pgid, pid, ", then KILL" if killed else ""))
     return 0
 

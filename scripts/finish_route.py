@@ -857,6 +857,7 @@ class Finisher:
         log = self.work / "legs" / "guards.log"
         ran = self.work / "legs" / "guards.files"                   # [FINISH-SHORT-PATH-1] what --no-legs reads
         ran.unlink(missing_ok=True)
+        ran.with_name("guards.said").unlink(missing_ok=True)        # [SHORT-PATH-RESULT-1]
         log.unlink(missing_ok=True)                                 # a line of an earlier run is not this run's
         if os.environ.get(GUARDS_VAR, "").strip().lower() == "off":
             self.say("· step 1 guards: %s=off — the source-guard tests run with the other legs only, said" % GUARDS_VAR)
@@ -877,6 +878,7 @@ class Finisher:
         ran.parent.mkdir(parents=True, exist_ok=True)
         if not files:
             ran.write_text("", encoding="utf-8")
+            ran.with_name("guards.said").write_text("0 files: no source-guard test covers what the patch changes", encoding="utf-8")
             self.say("· step 1 guards: no source-guard test covers what the patch changes")
             return
         began = time.time()
@@ -888,6 +890,7 @@ class Finisher:
                       "FINISH-GUARDS-FIRST-1)" % (rc, len(files), "red: " + ", ".join(bad) if bad else
                                                   "no failing file named in the log: " + (leg_summary(log) or "?"), log))
         ran.write_text("\n".join(files) + "\n", encoding="utf-8")
+        ran.with_name("guards.said").write_text("%d files, exit 0 — %s" % (len(files), leg_summary(log)), encoding="utf-8")
         self.say("· step 1 guards: %d source-guard file(s) pass on the patched tree — %s" % (len(files), leg_summary(log)))
 
     def failed_files(self, out: str, since: float, asked: list) -> list:
@@ -1162,8 +1165,10 @@ class Finisher:
         text = (text[:i] if i >= 0 else text).rstrip("\n") + "\n"
         said = "- Pre-queue path: short"
         text = "\n".join(l for l in text.split("\n") if not l.startswith(said) and "— for the route gate: " not in l)
-        dry = [said + " (George 2026-12-22 18:09 ET \"all recs\", D-S7CORE93-02): the type check and the source check ran; "
-               "scripts/pre_queue.py read the patch: %s." % self.short_why]
+        checked = self.work / "legs" / "guards.said"               # [SHORT-PATH-RESULT-1] prefire wants a result with a count
+        got = " (%s)" % checked.read_text(encoding="utf-8") if checked.is_file() else ""
+        dry = [said + " (George 2026-12-22 18:09 ET \"all recs\", D-S7CORE93-02): the type check and the source check ran%s; "
+               "scripts/pre_queue.py read the patch: %s." % (got, self.short_why)]
         if self.gate_tests:
             dry.append(said + ", for the route gate and not run here: %s." % ", ".join("`%s`" % f for f in self.gate_tests))
         text = with_dry_lines(text, dry)

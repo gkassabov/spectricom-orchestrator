@@ -8,7 +8,7 @@ hours ran on code that no longer existed and are run again.
 The rule: two routes that change one file go in the order of the tests behind them. The one with more test minutes goes
 first; the other waits, nothing minted. A route that keeps the full set (safety or privacy, pre_queue.verdict) never waits
 for one that does not. A lane counts only while it is testing: a leg of it started or ended in the last ACTIVE_MIN minutes,
-and its brief is not in the queue, done or held.
+and its brief is not in the queue, done, failed or held.
 
 Read only: route.json, patches, briefs and the legs' .state files of the sessions beside the spec's own. It decides nothing by
 itself: finish_route.py asks `verdict` before it mints. OVERLAP_FIRST=off: not asked. A spec that says
@@ -25,6 +25,7 @@ from pathlib import Path
 
 VAR = "OVERLAP_FIRST"
 ACTIVE_MIN = 90
+LEG_MAX_MIN = 240          # no leg runs longer (the runner's own limit is 2 h); a pid seen after that is another program's
 STAMP = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)")
 _DIFF = re.compile(r"^diff --git a/(\S+) b/(\S+)", re.MULTILINE)
 _REPO = re.compile(r"^#!queue\b.*?\brepo=(\S+)", re.MULTILINE)
@@ -44,6 +45,21 @@ def _epoch(stamp):
     return time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) if m else None
 
 
+def _ended(f: Path, d: dict, start: float, now: float):
+    """[OVERLAP-DEAD-LEG-1] the end of a leg that wrote none: None while its runner lives, else the last write of its file.
+    A runner killed with its leg (a restart, a stop) writes no end; without this it would hold other lanes for ever."""
+    pid = d.get("pid")
+    if d.get("state") == "running" and isinstance(pid, int) and pid > 1 and now - start < LEG_MAX_MIN * 60:
+        try:
+            os.kill(pid, 0)
+            return None
+        except PermissionError:
+            return None
+        except OSError:
+            pass
+    return min(now, max(start, f.stat().st_mtime))
+
+
 def tested(lane: Path, now: float) -> tuple:
     """(minutes its legs have run, minutes since the last one started or ended or None) from the legs' .state files."""
     total, last = 0.0, None
@@ -55,6 +71,11 @@ def tested(lane: Path, now: float) -> tuple:
         a, b = _epoch(d.get("started")), _epoch(d.get("finished"))
         if a is None:
             continue
+        if b is None:
+            try:
+                b = _ended(f, d, a, now)
+            except OSError:
+                continue
         total += max(0.0, (b if b is not None else now) - a)
         last = max(last or 0.0, b if b is not None else now)
     return total / 60, None if last is None else max(0.0, (now - last) / 60)
@@ -68,7 +89,7 @@ def _spec(path: Path):
 
 
 def queued(orch: Path, brief: str) -> bool:
-    return any(next(orch.glob(g), None) for g in ("queue/%s" % brief, "queue/done/%s" % brief, "queue/held/**/%s" % brief))
+    return any(next(orch.glob(g), None) for g in ("queue/%s" % brief, "queue/done/%s" % brief, "queue/failed/%s" % brief, "queue/held/**/%s" % brief))
 
 
 def _full(d: dict, repo, draft: str) -> bool:
