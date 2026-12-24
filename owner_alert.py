@@ -60,6 +60,8 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "nightly-missed": "Spectricom: a nightly full gate window passed with no daemon running (Gemma's step)",
          "clock-step": "Spectricom: the wall clock stepped back (Gemma's step: a gate red then is environment)",
          "safety-parked": "Spectricom: a SAFETY route was parked, the queue keeps firing (Gemma's re-cut)",
+         "safety-timeout": "Spectricom: a SAFETY build ran out of time and was set aside",
+         "build-timeout": "Spectricom: a build ran out of time and was set aside (Gemma's step)",
          "queue-dry": "Spectricom: the queue is dry with authorable work on the Kanban (Gemma's step)",
          "finish-red": "Spectricom: a lane's finish stopped red and nothing re-ran it (Gemma's step)",
          "lane-silent": "Spectricom: an authoring lane has gone silent (Gemma's step)",
@@ -74,6 +76,8 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
 # [DAEMON-CLOCK-STEP-WATCH-1] a wall-clock step back: evidence for Gemma's read of a red, recorded, not toasted.
 # [SAFETY-RED-PARK-1] QS-1: a SAFETY route parked on a red it caused — the queue keeps firing, the re-cut is Gemma's
 # (RA-5); recorded for her tick, not toasted (status line 1 and qstat say it too).
+# [ORCH-TIMEOUT-PARKS] S7-CORE-96 Lane TP: a parked SAFETY build that ran out of time (safety-timeout) is shown on the
+# desktop; one of another tier (build-timeout) is recorded only.
 # [QUEUE-FEED-WAKE-1] S7-CORE-88 Lane OR2: queue-dry (QUEUE-DRY-AUTHOR-ALERT-1) and finish-red (FINISH-RED-WAKE-1) are
 # Gemma's to act on (rule #11) — recorded for her tick / `wait`, never toasted on George's desktop.
 # [LANE-HEARTBEAT-1] S7-CORE-92: lane-silent / lane-gap (scripts/lane_heartbeat.py) — Gemma's to act on, record only.
@@ -83,7 +87,7 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
 # only again (the other two are then not pushed at all).
 OUTAGE_VAR = "OUTAGE_PUSH"
 RECORD_ONLY_KINDS = frozenset({"lane-silent", "lane-gap", "gemma-step", "gate-new-kind", "clock-step", "safety-parked",
-                               "queue-dry", "finish-red"})
+                               "queue-dry", "finish-red", "build-timeout"})
 WAIT_TIMEOUT_MIN, WAIT_POLL_S = 90.0, 30.0
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
 EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2

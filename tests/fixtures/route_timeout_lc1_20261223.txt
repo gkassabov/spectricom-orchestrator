@@ -1,0 +1,66 @@
+=== QUEUE ROUTE ===
+Batch: 0000000lc1-longevity-door-checks-bundle-1.md
+Started: 2026-12-23T21:19:46.467049
+Command: cd /home/gkassa/spectricom-orchestrator && unset ANTHROPIC_API_KEY && EXECUTOR_AUTH_CHECKED=2026-12-24T02:19:44Z ORCH_ADMISSION_CLAIM=/home/gkassa/spectricom-orchestrator/state/admitted-680225.json python3 -u orchestrator.py run /home/gkassa/spectricom-orchestrator/queue/0000000lc1-longevity-door-checks-bundle-1.md --approve --repo clinical-mp --model claude-opus-5-6 --effort high
+============================================================
+
+21:19:46 [INFO   ] Executor: model=claude-opus-5-6 effort=high
+21:19:46 [INFO   ] 🚦 admission: admitted by the queue daemon (pid 680225; its claim admitted-680225.json is this route's now) — not asked again
+21:19:46 [INFO   ] Parsed 0000000lc1-longevity-door-checks-bundle-1.md: 1 briefs
+21:19:46 [INFO   ]   -> 0000000lc1-longevity-door-checks-bundle-1: Batch: 0000000lc1-longevity-door-checks-bundle-1.md
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  ✅ PRE-APPROVED (--approve)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  Batch:      0000000lc1-longevity-door-checks-bundle-1.md
+  Briefs:     1
+    • 0000000lc1-longevity-door-checks-bundle-1: Batch: 0000000lc1-longevity-door-checks-bundle-1.md
+  Rate:       ✅ Rate cap skipped — cli-mode-no-cap (ANTHROPIC_API_KEY unset)
+  Timeout:    45m
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+21:19:46 [INFO   ] ✅ Pre-approved via --approve flag
+21:19:46 [INFO   ] Rate check: ✅ Rate cap skipped — cli-mode-no-cap (ANTHROPIC_API_KEY unset)
+  Assertions: ✅ A1/A2/A8/A9/A10/A11 pass — SCP_Kanban row 2431 READY (SCP_Kanban_v0-2670.md); declared 40m (floor 30m); timeout 75 min (brief-declared)
+  Test scope: targeted (D-S7CORE30-05)
+  OPX-1 ✅ Operability & safety — Telemetry · Failure mode · Rollback · Agent permissions · PHI answered (row 2431 ≥ 393)
+  OPX-2 ✅ no agent-runtime path in ALLOWED FILES
+  OPX-3 ✅ never-autonomous path(s) src/lib/cds/prescribe-safety-gate.ts (src/lib/cds/**), src/lib/clinical/longevity/interventions/prescribe.ts (src/lib/clinical/**), src/lib/clinical/longevity/synthesis/commit.ts (src/lib/clinical/**), src/lib/clinical/supplements/supplement-protocol-crud.ts (src/lib/clinical/**), src/lib/cds/order-checks.ts (src/lib/cds/**) (+1 more) — George go: '## George go: the E1 standing go — George 2026-11-28 10:13 ET "yes on ra 1-8" (D-S7CORE57-01). Write'
+  DRY ✅ '## DRY RUN (pasted)' at line 207 — 21 run-result line(s)
+  VERIFY — none: no '## Verify report:' line — no independent verifier report, so this exit 0 is not verification (L-561; allowed on E1, D-S7CORE57-02). Name what ran (dry run, gate), never "verified"
+  INPUTS ✅ 5 ~/_eos path(s) exist · 2 sha256, each 64 hex and matching
+  MED ✅ MED-DOSAGE-TRUTH — prescribing paths src/components/healthspan/PrescribeInterventionSection.tsx, src/lib/clinical/longevity/interventions/prescribe.ts; stored-dosage test src/lib/clinical/__tests__/sig-dose-truth-1.test.ts
+21:19:48 [INFO   ] 🛡 executor-auth: CLEAN — checked by the queue daemon at 2026-12-24T02:19:44Z
+21:19:48 [INFO   ] 📦 deps: linked — a route worktree and a unit-baseline worktree link the main checkout's dependency trees (UNIT_BASELINE_LINK_PATHS)
+21:19:48 [INFO   ] Parsed 0000000lc1-longevity-door-checks-bundle-1.md: 1 briefs
+21:19:48 [INFO   ]   -> 0000000lc1-longevity-door-checks-bundle-1: Batch: 0000000lc1-longevity-door-checks-bundle-1.md
+21:19:48 [INFO   ] Copied brief to /home/gkassa/spectricom-clinical-mp/briefs/0000000lc1-longevity-door-checks-bundle-1.md
+21:19:48 [INFO   ] Parsed 0000000lc1-longevity-door-checks-bundle-1.md: 1 briefs
+21:19:48 [INFO   ]   -> 0000000lc1-longevity-door-checks-bundle-1: Batch: 0000000lc1-longevity-door-checks-bundle-1.md
+21:19:48 [INFO   ] timeout=75min source=brief-declared
+21:19:48 [INFO   ] 🌿 Branch: orch-mp-0000000lc1-longevity-door-checks-bundle-1 (from main @ 539a167)
+21:19:54 [INFO   ] 🧪 SIT plan: sit/integration/member-portal-via-bff.integration.test.ts — a batch of its own (sit_batch_alone)
+21:20:01 [INFO   ] 📋 Gate pre-list generated: 0 SIT + 454 unit files for 6 allowed files at 539a167
+21:20:01 [INFO   ] Firing Toni: 0000000lc1-longevity-door-checks-bundle-1.md
+21:20:01 [INFO   ]   Project: /home/gkassa/spectricom-clinical-mp
+21:20:01 [INFO   ]   Timeout: 75m
+21:20:01 [INFO   ] 🛡 guards: ON (settings clinical-mp sha 4f0baf39085e, deny 40, env dropped [SSH_AUTH_SOCK], npm_config_ignore_scripts=true)
+21:20:01 [INFO   ] 🛡 stop gate: ON (handback, type check before the turn may end; TONI_STOP_HOOK=off stops it)
+21:20:01 [INFO   ] 🛡 bg-wait-ceiling: CLEAN — CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=4200000 < 4500000 (route timeout 4500s); foreground: CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1, BASH_DEFAULT_TIMEOUT_MS=4200000, BASH_MAX_TIMEOUT_MS=4200000
+21:20:01 [INFO   ]   BG wait ceiling: 4200000ms (CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS; route timeout 4500s, margin 300s)
+21:20:01 [INFO   ]   Log: /home/gkassa/spectricom-orchestrator/logs/clinical-mp/toni-0000000lc1-longevity-door-checks-bundle-1-20261223-212001.log
+22:35:01 [ERROR  ] Toni TIMEOUT after 75m
+22:35:05 [ERROR  ] ⛔ INCOMPLETE(timeout) — executor exit -1 (killed at the 75m route timeout) with work on the tree; no gate run, nothing merged. Salvage is an operator act — inspect: cd /home/gkassa/spectricom-clinical-mp && git log --oneline main..orch-mp-0000000lc1-longevity-door-checks-bundle-1
+22:35:05 [ERROR  ] 🛡 executor-exit: HOLD — INCOMPLETE(timeout): exit -1 with work on orch-mp-0000000lc1-longevity-door-checks-bundle-1
+22:35:05 [INFO   ] 🛑 handback-status: none (no handback file) (/home/gkassa/spectricom-clinical-mp/briefs/0000000lc1-longevity-door-checks-bundle-1.handback.md)
+22:35:05 [INFO   ] 📦 Committed: fix: 0000000lc1-longevity-door-checks-bundle-1 — 1 briefs
+22:35:06 [ERROR  ] ⛔ INCOMPLETE(timeout) — main NOT merged, no gate run. Branch preserved: orch-mp-0000000lc1-longevity-door-checks-bundle-1. INCOMPLETE(timeout) — executor exit -1 (killed at the 75m route timeout) with work on the tree; no gate run, nothing merged. Salvage is an operator act — inspect: cd /home/gkassa/spectricom-clinical-mp && git log --oneline main..orch-mp-0000000lc1-longevity-door-checks-bundle-1
+22:35:06 [INFO   ] 🏁 FINAL STATUS: incomplete | gate: not run (INCOMPLETE(timeout) — exit -1)
+22:35:06 [INFO   ] 
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+❌ 0000000lc1-longevity-door-checks-bundle-1.md — incomplete | 1 briefs | 4516s
+  INCOMPLETE(timeout) — executor exit -1 (killed at the 75m route timeout) with work on the tree; no gate run, nothing merged. Salvage is an operator act — inspect: cd /home/gkassa/spectricom-clinical-mp && git log --oneline main..orch-mp-0000000lc1-longevity-door-checks-bundle-1
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+============================================================
+Finished: 2026-12-23T22:35:07.921518
+Exit: 1

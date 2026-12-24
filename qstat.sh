@@ -60,6 +60,11 @@ for f in sorted(parked.glob("*.md")) if parked.is_dir() else []:
         why = (parked / f"{f.stem}.reason").read_text(errors="replace").strip()
     except OSError:
         why = "(no reason file)"
+    # ORCH-TIMEOUT-PARKS (prefire.TIMEOUT_REASON): out of time, no red
+    if re.match(r"\S+ \S+: (?:SAFETY-tier build )?PARKED after a timeout\b", why):
+        print(f"{'⚠ SAFETY' if re.match(r'0{7}(?!0)', f.name) else '🅿'} OUT OF TIME {f.name} | set aside, nothing merged, "
+              f"the queue goes on; firing it again is a person's act | {why[:160]}")
+        continue
     if re.match(r"0{7}(?!0)", f.name):   # SAFETY-RED-PARK-1 (QS-1): a SAFETY route parked, the queue keeps firing
         print(f"⚠ SAFETY PARKED {f.name} | route-caused red, nothing merged, the queue keeps firing; re-cut is Gemma's "
               f"(RA-5) | {why[:160]}")

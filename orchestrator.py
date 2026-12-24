@@ -1144,6 +1144,75 @@ def stop_gate_env(batch_file: Path, project: Path, preflight_asked: bool) -> Opt
         return None
 
 
+# [ORCH-TIMEOUT-PARKS] (S7-CORE-96 Lane TP; D-S7CORE96-05) The queue goes on after an executor's timeout, so nothing the executor
+# started may live on beside the next build. The CLI starts each Bash command in a session of its own: a signal to the
+# executor's group alone leaves a running command behind. Its processes are known by descent from the pid fire_toni started,
+# each with its start time (a pid used again is not taken for it), read before the first signal, because the children of an
+# ended parent lose their link to it. Every group they are in gets SIGTERM, then SIGKILL after 3 s as before; never by a
+# name, never this process's own group. What had left the tree before the timeout is not seen here: the daemon looks for it
+# (queue_daemon.route_leftovers) and stops the queue. TIMEOUT_PARKS=off leaves the signals to the executor's group alone.
+TONI_TREE_GONE_S = 10
+
+
+class _ExecutorTree:
+    def __init__(self, leader: int):
+        self.known: dict[int, str] = {}            # {pid: start time}
+        self.leader = leader
+        self.groups()
+
+    def groups(self) -> set[int]:
+        """The process groups of what lives of the tree now; children started since the last look are added."""
+        stats, children = {}, {}
+        for d in os.listdir("/proc"):
+            if d.isdigit():
+                try:
+                    f = Path(f"/proc/{d}/stat").read_text().rsplit(")", 1)[1].split()
+                    stats[int(d)] = (int(f[2]), f[19], f[0])              # group, start time, state
+                    children.setdefault(int(f[1]), []).append(int(d))
+                except (OSError, IndexError, ValueError):
+                    continue
+        if not self.known and self.leader in stats:
+            self.known[self.leader] = stats[self.leader][1]
+        todo = [p for p, start in self.known.items() if p in stats and stats[p][1] == start]
+        out = set()
+        while todo:
+            p = todo.pop()
+            if stats[p][2] != "Z":
+                out.add(stats[p][0])
+            for c in children.get(p, []):
+                if self.known.get(c) != stats[c][1]:
+                    self.known[c] = stats[c][1]
+                    todo.append(c)
+        return out - {os.getpgrp()}
+
+    def signal(self, sig: int) -> int:
+        groups = self.groups()
+        for g in groups:
+            try:
+                os.killpg(g, sig)
+            except (ProcessLookupError, PermissionError):
+                pass
+        return len(groups)
+
+    def end(self, sig: int) -> None:
+        """`sig` to every group; after SIGKILL wait and say what is left. Never raises: the timeout's own path goes on."""
+        try:
+            n = self.signal(sig)
+            if sig == signal.SIGKILL:
+                left = self.wait_gone(TONI_TREE_GONE_S)
+                log.info(f"🧹 executor tree: {len(self.known)} process(es) signalled, {n} group(s) needed SIGKILL, "
+                         + (f"STILL ALIVE: group(s) {', '.join(map(str, sorted(left)))}" if left else "none left"))
+        except Exception as e:
+            log.warning(f"executor tree not ended ({type(e).__name__}: {e})")
+
+    def wait_gone(self, seconds: float) -> set[int]:
+        """The groups still alive after at most `seconds`."""
+        end = time.monotonic() + seconds
+        while (left := self.groups()) and time.monotonic() < end:
+            time.sleep(0.2)
+        return left
+
+
 def fire_toni(batch_file: Path, project: Path=PROJECT_ROOT) -> tuple[int, str]:
     route_timeout_s = TONI_TIMEOUT  # TONI-BG-CEILING-1: read once — the wait bound and the ceiling cannot diverge
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -1234,10 +1303,19 @@ def fire_toni(batch_file: Path, project: Path=PROJECT_ROOT) -> tuple[int, str]:
         return ec, str(out_log)
     except subprocess.TimeoutExpired:
         log.error(f"Toni TIMEOUT after {route_timeout_s//60}m")
-        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        tree = None
+        if os.environ.get("TIMEOUT_PARKS", "").strip().lower() != "off":      # queue_daemon.TIMEOUT_PARK_ENV
+            try:
+                tree = _ExecutorTree(proc.pid)
+            except Exception as e:                # the executor's own group is ended below, as before
+                log.warning(f"executor tree not read ({type(e).__name__}: {e})")
+        try: os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        except ProcessLookupError: pass
+        if tree: tree.end(signal.SIGTERM)
         time.sleep(3)
         try: os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
         except ProcessLookupError: pass
+        if tree: tree.end(signal.SIGKILL)
         _toni_trailer(out_log, f"-1 (TIMEOUT after {route_timeout_s // 60}m — SIGTERM, SIGKILL)")
         return -1, str(out_log)
     except Exception as e:

@@ -1517,6 +1517,8 @@ def depends_on_line(waiting, held) -> str:
 #   … already-red-on-main    → pauses everything (main is red; ORCH-LEAN-GATE-1 T-12's signal).
 #   a prefire refusal        → [ORCH-QUEUE-LOOSEN-1] (1) nothing ran: the brief is SET ASIDE in queue/held/prefire/ with
 #                              `<stem>.reason`; the queue keeps firing (D-S7CORE58, George 2026-11-20 15:33 "yes all").
+#   out of time              → [ORCH-TIMEOUT-PARKS] no gate started, nothing merged, all of it read: PARKED like a product
+#                              red, SAFETY tier too; the second in a row pauses everything.
 #   anything else            → pauses everything, as before (no record, tampered, incomplete, conflict).
 # ORCH_PARK_RED=off ⇒ every red pauses, as before; stop_on_failure=false ⇒ no red pauses, as before.
 PARK_ENV = "ORCH_PARK_RED"
@@ -1684,11 +1686,276 @@ def safety_parked_files(parked: list) -> list:
 
 
 def safety_parked_line(files: list) -> str:
-    """[SAFETY-RED-PARK-1] status line 1's lead segment while a SAFETY route sits parked; '' when none."""
+    """[SAFETY-RED-PARK-1] status line 1's lead segment while a SAFETY route sits parked; '' when none.
+    [ORCH-TIMEOUT-PARKS] one that ran out of time (its reason in the tray says so) is said first, and not as a red."""
+    late = [f for f in timeout_parked_files(parked_briefs()) if f in files]
+    if late:
+        return " | ".join(s for s in (timeout_parked_line(late), safety_parked_line([f for f in files if f not in late])) if s)
     if not files:
         return ""
     return (f"⚠ SAFETY route parked (QS-1): {', '.join(files)} — route-caused red, nothing merged, the queue keeps "
             f"firing; the re-cut is Gemma's (RA-5), a third attempt George's (H-2)")
+
+
+# ── [ORCH-TIMEOUT-PARKS] D-S7CORE96-05, DR-2026-12-24-3 (George 2026-12-24 08:51 ET "yes"; S7-CORE-96 Lane TP) ───────────
+# 2026-12-23 22:35:07: 0000000lc1-longevity-door-checks-bundle-1 was ended at its 75 min route timeout. No gate had run and
+# nothing was merged, and the whole queue stood still until George's resume at 08:36 the next morning: "why did u stop?".
+# A build that ran out of time is now PARKED (queue/held/parked/, as a product red: what depends on it or shares its ALLOWED
+# paths waits, the rest fires), a SAFETY-tier one too, when and only when every one of these is read, none assumed
+# (timeout_judgement):
+#   · the route's own record is that of a timeout: INCOMPLETE(timeout), or failed with exit -1 and no error when the executor
+#     had left nothing; and the route's process ended by itself (not at the daemon's wall);
+#   · no gate started: no gate verdict in the record, and no gate line in the route's log after the executor's start;
+#   · nothing merged: the merge target's tip and its remote copies are what they were just before the fire (merge_state), the
+#     log has no merge line, the checkout is not in the middle of a merge;
+#   · what it made is kept: the route branch is there with its commit, or the route's worktree is, or it had made nothing; the
+#     live checkout is off the route branch and holds nothing of the build.
+# Two guards that only stop more: a second build in a row that ran out of time, with no finished route between, pauses the
+# queue as before (then the machine is the likely cause; Gemma's, told to George); and so does a process of the ended build
+# that is alive LEFTOVER_GRACE_S after it: it could write into the next build's checkout. orchestrator.py's fire_toni has by
+# then ended every process group of its executor; this one waits, looks again and ends nothing.
+# Everything else stops the queue as before: a gate that had started, a merge or a merge state that cannot be read, any other
+# INCOMPLETE or failed record. Nothing is fired again by itself. It is no attempt (D-S7CORE96-22: only a patch that was judged
+# is one): prefire.failed_attempts passes over it.
+# None of it may raise into the daemon's loop or hold a fire: every reading runs in a thread with a limit (_read_within), and
+# any exception, a git that is missing or one that hangs is a fact not read, one line in the log, the queue of before. Before
+# a fire it costs BEFORE_FIRE_READ_S at most.
+# Off: TIMEOUT_PARKS=off in the daemon's environment; for SAFETY-tier briefs also George's QS-1 switch (safety_park_off).
+TIMEOUT_PARK_ENV = "TIMEOUT_PARKS"
+TIMEOUT_RULING = 'D-S7CORE96-05, George 2026-12-24 08:51 ET "yes"'
+TIMEOUT_VERDICT = "INCOMPLETE(timeout)"       # orchestrator.INCOMPLETE_TIMEOUT_VERDICT (pinned equal by the test)
+TIMEOUT_PARKED_PREFIX = prefire.TIMEOUT_PARKED
+RED_TIMEOUT = "timeout"
+SAFETY_TIMEOUT_KIND = "safety-timeout"        # owner_alert kind: record and desktop toast
+TIMEOUT_KIND = "build-timeout"                # owner_alert kind: record only (a Gemma step)
+LEFTOVER_GRACE_S = 300
+BEFORE_FIRE_READ_S = 10                       # merge_state, all of it: the longest it can hold a fire
+AFTER_ROUTE_READ_S = 60                       # each group of facts after a route that ran out of time
+GIT_CALL_S = 10                               # one git call; its process is ended then
+_EXECUTOR_START = "Firing Toni: "
+_EXECUTOR_TIMEOUT_RE = re.compile(r"Toni TIMEOUT after (\d+)m")
+_GATE_STARTED_RE = re.compile(r"pre-merge gate", re.IGNORECASE)      # run_pre_merge_gates' first line and its verdict lines
+_GATE_PHASES = ("build", "SIT", "unit", "merge")                     # the ROUTE_PHASES a gate or a merge opens
+
+
+class FactUnread(Exception):
+    """[ORCH-TIMEOUT-PARKS] a fact the park needs could not be read, or is not so: the queue stops as before."""
+
+
+def timeout_parks_off() -> bool:
+    return os.environ.get(TIMEOUT_PARK_ENV, "").strip().lower() == "off"
+
+
+def _read_within(seconds: float, read: Callable, *args) -> tuple:
+    """[ORCH-TIMEOUT-PARKS] (what `read` gives, None), or (None, why it could not be read): any exception, or no answer within
+    `seconds` (its thread is left behind). Never raises."""
+    got: list = []
+
+    def run():
+        try:
+            got.append((read(*args), None))
+        except FactUnread as e:
+            got.append((None, str(e)))
+        except BaseException as e:
+            got.append((None, f"it could not be read ({type(e).__name__}: {e})"))
+    try:
+        t = threading.Thread(target=run, name="queue-timeout-facts", daemon=True)
+        t.start()
+        t.join(seconds)
+    except Exception as e:                      # no thread to be had
+        return None, f"it could not be read ({type(e).__name__}: {e})"
+    return got[0] if got else (None, f"no answer within {seconds} s")
+
+
+def _route_git(repo: QueueRepo, *args: str, ok=(0,)) -> str:
+    """git's stdout in `repo`'s checkout; FactUnread for any exit not in `ok` (never an empty answer for a failed read)."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo.path), *args], capture_output=True, text=True, timeout=GIT_CALL_S)
+    except Exception as e:
+        raise FactUnread(f"git {args[0]} could not run ({type(e).__name__})")
+    if r.returncode not in ok:
+        raise FactUnread(f"git {args[0]} answered exit {r.returncode}")
+    return r.stdout.strip()
+
+
+def _merge_state(repo_name: str, batch_name: str) -> dict:
+    repo = repo_route(repo_name)
+    if repo is None:
+        raise FactUnread(f"no repo {repo_name!r} in {REPOS_CONFIG}")
+    tip = _route_git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{repo.merge_target}^{{commit}}")
+    if not tip:
+        raise FactUnread(f"git names no commit for {repo.merge_target}")
+    pushed = {}
+    for name in (repo.merge_target, repo.branch_for(batch_name)):
+        for ref in _route_git(repo, "rev-parse", "--symbolic-full-name", f"--remotes=*/{name}").split():
+            pushed[ref] = _route_git(repo, "rev-parse", "--verify", "-q", ref)
+    return {"tip": tip, "pushed": pushed}
+
+
+def merge_state(repo_name: str, batch_name: str) -> Optional[dict]:
+    """[ORCH-TIMEOUT-PARKS] what a merge or a push of this route would change: the merge target's tip, and the remote
+    copies of the target and of the route branch ({ref: sha}). Read just before the fire and again after it. None, said in
+    one line, when it cannot be read within BEFORE_FIRE_READ_S. Never raises."""
+    state, why = _read_within(BEFORE_FIRE_READ_S, _merge_state, repo_name, batch_name)
+    if why:
+        print(f"[QUEUE] the merge state of {repo_name} could not be read: {why} — if {batch_name} runs out of time, the queue "
+              f"stops as before (ORCH-TIMEOUT-PARKS)")
+    return state
+
+
+def route_leftovers(claim) -> list:
+    """[ORCH-TIMEOUT-PARKS] the pids of living processes started under this fire's admission claim (route_command puts it in
+    the route's environment and every child inherits it). The executor's CLI starts each command in a session of its own, so
+    ending the executor's group can leave one behind."""
+    want, out = f"{admission.CLAIM_ENV}={claim}".encode(), []
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) != os.getpid():
+            try:
+                if want in Path(f"/proc/{d}/environ").read_bytes().split(b"\0"):
+                    out.append(int(d))
+            except OSError:                     # ended meanwhile, or another user's
+                continue
+    return sorted(out)
+
+
+def _timeout_log_facts(log_path, final: tuple) -> str:
+    """The route's log from the executor's start on: it ran out of time (the minutes are returned), no gate started, nothing
+    merged, and its last FINAL STATUS is `final` (status, start of the gate field); else FactUnread."""
+    try:
+        text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise FactUnread(f"the route log cannot be read ({type(e).__name__})")
+    if _EXECUTOR_START not in text:
+        raise FactUnread("the route log does not show the executor's start")
+    after = text.split(_EXECUTOR_START, 1)[1]
+    late = _EXECUTOR_TIMEOUT_RE.search(after)
+    if not late:
+        raise FactUnread("the route log does not say the executor ran out of time")
+    for line in after.splitlines():
+        if _GATE_STARTED_RE.search(line) or any(rx.search(line) for name, rx in ROUTE_PHASES if name in _GATE_PHASES):
+            raise FactUnread(f"a gate had started ({line.strip()[:120]})")
+    if _MERGED_RE.search(after):
+        raise FactUnread("the route log has a merge line")
+    finals = _FINAL_STATUS_RE.findall(after)
+    if not finals or finals[-1][0] != final[0] or not finals[-1][1].strip().startswith(final[1]):
+        raise FactUnread(f"the route log's last FINAL STATUS is not `{final[0]} | gate: {final[1]}`")
+    return late.group(1)
+
+
+def _timeout_git_facts(repo_name: str, batch_name: str, before: Optional[dict], record: dict) -> str:
+    """Nothing merged and the work kept (or none made), read from git; the words for it, else FactUnread."""
+    repo, after = repo_route(repo_name), merge_state(repo_name, batch_name)
+    if repo is None or not before or not after:
+        raise FactUnread(f"the merge state {'before the fire' if not before else 'after the route'} is unknown")
+    target, branch = repo.merge_target, repo.branch_for(batch_name)
+    if before["tip"] != after["tip"]:
+        raise FactUnread(f"{target} moved while the route ran ({before['tip'][:7]} to {after['tip'][:7]})")
+    if before["pushed"] != after["pushed"]:
+        raise FactUnread(f"a remote copy of {target} or {branch} changed while the route ran")
+    gone = record.get("no_changes") is True            # orchestrator.py deletes the branch of a run that changed nothing
+    tip = _route_git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}", ok=(0, 1) if gone else (0,))
+    commits = _route_git(repo, "rev-list", "--count", f"{after['tip']}..{tip}") if tip else "0"
+    worktree = record.get("worktree") and Path(record["worktree"]).is_dir()
+    nothing = gone or record.get("status") == "failed"  # the record: the executor left no work
+    if nothing and commits != "0":
+        raise FactUnread(f"the record says nothing was made, but {branch} holds {commits} commit(s)")
+    if not nothing and commits == "0" and not worktree:
+        raise FactUnread(f"{branch} holds no commit of its own and there is no worktree of the route")
+    if _route_git(repo, "rev-parse", "--verify", "-q", "MERGE_HEAD", ok=(0, 1)):
+        raise FactUnread(f"{repo.path} is in the middle of a merge")
+    if _route_git(repo, "branch", "--show-current") == branch:
+        raise FactUnread(f"{repo.path} is still on {branch}")
+    if repo.path.resolve() != ORCH_DIR.resolve():         # the daemon's own checkout holds its runtime files (_self_merge_step)
+        left = live_checkout_writes(repo, _repo_config(repo_name).get("briefs_subdir", "briefs"))
+        if left is None:
+            raise FactUnread(f"the state of {repo.path} cannot be read")
+        if left:
+            raise FactUnread(f"{repo.path} holds uncommitted work ({', '.join(h.ref for h in left[:3])})")
+    return (f"{target} is at {after['tip'][:7]} as before the fire, "
+            + ("it had made nothing" if nothing else f"{branch} {tip[:7]} is kept"))
+
+
+def _within(read: Callable, *args):
+    """What `read` gives within AFTER_ROUTE_READ_S; else FactUnread."""
+    got, why = _read_within(AFTER_ROUTE_READ_S, read, *args)
+    if why:
+        raise FactUnread(why)
+    return got
+
+
+def timeout_judgement(batch_name: str, started_at: str, repo_name: str, exit_code: int, log_path,
+                      before: Optional[dict], claim) -> Optional[tuple]:
+    """[ORCH-TIMEOUT-PARKS] _timeout_judged; whatever breaks in it is (False, why): the queue stops as before. Never raises."""
+    if timeout_parks_off():
+        return None
+    try:
+        return _timeout_judged(batch_name, started_at, repo_name, exit_code, log_path, before, claim)
+    except FactUnread as e:
+        return False, str(e)
+    except Exception as e:
+        return False, f"a fact could not be read ({type(e).__name__}: {e})"
+
+
+def _timeout_judged(batch_name: str, started_at: str, repo_name: str, exit_code: int, log_path,
+                    before: Optional[dict], claim) -> Optional[tuple]:
+    """None when the route's record is not that of a timeout. (True, why) when it ran out of time, no gate started, nothing
+    merged and what it made is kept, each fact read; else FactUnread."""
+    record = route_record(batch_name, started_at)
+    if not record or record.get("tampered") or record.get("exit_code") != -1:
+        return None
+    error = str(record.get("error") or "")
+    if record.get("status") == "incomplete" and error.startswith(TIMEOUT_VERDICT):
+        final = ("incomplete", f"not run ({TIMEOUT_VERDICT}")
+    elif record.get("status") == "failed" and not error:       # the executor had left nothing on the tree
+        final = ("failed", "not run")
+    else:
+        return None
+    if exit_code != 1:
+        raise FactUnread(f"the route did not end by itself (exit {exit_code})")
+    if any(record.get(k) is not None for k in ("gate_outcome", "gate_collection", "unit_collection")):
+        raise FactUnread("the record has a gate verdict")
+    minutes = _within(_timeout_log_facts, log_path, final)
+    if claim is None:
+        raise FactUnread("whether a process of the build still runs is unknown")
+    end = ROUTE_CLOCK() + LEFTOVER_GRACE_S
+    while left := _within(route_leftovers, claim):
+        if ROUTE_CLOCK() >= end:
+            raise FactUnread(f"a process of the build still runs {LEFTOVER_GRACE_S} s after it (pid "
+                             f"{', '.join(map(str, left[:5]))})")
+        threading.Event().wait(1)
+    # only now: until its last process has ended the build can still merge, push or write in the live checkout
+    kept = _within(_timeout_git_facts, repo_name, batch_name, before, record)
+    return True, f"it ran out of time after {minutes} min, no gate ran, nothing merged ({kept})"
+
+
+def previous_timeout(passed: list, failed: list) -> Optional[str]:
+    """[ORCH-TIMEOUT-PARKS] the build that ran out of time (parked or not) just before this one, which is not in the lists
+    yet, with no finished route after it; the same brief fired again counts like any other. A finished route has a verdict of its own: passed, stopped, held, or a product red. Read off
+    the persisted lists, so a daemon restart in between does not hide the first."""
+    both = [(e, True) for e in passed] + [(e, e.get("red") == RED_PRODUCT) for e in failed]
+    for e, finished in sorted(both, key=lambda x: str(x[0].get("finished_at") or ""), reverse=True):
+        if finished:
+            return None
+        if "timeout_park" in e or e.get("exit_code") == -1:      # -1: the daemon's route wall
+            return e.get("file")
+    return None
+
+
+def timeout_parked_files(parked: list) -> list:
+    """The briefs in the parked tray that ran out of time (their reason says so)."""
+    return [p["file"] for p in parked or () if prefire.TIMEOUT_REASON.match(str(p.get("reason") or ""))]
+
+
+def timeout_parked_line(files: list) -> str:
+    """[ORCH-TIMEOUT-PARKS] status line 1's lead segment for the SAFETY builds that ran out of time (safety_parked_line)."""
+    return (f"⚠ SAFETY build out of time, set aside: {', '.join(files)} — nothing merged, the queue goes on; firing it again is "
+            f"a person's act")
+
+
+def timeout_parked_text(name: str, why: str) -> str:
+    """[ORCH-TIMEOUT-PARKS] the one line for the alert and the log."""
+    return (f"{'SAFETY build' if SAFETY_TIER.match(name) else 'Build'} {Path(name).stem}: {why}. It is set aside and the "
+            f"queue goes on.")
 
 
 # ── [RED-MAIN-LANE-1] (retro S7-CORE-77 P3; LESSONS L-752; George 2026-12-09 19:18 ET "Yes to P1–P5") ─────────────────
@@ -2870,6 +3137,7 @@ class QueueDaemon:
         self.product_reds = []
         self.recheck = None
         self.park_waiting = {}
+        self._timeout_alerts = []        # [ORCH-TIMEOUT-PARKS] (kind, text, key) to push once self.lock is free
         # [RED-MAIN-LANE-1] the red-on-main verdict the queue is paused on ({brief, repo, error, at}; persisted), the
         # brief firing through that pause (None when none), and the briefs already said not to qualify.
         self.red_on_main = None
@@ -3031,6 +3299,7 @@ class QueueDaemon:
                 "depends_held": depends_held(),
                 "parked": parked_briefs(),                # [ORCH-QUEUE-PARK-RED-1]
                 "safety_parked": safety_parked_files(parked_briefs()),   # [SAFETY-RED-PARK-1] QS-1
+                "timeout_parked": timeout_parked_files(parked_briefs()),   # [ORCH-TIMEOUT-PARKS]
                 "park_waiting": dict(self.park_waiting),
                 "started_at": self.started_at,
                 "current_batch": self.current_batch,
@@ -3369,9 +3638,11 @@ class QueueDaemon:
                 return f"shares {', '.join(shared[:4])}{' …' if len(shared) > 4 else ''} with parked {p.name}"
         return None
 
-    def _park(self, brief: Path, record: Optional[dict], safety: Optional[str] = None) -> bool:
+    def _park(self, brief: Path, record: Optional[dict], safety: Optional[str] = None,
+              timeout: Optional[str] = None) -> bool:
         """(a): move a FAIL(product) brief to queue/held/parked/ with `<stem>.reason`. False when it would not move.
-        [SAFETY-RED-PARK-1] `safety`: the QS-1 judgement of a SAFETY-tier brief — its reason and line say so first."""
+        [SAFETY-RED-PARK-1] `safety`: the QS-1 judgement of a SAFETY-tier brief — its reason and line say so first.
+        [ORCH-TIMEOUT-PARKS] `timeout`: the timeout_judgement of a build that ran out of time, no red at all."""
         tray = parked_dir()
         repo = _parse_batch_header(brief).get("repo")
         r = repo_route(repo) if repo else None
@@ -3386,13 +3657,23 @@ class QueueDaemon:
                       f"its ALLOWED paths keep firing; those that do wait. The re-cut of a red the route caused is "
                       f"Gemma's (RA-5); a third attempt at its row is George's (H-2); moving this brief out of "
                       f"queue/held/parked/ releases the waiters.")
+        if timeout:                                # [ORCH-TIMEOUT-PARKS]
+            reason = (f"{'SAFETY-tier build ' if SAFETY_TIER.match(brief.name) else ''}{TIMEOUT_PARKED_PREFIX} — {timeout}; "
+                      f"{TIMEOUT_RULING}. Briefs that neither depend on this one nor share its ALLOWED paths keep firing; those "
+                      f"that do wait. It is no attempt (D-S7CORE96-22); nothing fires it again by itself. Moving this brief out of "
+                      f"queue/held/parked/ releases the waiters.")
         if not _safe_move(brief, tray / brief.name):
             return False
         try:
             (tray / f"{brief.stem}.reason").write_text(f"{datetime.now().isoformat()} {brief.name}: {reason}\n",
                                                        encoding="utf-8")
         except OSError as e:
+            if timeout:                            # without its reason it would read as a red: _timeout_step_broke
+                raise
             print(f"[QUEUE] could not write {brief.stem}.reason in {tray}: {e}")
+        if timeout:
+            print(f"[QUEUE] 🅿 PARKED: {timeout_parked_text(brief.name, timeout)} → {tray}/ ({TIMEOUT_RULING})")
+            return True
         print(f"[QUEUE] 🅿 PARKED: {brief.name} — FAIL(product); {branch} kept → {tray}/ — independent work keeps "
               f"firing (SD-2)" + (f" ⚠ {SAFETY_PARKED_PREFIX}: {safety}" if safety else ""))
         return True
@@ -3424,7 +3705,50 @@ class QueueDaemon:
               f"alone: {dst.name} (## Re-gate of: {branch} {tip[:7]}); a red re-check stops the queue (SD-2 (b))")
         return None
 
-    def _after_red(self, brief: Path, entry: dict) -> Optional[str]:
+    def _after_timeout(self, brief: Path, entry: dict, timeout: tuple) -> Optional[str]:
+        """[ORCH-TIMEOUT-PARKS] the route's record is that of a timeout: park its brief and return None (the queue goes
+        on), or the pause reason of today. `timeout`: timeout_judgement's answer. Called under self.lock."""
+        name, (ok, why) = brief.name, timeout
+        off = safety_park_off() if SAFETY_TIER.match(name) else None
+        if ok and off:
+            ok, why = False, f"the parks of SAFETY-tier briefs are off ({off})"
+        if ok:
+            entry["red"] = RED_TIMEOUT
+            first = previous_timeout(self.completed + self.stopped + self.held, self.failed)
+            if first:
+                ok, why = False, (f"two builds in a row ran out of time ({first}, {name}), so the machine is the likely "
+                                  f"cause")
+            elif not self._park(brief, None, timeout=why):
+                ok, why = False, "it could not be moved to queue/held/parked/"
+        entry["timeout_park"] = why
+        if not ok:
+            _safe_move(brief, QUEUE_FAILED / name)
+            print(f"[QUEUE] ⛔ {name}: not set aside as out of time: {why} — the queue stops (ORCH-TIMEOUT-PARKS)")
+            return f"stop-on-failure:{name}"
+        kind = SAFETY_TIMEOUT_KIND if SAFETY_TIER.match(name) else TIMEOUT_KIND
+        self._timeout_alerts.append((kind, timeout_parked_text(name, why), f"{kind}:{name}:{entry.get('started_at')}"))
+        return None
+
+    def _timeout_step_broke(self, brief: Path, entry: dict, e: Exception) -> str:
+        """[ORCH-TIMEOUT-PARKS] setting it aside raised: the brief goes to failed/ from wherever it is, the queue stops."""
+        name = brief.name
+        entry["red"], entry["timeout_park"] = RED_OTHER, f"setting it aside failed ({type(e).__name__}: {e})"
+        for at in (brief, parked_dir() / name):
+            if at.exists():
+                _safe_move(at, QUEUE_FAILED / name)
+        print(f"[QUEUE] ⛔ {name}: {entry['timeout_park']} — the queue stops (ORCH-TIMEOUT-PARKS)")
+        return f"stop-on-failure:{name}"
+
+    def _push_timeout_alerts(self) -> None:
+        """[ORCH-TIMEOUT-PARKS] outside self.lock: a desktop toast may take its whole timeout. Never raises."""
+        alerts, self._timeout_alerts = self._timeout_alerts, []
+        for kind, text, key in alerts:
+            try:
+                print(f"[QUEUE] 🔔 {owner_push(kind, text, key=key)}")
+            except Exception as e:
+                print(f"[QUEUE] owner alert failed ({type(e).__name__}: {e}): {text}")
+
+    def _after_red(self, brief: Path, entry: dict, timeout: Optional[tuple] = None) -> Optional[str]:
         """[ORCH-QUEUE-PARK-RED-1] SD-2: a route ended red. Move its brief and return the pause reason, or None to keep
         firing. The verdict is the route's own record (route_record, red_kind). Called under self.lock."""
         name = brief.name
@@ -3445,6 +3769,11 @@ class QueueDaemon:
             return f"recheck-red:{name}"
         if kind == RED_PREFIRE:
             return self._set_aside_prefire(brief, name, stop_all)
+        if kind == RED_OTHER and timeout is not None:          # [ORCH-TIMEOUT-PARKS]
+            try:
+                return self._after_timeout(brief, entry, timeout)
+            except Exception as e:
+                return self._timeout_step_broke(brief, entry, e)
         if kind == RED_PRODUCT:
             record = route_record(name, entry.get("started_at"))
             safety = None
@@ -4180,6 +4509,12 @@ class QueueDaemon:
                 self._save_state()
             print(f"[QUEUE] log={log_path}")
 
+            before = None if timeout_parks_off() else merge_state(b_repo, batch_name)      # [ORCH-TIMEOUT-PARKS]
+            killed = read_kill()             # once more: the login check and the reading above took time
+            if killed is not None:
+                admission.release(claim)
+                self._wait_for_unkill(batch_name, killed)
+                continue
             self.main_repo = b_repo                  # [PARALLEL-ORCH-ROUTE-1] the side lane reads it from _run_route's poll
             try:
                 exit_code = self._run_route(cmd, batch_name, log_path)
@@ -4187,7 +4522,7 @@ class QueueDaemon:
                 self.main_repo = None
                 admission.release(claim)
 
-            self._finish_route(next_batch, batch_name, b_repo, start_time, log_path, exit_code)
+            self._finish_route(next_batch, batch_name, b_repo, start_time, log_path, exit_code, before=before, claim=claim)
             if self.status == "running" and self.config["cooldown_seconds"] > 0:
                 print(f"[QUEUE] Cooldown {self.config['cooldown_seconds']}s...")
                 time.sleep(self.config["cooldown_seconds"])
@@ -4196,12 +4531,15 @@ class QueueDaemon:
         print("[QUEUE] Daemon stopped.")
 
     def _finish_route(self, next_batch: Path, batch_name: str, b_repo: str, start_time: datetime, log_path: Path,
-                      exit_code: int, *, side: bool = False) -> None:
+                      exit_code: int, *, side: bool = False, before: Optional[dict] = None, claim=None) -> None:
         """A route has returned: its entry, its tray, its pause, Kanban auto-close and auto-push — run_loop's after-route
         block, moved here as it was (PARALLEL-ORCH-ROUTE-1) so the side lane's route ends the same way. `side` clears
-        the side lane's record instead of current_batch / current_process."""
+        the side lane's record instead of current_batch / current_process. `before` (merge_state just before the fire) and
+        `claim` (the fire's admission claim) are what a timeout is judged on; without them it stops the queue."""
         end_time = datetime.now()
         duration_s = (end_time - start_time).total_seconds()
+        timeout = None if exit_code in (0, EXIT_STOPPED, EXIT_HELD) else timeout_judgement(      # [ORCH-TIMEOUT-PARKS]
+            batch_name, start_time.isoformat(), b_repo, exit_code, log_path, before, claim)
 
         with self.lock:
             entry = {
@@ -4261,7 +4599,7 @@ class QueueDaemon:
             else:
                 # [ORCH-QUEUE-PARK-RED-1] SD-2: park a product red and keep firing independent work; one
                 # automatic re-check of an environment red; stop on everything else, as before.
-                pause = self._after_red(next_batch, entry)
+                pause = self._after_red(next_batch, entry, timeout)
                 # a brief _after_red left in queue/ (it moves, parks or re-checks it) still goes to failed/ —
                 # never fired twice; a no-op when it has moved (tests/test_queue_retire.py pins this site)
                 _safe_move(next_batch, QUEUE_FAILED / batch_name)
@@ -4270,7 +4608,8 @@ class QueueDaemon:
                 if pause:
                     if pause.startswith("stop-on-failure:"):
                         print(f"[QUEUE] stop_on_failure=true. Pausing queue.")
-                    self._mark_paused(pause)
+                    self._mark_paused(pause, detail=f"not set aside as out of time: {entry['timeout_park']}"
+                                      if entry.get("timeout_park") else None)   # [ORCH-TIMEOUT-PARKS] why it is not parked
 
             # ORCH-STDOUT-1 — post-route oracle. Reports; changes no state and no verdict.
             for v in check_gate_log_invariants([entry]):
@@ -4284,6 +4623,7 @@ class QueueDaemon:
                 self.current_process = None
             self._save_state()
 
+        self._push_timeout_alerts()              # [ORCH-TIMEOUT-PARKS]
         if exit_code == 0:                       # [KANBAN-AUTO-CLOSE-1] outside self.lock: it may wait on a lock
             said = auto_close(QUEUE_DONE / batch_name if (QUEUE_DONE / batch_name).exists() else next_batch,
                               batch_name, b_repo, log_path)
@@ -4960,6 +5300,14 @@ class QueueDaemon:
                         claim: Path, wall: dict) -> None:
         """The side lane's thread: the route, its claim released, then _finish_route(side=True). Never raises."""
         exit_code = -2
+        before = None if timeout_parks_off() else merge_state(repo, name)      # [ORCH-TIMEOUT-PARKS]
+        if read_kill() is not None:          # once more, as in run_loop: nothing fired, the brief stays in queue/
+            admission.release(claim)
+            self._side_say(f"{name} not fired — KILL present ({kill_file()})")
+            with self.lock:
+                self.side_batch = None
+                self._save_state()
+            return
         try:
             exit_code = self._run_route(cmd, name, log_path, wall=wall, side=True)
         except Exception as e:
@@ -4967,7 +5315,7 @@ class QueueDaemon:
         finally:
             admission.release(claim)
         try:
-            self._finish_route(brief, name, repo, start_time, log_path, exit_code, side=True)
+            self._finish_route(brief, name, repo, start_time, log_path, exit_code, side=True, before=before, claim=claim)
         except Exception as e:
             print(f"[QUEUE] 🛤 side lane: {name}: the after-route step failed — {type(e).__name__}: {e}")
         finally:

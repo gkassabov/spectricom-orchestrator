@@ -2905,7 +2905,8 @@ def handback_name_problems(filepath: Path) -> list[str]:
 # attempt = another brief naming the same row on its `## Kanban:` line that sits in queue/held/parked/ (a parked product
 # red) or in queue/failed/ with its newest route log's last FINAL STATUS saying FAIL(product). Not counted: a
 # BLOCKED(environment) red (and its automatic re-check), a prefire refusal (queue/held/prefire/), a re-gate (a
-# `## Re-gate of:` brief: gates only), anything merged. Per row, across stems (t3r1 → t3r1r → …). PREFIRE_REFIRE_CAP=off
+# `## Re-gate of:` brief: gates only), anything merged, a build parked because it ran out of time ([ORCH-TIMEOUT-PARKS];
+# D-S7CORE96-22, George 2026-12-24 10:01 ET: an attempt counts only when a patch was judged). Per row, across stems (t3r1 → t3r1r → …). PREFIRE_REFIRE_CAP=off
 # skips it.
 REFIRE_ENV = "PREFIRE_REFIRE_CAP"
 REFIRE_CAP = 2
@@ -2916,6 +2917,8 @@ _KANBAN_ROW_NUM = re.compile(r'\brows?\s+(\d{3,5})\b')
 _FINAL_LINE = re.compile(r'FINAL STATUS:[^\n]*')
 _LOG_TAIL = re.compile(r'^\d{8}-\d{6}\.log$')
 _PRODUCT_RED = "FAIL(product)"
+TIMEOUT_PARKED = "PARKED after a timeout"        # in the .reason of such a brief (queue_daemon.TIMEOUT_PARKED_PREFIX)
+TIMEOUT_REASON = re.compile(r"\S+ \S+: (?:SAFETY-tier build )?" + TIMEOUT_PARKED + r"\b")   # at its head: a quote is none
 
 
 def refire_off() -> bool:
@@ -2996,6 +2999,14 @@ def last_final_status(stem: str, repo: Optional[str]) -> tuple[Optional[str], Op
     return None, None
 
 
+def _parked_out_of_time(brief: Path) -> bool:
+    """[ORCH-TIMEOUT-PARKS] its `<stem>.reason` in the tray says it ran out of time; a reason that cannot be read: False."""
+    try:
+        return bool(TIMEOUT_REASON.match(brief.with_suffix(".reason").read_text(encoding="utf-8", errors="replace")))
+    except OSError:
+        return False
+
+
 def failed_attempts(filepath: Path) -> dict[str, list[str]]:
     """{row: [evidence, …]} — the failed attempts at each Kanban row the brief names (see REFIRE above)."""
     rows = kanban_rows(filepath)
@@ -3011,6 +3022,8 @@ def failed_attempts(filepath: Path) -> dict[str, list[str]]:
             if not shared:
                 continue
             if kind == "parked":
+                if _parked_out_of_time(p):
+                    continue
                 why = f"{p.stem} (parked red, queue/held/parked/)"
             else:
                 final, log = last_final_status(p.stem, queue_header(p).get("repo"))
