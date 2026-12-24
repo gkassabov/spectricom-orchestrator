@@ -164,6 +164,18 @@ def is_daemon_cmdline(argv: list) -> bool:
     return all(a.startswith("-") for a in rest[1:])
 
 
+def living_daemon(pid, proc: Path = Path("/proc")) -> bool:
+    """[STATE-FILE-OWNER-1] is `pid` a living queue daemon: a daemon run (is_daemon_cmdline), or the dashboard, which runs
+    the daemon's loop in a thread. A dead pid and any other program (a test run) are not."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        argv = [a for a in (proc / str(pid) / "cmdline").read_bytes().decode("utf-8", "replace").split("\0") if a]
+    except OSError:
+        return False
+    return is_daemon_cmdline(argv) or any(Path(a).name == "orch-dashboard.py" for a in argv[:4])
+
+
 def scan_daemon_pids(proc: Path = Path("/proc")) -> list:
     """[RESTART-SYSTEMD-UNIT-1] every live pid whose /proc/<pid>/cmdline is a daemon run (is_daemon_cmdline)."""
     out = []

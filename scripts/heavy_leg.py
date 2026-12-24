@@ -152,6 +152,35 @@ def now() -> str:
 SIDE_LANE_ENV = "HEAVY_LEG_SIDE_LANE"     # [HEAVY-LEG-SIDE-GATE-1] =off: the side lane's route is not read
 
 
+# [STATE-FILE-OWNER-1] S7-CORE-96 Lane OQ: on 2026-12-23 a test run had overwritten queue-state.json; it said "no route live",
+# and DA3's run started beside MP1's gate. A state whose pid is no living queue daemon says nothing about gates: the phase is
+# 'unknown', and for a lane leg that is a wait like a gate's (gate_phase, gate_phase_wait_s), never a start.
+STATE_OWNER_ENV = "HEAVY_LEG_STATE_OWNER"     # =off: the state is believed whoever wrote it, as before
+NOT_OWNED = "not the living daemon's"
+
+
+def state_not_owned(queue_state: Path, st: dict) -> str:
+    """Why this state is not the living daemon's, '' when it is. A test run's own state (ORCH_TEST_RUN = its pid) is its
+    own; a file other than the live one that names no pid is read as before."""
+    if os.environ.get(STATE_OWNER_ENV, "").strip().lower() == "off":
+        return ""
+    pid = st.get("pid")
+    if pid is None:
+        return "%s names no pid: %s" % (queue_state, NOT_OWNED) if Path(queue_state) == QUEUE_STATE else ""
+    if str(pid) == os.environ.get("ORCH_TEST_RUN", "").strip():
+        return ""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("_restart_daemon_owner", Path(__file__).resolve().parent / "restart_daemon.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return "" if mod.living_daemon(pid) else "%s was written by pid %s, %s" % (queue_state, pid, NOT_OWNED)
+
+
+def holds(phase: str, detail: str) -> bool:
+    """Does this phase hold a lane leg: a gate, or a state nobody can trust. An unreadable file holds nobody, as before."""
+    return phase == "gate" or (phase == "unknown" and NOT_OWNED in detail)
+
+
 def daemon_phase(queue_state: Path) -> tuple[str, str]:
     """(phase, detail): 'idle' | 'executor' (a route live, not yet in its gate) | 'gate' (a route in its pre-merge gate,
     or the nightly full gate) | 'unknown' (the state cannot be read — treated as live by the caller)."""
@@ -161,6 +190,9 @@ def daemon_phase(queue_state: Path) -> tuple[str, str]:
         return "unknown", "%s unreadable (%s)" % (queue_state, type(e).__name__)
     if not isinstance(st, dict):
         return "unknown", "%s is not a JSON object" % queue_state
+    foreign = state_not_owned(queue_state, st)
+    if foreign:
+        return "unknown", foreign
     if st.get("full_gate_running"):
         return "gate", "nightly full gate running (%s)" % str(st.get("full_gate_running"))[:80]
     # [HEAVY-LEG-SIDE-GATE-1] (S7-CORE-83 Lane B 2026-12-13): the daemon's side lane (PARALLEL-ORCH-ROUTE-1,
@@ -790,20 +822,21 @@ def wait_in_line(a, lock: Path, me: dict, st_path: Path, st: dict, wanted=None):
             if t >= look_at:
                 look_at = t + a.gate_poll
                 phase, det = daemon_phase(Path(a.queue_state))
-                if lane and phase == "gate" and pol == "refuse":
+                shut = holds(phase, det)                # [STATE-FILE-OWNER-1]
+                if lane and shut and pol == "refuse":
                     st["state"] = "refused"
                     say(st_path, st, "REFUSED — GATE PHASE: the daemon is in a gate (%s); a lane leg never runs beside a route "
                                      "or full gate (GATE-PHASE-MACHINE-CLEAR-1; %s); nothing run" % (det, why))
                     return None, EXIT_GATE_PHASE
-                if lane and phase == "gate" and not gate_on:
+                if lane and shut and not gate_on:
                     st["state"] = "waiting-gate"
                     say(st_path, st, "waiting — GATE PHASE: the daemon is in a gate (%s); a lane leg never runs beside a route "
                                      "or full gate (GATE-PHASE-MACHINE-CLEAR-1; %s); polling every %gs, in line, heavy.lock left "
                                      "free" % (det, why, a.gate_poll))
-                elif lane and phase != "gate" and gate_on:
+                elif lane and not shut and gate_on:
                     st["state"] = "waiting-lock"
                     say(st_path, st, "gate phase over after %ds (now %s: %s)" % (used[True], phase, det))
-                gate_on, detail = phase == "gate", det
+                gate_on, detail = shut, det
             if gate_on and lane:
                 if used[True] >= gate_max:
                     st["state"] = "refused"
@@ -815,7 +848,7 @@ def wait_in_line(a, lock: Path, me: dict, st_path: Path, st: dict, wanted=None):
             if not before:
                 fd = take_lock(lock, 0)
                 if fd is not None:
-                    if not lane or daemon_phase(Path(a.queue_state))[0] != "gate":
+                    if not lane or not holds(*daemon_phase(Path(a.queue_state))):
                         return fd, None
                     os.close(fd)                        # a gate began since the last look: back in line, the lock free
                     look_at = 0.0
@@ -880,6 +913,8 @@ def slot_line(lock: Path, queue_state: Path, queue_dir: Path) -> str:
     else:
         out += " · nobody in line"
     phase, detail = daemon_phase(queue_state)
+    if phase != "gate" and holds(phase, detail):         # [STATE-FILE-OWNER-1]
+        return out + " · no leg starts before the daemon has written its own state (%s)" % detail
     return out + (" · no leg starts before the gate ends (%s)" % detail if phase == "gate" else "")
 
 
@@ -977,7 +1012,7 @@ def gate_phase_hold(a, st_path: Path, st: dict):
     if a.gate_call:
         return None
     phase, detail = daemon_phase(Path(a.queue_state))
-    if phase != "gate":
+    if not holds(phase, detail):
         return None
     pol, wait, why = gate_phase_policy(a.config)
     if pol == "refuse":
@@ -996,7 +1031,7 @@ def gate_phase_hold(a, st_path: Path, st: dict):
             return EXIT_GATE_PHASE
         time.sleep(a.gate_poll)
         phase, d2 = daemon_phase(Path(a.queue_state))
-        if phase != "gate":
+        if not holds(phase, d2):
             st["state"] = "running-soon"
             say(st_path, st, "gate phase over after %ds (now %s: %s) — starting" % (time.monotonic() - t0, phase, d2))
             return None

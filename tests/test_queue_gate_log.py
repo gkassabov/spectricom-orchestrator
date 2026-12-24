@@ -299,7 +299,8 @@ class TestEveryRecordingPath:
             log_file = None
             while time.monotonic() < deadline:
                 log_file = (fire.d.current_batch or {}).get("log_file")
-                if log_file and "CANCEL-MARKER" in Path(log_file).read_text(errors="replace"):
+                # current_batch names the log a moment before _run_route creates it
+                if log_file and Path(log_file).exists() and "CANCEL-MARKER" in Path(log_file).read_text(errors="replace"):
                     break
                 time.sleep(0.05)
             else:

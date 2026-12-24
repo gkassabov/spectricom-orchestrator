@@ -16,17 +16,53 @@ ORCH-EXECUTOR-AUTH-PROBE-1 (S7-CORE-51): the daemon and run_batch ask executor_a
 logged in, and the real probe calls the claude CLI. Every test sees a stubbed ok unless it is marked
 @pytest.mark.executor_auth (tests/test_executor_auth.py stubs subprocess itself); EXECUTOR_AUTH_CHECKED and
 EXECUTOR_AUTH_PROBE are always removed, so a value inherited from a daemon-spawned gate or a shell never reaches a test.
+
+TESTS-OFF-LIVE-FOLDER-1 (S7-CORE-96): the modules that take their folder from the home folder (queue_daemon, admission,
+rate_limiter, slack_notify) are imported here first, with HOME at an empty folder of this run: their constants never name
+~/spectricom-orchestrator, so what is left when a test's own paths are undone is that empty folder, not the live one.
+tests/live_guard.py stops whatever still reaches the live folder, and a daemon loop that outlives its test fails that test.
 """
 
+import atexit
+import os
+import shutil
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 import pytest
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(1, str(ROOT / "tests"))
 
-import admission  # noqa: E402
-import executor_auth  # noqa: E402
+import live_guard  # noqa: E402
+
+SPARE = Path(tempfile.mkdtemp(prefix="orch-tests-"))          # this run's stand-in for the live folder
+atexit.register(lambda me=os.getpid(): os.getpid() == me and shutil.rmtree(SPARE, ignore_errors=True))   # not in a fork
+SPARE_ORCH = SPARE / "spectricom-orchestrator"
+for _d in ("queue/done", "queue/failed", "state", "logs"):
+    (SPARE_ORCH / _d).mkdir(parents=True)
+shutil.copytree(ROOT / "config", SPARE_ORCH / "config")
+os.environ["ORCH_TEST_RUN"] = str(os.getpid())                 # queue_daemon.TEST_RUN_VAR: a test's state is marked
+os.environ[live_guard.FILE_VAR] = str(SPARE / "touched.txt")
+os.environ["PYTHONPATH"] = os.pathsep.join([str(ROOT / "tests" / "guard_site"), *filter(None, [os.environ.get("PYTHONPATH")])])
+live_guard.install()
+
+_home = os.environ.get("HOME")
+os.environ["HOME"] = str(SPARE)
+try:
+    import admission  # noqa: E402
+    import executor_auth  # noqa: E402
+    import queue_daemon  # noqa: E402
+    import rate_limiter  # noqa: E402,F401
+    import slack_notify  # noqa: E402,F401
+finally:
+    if _home is None:
+        del os.environ["HOME"]
+    else:
+        os.environ["HOME"] = _home
 
 PLENTY = "MemTotal:       67108864 kB\nMemAvailable:   67108864 kB\n"   # 64 GiB available
 
@@ -36,6 +72,48 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "guards: the test fires with ORCH-TONI-GUARDS-1's guards as configured")
     config.addinivalue_line("markers", "executor_auth: the test runs executor_auth.probe itself (subprocess stubbed)")
     config.addinivalue_line("markers", "self_merge: the test runs the daemon's DEMOTION-SELF-MERGE check (937)")
+
+
+def end_left_loops(wait_s: float = 15.0) -> list:
+    """Every daemon loop still running in a thread is told to stop, its route ended; the names of those found."""
+    left = []
+    for t in threading.enumerate():
+        d = getattr(getattr(t, "_target", None), "__self__", None)
+        if not isinstance(d, queue_daemon.QueueDaemon):
+            continue
+        d.status = "stopped"
+        for proc in (d.current_process, d.side_process):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+        t.join(wait_s)
+        left.append(t.name + (" (did not end)" if t.is_alive() else ""))
+    return left
+
+
+def _failed(lines: list) -> None:
+    if lines:
+        pytest.fail("the live orchestrator folder was reached — tests/live_guard.py stopped it (by this test, or by a thread "
+                    "or process an earlier one left):\n" + "\n".join(lines), pytrace=False)
+
+
+@pytest.fixture(autouse=True)
+def _off_the_live_folder(monkeypatch):
+    """[TESTS-OFF-LIVE-FOLDER-1] `monkeypatch` first: this ends before the test's own paths are undone."""
+    n = len(live_guard.said())
+    yield
+    left = end_left_loops()
+    _failed(live_guard.said(n))
+    if left:
+        pytest.fail("a daemon loop outlived this test (%s): with the test's paths undone it would go on with the module's own. "
+                    "Stop it and join it in the test" % ", ".join(left), pytrace=False)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_pyfunc_call(pyfuncitem):
+    n = len(live_guard.said())
+    res = yield
+    _failed(live_guard.said(n))
+    return res
 
 
 @pytest.fixture(autouse=True)

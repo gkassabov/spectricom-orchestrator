@@ -40,7 +40,7 @@ Can also run standalone for testing:
   `status` line 1 names each repo's last full-gate result.
 """
 
-import os, re, sys, json, time, shlex, shutil, signal, threading, subprocess
+import contextlib, os, re, sys, json, time, shlex, shutil, signal, threading, subprocess
 from pathlib import Path
 from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Callable, Optional
@@ -414,6 +414,75 @@ def _read_json(path) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+# [STATE-FILE-OWNER-1] S7-CORE-96 Lane OQ: on 2026-12-23 at 20:23:22 ET a test's daemon loop (the gate's `pytest -q tests/`,
+# pid 1340527) wrote the live queue-state.json while the real daemon (680225) ran on. `status` said "paused", the nightly
+# was marked deferred, and the lanes' test line let a test run start beside a gate. Four things now:
+#  · a test run marks every state it writes (`test_run`; tests/conftest.py sets ORCH_TEST_RUN to its pid);
+#  · the running daemon reads the file's owner once a loop and once a heartbeat, and writes its own state back (one line);
+#  · it keeps a second copy, state/queue-state-own.json. A START refuses a state a test run wrote: the file is set aside as
+#    queue-state.json.refused-<time>, the own copy is loaded; with no own copy the start is a pause (STATE_REFUSED_REASON);
+#  · `status` says "unknown" when the state's pid is no living queue daemon.
+TEST_RUN_VAR = "ORCH_TEST_RUN"
+OWN_STATE_NAME = "queue-state-own.json"
+STATE_REFUSED_REASON = "start:state-refused"
+_TEST_LOG = re.compile(r"/pytest-of-[^/]+/|/pytest-\d+/")
+
+
+def test_run_mark() -> Optional[str]:
+    """[STATE-FILE-OWNER-1] the pytest pid this process belongs to, or None outside a test run."""
+    return os.environ.get(TEST_RUN_VAR, "").strip() or (str(os.getpid()) if "pytest" in sys.modules else None)
+
+
+test_run_mark.__test__ = False       # a name pytest would collect from a test file that imports it
+
+
+def written_by_test(st: dict) -> Optional[str]:
+    """[STATE-FILE-OWNER-1] why this state came from a test run, or None. A state older than the mark is known by its
+    routes' logs, which lie in a pytest folder."""
+    if st.get("test_run"):
+        return f"marked by test run {st['test_run']}"
+    for k in ("completed", "failed", "stopped", "held", "refused"):
+        for e in st.get(k) if isinstance(st.get(k), list) else []:
+            if isinstance(e, dict) and _TEST_LOG.search(str(e.get("log_file") or "")):
+                return f"{e.get('file')} has its log in a test folder"
+    return None
+
+
+def own_state_file() -> Path:
+    return ORCH_DIR / "state" / OWN_STATE_NAME
+
+
+def refuse_test_state() -> tuple[Optional[str], bool]:
+    """[STATE-FILE-OWNER-1] before a daemon start loads anything: (the line to print, was the queue's memory restored?).
+    (None, True) when the state is not a test run's, and inside a test run, whose daemons load their own states."""
+    st = _read_json(QUEUE_STATE)
+    why = None if test_run_mark() else written_by_test(st)
+    if not why:
+        return None, True
+    aside = QUEUE_STATE.with_name(f"{QUEUE_STATE.name}.refused-{datetime.now():%Y%m%d-%H%M%S}")
+    os.replace(QUEUE_STATE, aside)
+    own = _read_json(own_state_file())
+    good = bool(own) and not written_by_test(own)
+    if good:
+        _write_json_atomic(QUEUE_STATE, own)
+    return (f"{QUEUE_STATE.name} REFUSED — {why} (pid {st.get('pid')}, {st.get('updated_at')}); set aside as {aside.name}; "
+            + (f"loaded the daemon's own copy of {own.get('updated_at')}" if good else
+               "no copy of the daemon's own: it starts without its history and PAUSED")), good
+
+
+def state_unknown(st: dict) -> Optional[str]:
+    """[STATE-FILE-OWNER-1] why `st` does not say what the running daemon does, or None: its pid is no living queue daemon.
+    No pid (an old or empty state), a stopped daemon and a test run's own daemon are read as before."""
+    pid = st.get("pid")
+    if pid is None or st.get("daemon_status") in (None, "stopped") or str(pid) in (str(os.getpid()), test_run_mark()):
+        return None
+    try:
+        ok = _restart_daemon().living_daemon(pid)
+    except Exception:                    # the owner cannot be asked: the old reading
+        return None
+    return None if ok else f"it was written by pid {pid}, which is not a living queue daemon"
 
 
 def read_persisted_state() -> dict:
@@ -897,6 +966,9 @@ def start_heartbeat(daemon, every_s: Optional[float] = None, stop: Optional[thre
                 beat(daemon)
             except Exception as e:   # never takes the daemon down
                 print(f"[QUEUE] 💓 heartbeat not written ({e})")
+            step = getattr(daemon, "_own_state_step", None)      # [STATE-FILE-OWNER-1] also while a route or gate runs
+            if step is not None:
+                step()
             if stop.wait(every if daemon.is_daemon else min(every, 1)):
                 return
 
@@ -2820,6 +2892,9 @@ class QueueDaemon:
         self._died = []                  # [OUTAGE-PUSH-1] [(route, repo)] whose dead marker this start cleared
         self._outage_nightly = set()     # [OUTAGE-PUSH-1] (repo, day) the outage alert already names
         self._finish_red_at = None       # [FINISH-RED-WAKE-1] monotonic time of the last finish-red scan
+        self._state_saved = False        # [STATE-FILE-OWNER-1] has this daemon written its state once?
+        self._cancel_early = None        # [CANCEL-BEFORE-PROCESS-1] the brief cancelled before its process was recorded
+        self.memory_lost = False         # [STATE-FILE-OWNER-1] a start that refused the state and had no copy of its own
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -2895,9 +2970,39 @@ class QueueDaemon:
                 data.update({k: prior.get(k) for k in DAEMON_OWNED_KEYS})
                 # [EXECUTOR-DEFAULT-1] the model/effort on disk are the ones the DAEMON resolved
                 data["config"] = {**self.config, **_executor_of(prior)}
+            mark = test_run_mark() or (None if self.is_daemon else prior.get("test_run"))   # [STATE-FILE-OWNER-1]
+            if mark:
+                data["test_run"] = mark
             _write_json_atomic(QUEUE_STATE, data)
+            self._state_saved = bool(self.is_daemon)
+            if self.is_daemon and own_state_file().parent.is_dir():
+                _write_json_atomic(own_state_file(), data)
         except Exception:
             pass
+
+    def _own_state_step(self) -> Optional[str]:
+        """[STATE-FILE-OWNER-1] queue-state.json is the running daemon's. One that carries another pid or another start, or a
+        test run's mark, was written by somebody else: this daemon's own state goes back at once, one line says so.
+        A CLI call keeps the daemon's pid and start (DAEMON_OWNED_KEYS). Never raises; returns the line, None when fine."""
+        try:
+            if not (self.is_daemon and self._state_saved) or self.status == "stopped" or not self.lock.acquire(timeout=5):
+                return None
+            try:
+                st = _read_json(QUEUE_STATE)
+                if (st.get("pid"), st.get("started_at")) == (os.getpid(), self.started_at) and (
+                        not st.get("test_run") or test_run_mark()):
+                    return None
+                self._save_state()
+            finally:
+                self.lock.release()
+            said = (f"it said {st.get('daemon_status')} ({st.get('paused_reason') or '-'}), pid {st.get('pid')}, written "
+                    f"{st.get('updated_at')}" if st else "it was missing or not readable")
+            line = f"{QUEUE_STATE.name} was not this daemon's (pid {os.getpid()}): {said} — own state written back"
+            print(f"[QUEUE] ⚠ {line}")
+            return line
+        except Exception as e:                     # never takes the daemon down
+            print(f"[QUEUE] ⚠ the owner of {QUEUE_STATE.name} was not checked ({e})")
+            return None
 
     def _scan_queue(self):
         """The queued briefs in fire order. [STEM-TIER-ORDER-1] (Kanban 1429): by tier first — a `tier=` on the brief's
@@ -3077,6 +3182,8 @@ class QueueDaemon:
                     self.current_process.wait(timeout=10)
                 except subprocess.TimeoutExpired:
                     self.current_process.kill()
+            if self.current_batch and self.current_process is None:
+                self._cancel_early = self.current_batch["file"]      # [CANCEL-BEFORE-PROCESS-1] _run_route ends it
             if self.current_batch:
                 batch_file = QUEUE_DIR / self.current_batch["file"]
                 _safe_move(batch_file, QUEUE_FAILED / batch_file.name)
@@ -3856,6 +3963,8 @@ class QueueDaemon:
         # [ORCH-CONTROL-SCOPE-1] C7b then C2: a dead route's tree is made safe, and a start with work
         # queued fires nothing until told (L-46) — `resume`, or a start with --start-running.
         held = self._recover_dead_routes()
+        if self.memory_lost and not held:            # [STATE-FILE-OWNER-1]
+            held = STATE_REFUSED_REASON
         queued = len(self._scan_queue())
         down = outage_since(self.prior_beat, datetime.now())          # [OUTAGE-PUSH-1]
         kept = outage_kept_pause(prior, prior_req) if down else None
@@ -3878,6 +3987,9 @@ class QueueDaemon:
                    if held.startswith("start:route-branch:") else "is dirty and was left as it is")
             start = (f"PAUSED ({held}) — a dead route's repo {why}; nothing fires "
                      f"until `python3 queue_daemon.py resume`")
+            if held == STATE_REFUSED_REASON:         # [STATE-FILE-OWNER-1]
+                start = (f"PAUSED ({held}) — a test run had written {QUEUE_STATE.name} and there is no copy of the daemon's "
+                         f"own; nothing fires until `python3 queue_daemon.py resume`")
         elif queued and not self.start_running:
             self._mark_paused(START_PAUSED_REASON, say=False)
             start = (f"{queued} brief(s) queued — PAUSED ({START_PAUSED_REASON}); nothing fires until "
@@ -3909,6 +4021,7 @@ class QueueDaemon:
         self._tell_outage(down, no_resume)                            # [OUTAGE-PUSH-1]
 
         while self.status != "stopped":
+            self._own_state_step()                                       # [STATE-FILE-OWNER-1]
             self._poll_control()
             self._send_pause_notice()
             self._dry_step()                                         # [QUEUE-DRY-LINE-1]
@@ -3959,6 +4072,7 @@ class QueueDaemon:
             start_time = datetime.now()
 
             with self.lock:
+                self._cancel_early = None                # [CANCEL-BEFORE-PROCESS-1] a cancel is for the fire it was given in
                 self.current_batch = {
                     "file": batch_name,
                     "started_at": start_time.isoformat()
@@ -4675,7 +4789,18 @@ class QueueDaemon:
                 if side:
                     self.side_process = proc
                 else:
-                    self.current_process = proc
+                    # [CANCEL-BEFORE-PROCESS-1] S7-CORE-96: a cancel given between the spawn and this line found no process to
+                    # end; the route ran on and was recorded a second time, as passed. It is ended here.
+                    with getattr(self, "lock", None) or contextlib.nullcontext():
+                        self.current_process = proc
+                        early = getattr(self, "_cancel_early", None) == batch_name
+                    if early:
+                        print(f"[QUEUE] {batch_name}: cancelled before its process was recorded — ended now")
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=10)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
                 deadline = ROUTE_CLOCK() + timeout
                 while True:
                     try:
@@ -4956,7 +5081,11 @@ def short_status(r: dict) -> dict:
 
 def main(argv: list) -> int:
     if not argv or argv == ["--start-running"]:
+        said, kept = refuse_test_state()     # [STATE-FILE-OWNER-1] before the load
+        if said:
+            print(f"[QUEUE] ⛔ {said}")
         d = QueueDaemon()
+        d.memory_lost = not kept
         d.start_running = bool(argv)   # [ORCH-CONTROL-SCOPE-1] C2
         start_auth_watch(d)            # [EXECUTOR-AUTH-WATCH-1] beside the loop, routes running or not
         start_clock_watch(d)           # [DAEMON-CLOCK-STEP-WATCH-1] beside the loop too
@@ -5052,6 +5181,10 @@ def main(argv: list) -> int:
         # [ORCH-CONTROL-SCOPE-1] C6: `--json` prints the JSON alone, for a machine reader.
         # [ORCH-LANE-1] O2: a paused daemon's notice — next brief, the resume command — on line 1 too.
         st = read_persisted_state()
+        said_by = {k: st.get(k) for k in ("daemon_status", "paused_reason", "paused_at")}
+        unknown = state_unknown(st)                # [STATE-FILE-OWNER-1]
+        if unknown:
+            st = {**st, "daemon_status": "unknown", "paused_reason": None, "paused_at": None}
         notice = pause_notice_for(st)
         # [ORCH-GATE-COST-1] D4: and each repo's last full-gate result, from state/full-gate-<repo>.json.
         summary = full_gate_summary()
@@ -5079,6 +5212,10 @@ def main(argv: list) -> int:
         strand = stranded_record()                 # [LANE-STRANDED-LINE-1]
         lead = " | ".join(s for s in (safety_parked_line(safety_parked_files(parked)),   # [SAFETY-RED-PARK-1]
                                       stranded_line(strand), queue_dry_line(st)) if s)   # [QUEUE-DRY-LINE-1]
+        if unknown:                                # [STATE-FILE-OWNER-1]
+            lead = (f"⚠ the daemon's state is UNKNOWN — {QUEUE_STATE.name} says {said_by['daemon_status']} "
+                    f"({said_by['paused_reason'] or '-'}), but {unknown}; a running daemon writes its own back within "
+                    f"{HEARTBEAT_EVERY_S} s" + (f" | {lead}" if lead else ""))
         if argv[1:] != ["--json"]:
             print((f"{lead} | " if lead else "") + status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
@@ -5092,6 +5229,8 @@ def main(argv: list) -> int:
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
+        if unknown:
+            r["state_unknown"], r["state_says"] = unknown, said_by     # [STATE-FILE-OWNER-1]
         r["pause_notice"] = notice
         r["full_gate"] = summary
         r["stop_marker"] = stops   # [TICK-STOP-MARKER-1] [] when none
@@ -5179,14 +5318,18 @@ DAEMON_SINGLETON_VAR = "ORCH_DAEMON_SINGLETON"
 DAEMON_START_ARGVS = ([], ["--start-running"])
 
 
-def _daemon_scan(proc: Path) -> list:
-    """scripts/restart_daemon.py's scan_daemon_pids, loaded from beside this file (never another checkout's)."""
+def _restart_daemon():
+    """scripts/restart_daemon.py, loaded from beside this file (never another checkout's)."""
     import importlib.util
     spec = importlib.util.spec_from_file_location("_restart_daemon_singleton",
                                                   Path(__file__).resolve().parent / "scripts" / "restart_daemon.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.scan_daemon_pids(proc)
+    return mod
+
+
+def _daemon_scan(proc: Path) -> list:
+    return _restart_daemon().scan_daemon_pids(proc)
 
 
 def singleton_refusal(argv: list, proc: Path = Path("/proc"), me: Optional[int] = None, scan=None,
