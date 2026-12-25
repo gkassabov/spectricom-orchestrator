@@ -398,7 +398,10 @@ repos:
     # (4 workers): 1252 287.9 s, 1207 435.3 s — and 1207's run was red on the two pins that escaped it
     # (visit-start-2-layout, scribe-render-loop). Catches 3 of the 5 escaped pins; the other 2 sit 3 hops away
     # (`3` would add +299…+854 files). Selection ~1.5 s per route.
-    unit_related_hops: 2
+    # D-S7CORE98-11 (George 2026-12-25 10:24 ET "Q98-16, 17 - yes!"): one hop again, on the test system. The full test at
+    # night covers the rest. Measured 12-25: of 353 builds since 12-07, 4 would have merged with a red that only hop 2
+    # found. Back to 2 = this one line.
+    unit_related_hops: 1
     unit_related_literals: true
     # GATE-RELATED-LINKS-1 (a) (weekly retro 12-04→12-11 §6 fix 3, E-5 as code; George 2026-12-11 "agree with recom",
     # RA-3): a test importing the same mock / fixture / seed helper as a test the branch changes (or a helper the branch

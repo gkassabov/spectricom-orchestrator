@@ -134,9 +134,9 @@ class TestLiterals:
 
 
 class TestShippedConfig:
-    def test_c1_clinical_mp_runs_two_hops_and_the_literal_read(self):
+    def test_c1_clinical_mp_runs_one_hop_and_the_literal_read(self):
         c = yaml.safe_load((ROOT / "config" / "repos.yaml").read_text())["repos"]
-        assert c["clinical-mp"]["unit_related_hops"] == 2
+        assert c["clinical-mp"]["unit_related_hops"] == 1  # D-S7CORE98-11, George 2026-12-25 (was 2, O-3 of 12-07)
         assert c["clinical-mp"]["unit_related_literals"] is True
         for name, repo in c.items():
             if name != "clinical-mp":
