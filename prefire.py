@@ -3720,10 +3720,12 @@ def _pin_judge(filepath: Path) -> tuple[list[str], Optional[str]]:
     before = {t: len(fs - set(changes)) for t, fs in hits.items()}      # the "too common" cut stays on this count
     if not pin_resolve_off():
         spec = pin_specifier_targets(changes, globs)
+        texts = canon_assert.files_at(Path(q.path), q.merge_target,          # [PREFIRE-READ-ONCE-1]
+                                      sorted(set().union(*(fs for t, fs in hits.items() if t in spec))))
         for term in [t for t in hits if t in spec]:
             keep = set()
             for f in hits[term]:
-                text = canon_assert.git(Path(q.path), "show", "%s:%s" % (q.merge_target, f))
+                text = texts[f]
                 if text is None or pin_specifier_reaches(f, text, term, spec[term]):
                     keep.add(f)
                 else:
@@ -4766,9 +4768,10 @@ def guard_test_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list,
     added = [(p, b) for p in changed for b in changes[p]["plus"]
              if not _PIN_IMPORT_LINE.search(b) and not _PIN_NO_BODY.match(b)]
     held: dict = {}
-    texts: dict = {}
+    texts = canon_assert.files_at(Path(q.path), q.merge_target, guards)      # [PREFIRE-READ-ONCE-1]
     for f in guards:
-        texts[f] = _floor_git(q.path, "show", "%s:%s" % (q.merge_target, f))
+        if texts[f] is None:                                                 # git's own reason, as before: raises, or ""
+            texts[f] = _floor_git(q.path, "show", "%s:%s" % (q.merge_target, f))
         for m in _GUARD_NAME.finditer(texts[f]):
             if _GUARD_CODE_NAME.search(m.group(1).strip("_.-")):
                 held.setdefault(m.group(1), set()).add(f)
@@ -4916,10 +4919,12 @@ def call_count_judge(filepath: Path, changes: dict, q, entry: dict, rule8: list,
             SCANCALLS_RULE, len(calls))
     names = _floor_grep(q.path, q.merge_target, sorted(reach), list(calls))
     hits: dict = {}
+    texts = canon_assert.files_at(Path(q.path), q.merge_target,              # [PREFIRE-READ-ONCE-1]
+                                  sorted(set().union(*names.values())))
     for name, fs in names.items():                 # named as a call, a spied / mocked name or a member: not prose
         rx = re.compile(r"(?<![\w$])%s\s*\(|['\"]%s['\"]|\.%s(?![\w$])" % ((re.escape(name),) * 3))
         for f in fs:
-            text = canon_assert.git(Path(q.path), "show", "%s:%s" % (q.merge_target, f)) or ""
+            text = texts[f] or ""
             if rx.search(text):
                 hits.setdefault(name, set()).add(f)
     per_file: dict = {}

@@ -48,6 +48,7 @@ core_brief_set() and nowhere else.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -412,6 +413,49 @@ def git(repo: Path, *args: str) -> Optional[str]:
     return r.stdout.strip() if r.returncode == 0 else None
 
 
+# [PREFIRE-READ-ONCE-1] {repo: (sha, {path: text or None})}: the files of one commit, each read once. Keyed by the commit's
+# sha, never by a branch name: a merge target that moves gives a new sha and an empty memory, so no old text can answer.
+_files_at: dict = {}
+
+
+def files_at(repo: Path, ref: str, paths) -> dict:
+    """{path: what `git(repo, "show", "<ref>:<path>")` gives} for every path, by one `git cat-file --batch`.
+
+    prefire read the test files of a merge target one `git show` at a time, the same file once per term: 2,553 calls for the
+    1,695 files of wave BM1 (S7-CORE-99, 2026-12-25), each of them judged by the live-git guard while a build runs. What the
+    batch does not answer as a plain file (a path not in the commit, a folder, bytes that are no text, a name with a line
+    break, a git that fails) is read the old way, one by one, with the old answer."""
+    paths = list(dict.fromkeys(paths))
+    sha = git(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}") if paths else None
+    if not sha:
+        return {p: git(repo, "show", "%s:%s" % (ref, p)) for p in paths}
+    known = _files_at.get(str(repo))
+    if known is None or known[0] != sha:
+        known = _files_at[str(repo)] = (sha, {})            # one commit per repo is kept: a long-lived process does not grow
+    texts = known[1]
+    ask = [p for p in paths if p not in texts and "\n" not in p]
+    if ask:
+        r = subprocess.run(["git", "-C", str(repo), "cat-file", "--batch"], capture_output=True,
+                           input="".join("%s:%s\n" % (sha, p) for p in ask).encode("utf-8", "surrogateescape"))
+        out, at = r.stdout if r.returncode == 0 else b"", 0
+        for p in ask:
+            end = out.find(b"\n", at)
+            head = out[at:end].split(b" ") if end >= 0 else []
+            if len(head) != 3 or not head[2].isdigit():     # "<name> missing": nothing follows it
+                at = end + 1 if end >= 0 else len(out)
+                continue
+            body, at = out[end + 1:end + 1 + int(head[2])], end + 2 + int(head[2])
+            if head[1] == b"blob" and len(body) == int(head[2]):
+                try:
+                    texts[p] = io.TextIOWrapper(io.BytesIO(body)).read().strip()      # read as subprocess text=True reads it
+                except UnicodeDecodeError:
+                    pass
+    for p in paths:
+        if p not in texts:
+            texts[p] = git(repo, "show", "%s:%s" % (sha, p))
+    return {p: texts[p] for p in paths}
+
+
 def git_head(repo: Path) -> Optional[str]:
     return git(repo, "rev-parse", "HEAD")
 
@@ -510,6 +554,16 @@ def _subject(repo: Path, sha: str) -> str:
     return git(repo, "log", "-1", "--format=%s", sha) or ""
 
 
+# [RETIRE-OWN-COMMIT-1] what git's own reflog calls a step that adds no commit of the branch's own
+_NO_OWN_COMMIT = re.compile(r"^(?:branch: |reset: |checkout: |.*: Fast-forward$)")
+
+
+def _own_commit(repo: Path, branch: str) -> Optional[bool]:
+    """Did `branch` ever get a commit of its own? From its reflog; None when it has none to read (expired)."""
+    steps = [l for l in (git(repo, "reflog", "show", "--format=%gs", f"refs/heads/{branch}") or "").splitlines() if l.strip()]
+    return any(not _NO_OWN_COMMIT.match(s) for s in steps) if steps else None
+
+
 def _landed(repo: QueueRepo, branch: str) -> Optional[tuple[str, str, str]]:
     """(commit, subject, evidence) if `branch` is already on repo's merge target, else None.
 
@@ -537,10 +591,13 @@ def _landed(repo: QueueRepo, branch: str) -> Optional[tuple[str, str, str]]:
             return sha, _subject(repo.path, sha), "reflog merge into " + target
 
     # 3 · the branch ref itself, still there and wholly contained in the merge target. Last,
-    #     because it is the one detector that cannot distinguish a merged fast-forward from a
-    #     branch that was created and never committed to.
+    #     because the ref alone cannot distinguish a merged fast-forward from a branch that was
+    #     created and never committed to. [RETIRE-OWN-COMMIT-1] The branch's reflog can: RN1's build
+    #     died with the disk before its first commit (2026-12-24 23:17 ET), its branch stood at main,
+    #     and the next daemon start retired a safety repair as "already merged". Without a reflog to
+    #     read (expired) the ref answers as before.
     tip = git(repo.path, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
-    if tip and _is_ancestor(repo.path, tip, target):
+    if tip and _is_ancestor(repo.path, tip, target) and _own_commit(repo.path, branch) is not False:
         return tip, _subject(repo.path, tip), f"branch ref merged into {target}"
 
     return None
