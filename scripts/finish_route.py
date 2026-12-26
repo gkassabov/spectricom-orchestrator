@@ -35,6 +35,12 @@ before the enqueue; one present ⇒ a red, nothing (more) minted or enqueued. La
 [FINISH-NO-LEGS-SAME-PATCH-1] S7-CORE-85: step 1 writes the patch's sha256 to <work>/legs/patch.sha256 after the legs
 pass; --no-legs reads it and is a red when it is missing or names another patch (the legs' logs were read as this
 patch's results — a patch re-cut after its legs could ride them).
+[NO-LEGS-RAN-RECORD-1] S7-CORE-99 Lane OR101 (Kanban 2537; D-S7CORE98-09): that mark outlived a later dry run that went red or was
+killed, so --no-legs minted on it. The mark is now taken away before step 1 does anything, and <work>/legs/legs.ran.json beside it
+holds each leg that ran: its command, what was expected, its exit, the counts of its log, written as each one ends, and "ended" only
+after the last. --no-legs goes on only when it says ended, every leg ended as expected, and the spec's legs, the patch and the base
+patches are the ones it names; anything else is a red, but a mark with no record at all (a dry run older than this): BLOCKED, exit 3,
+no try used, "run finish.sh dry". {LEG:<name>} and what the brief says ran are read from it, never from the spec.
 [LANE-STRANDED-LINE-1] S7-CORE-85 Lane ORCH4 (dream DR-2026-12-16-1): FL4 stopped at `--dry` 12-15 18:3x and nothing
 said so. Each stage — `dry started`, `dry PASS`, `started`, `minted`, `enqueued`, `red at step <n>` (`dry red …`) — is
 appended as one JSON line to the spec's `stage_log` (default `<briefs_dir>/../finish-stages.jsonl`) and as one line to
@@ -152,13 +158,15 @@ RULE #8 line to write. SW1 12-21 15:16 (CALLS 11 after 10 min of legs), SIM14 14
 FINISH_PREVIEW_AUTHOR_LINES=off skips both, said.
 [LEG-ENV-SIGNAL-1] a leg result scripts/leg_env.py marked FLAKY is copied into the DRY RUN block; no switch.
 [FINISH-SHORT-PATH-1] S7-CORE-94 Lane ORC (George 2026-12-22 18:09 ET "all recs", D-S7CORE93-02): a spec with
-`"pre_queue": "short"` asks to run only the `compile` leg and the source guards before the queue. scripts/pre_queue.py
-reads the patch, the brief's header lines and the row files, and says full for a safety or privacy route; then, and
-without that key, every step is as before. On the short path the other legs are not run (their {LEG:<name>} says so); a
-DRYWHEN run the patch calls for still runs; every test file prefire names (PIN, CALLS, MOUNT, SIT), the spec's `ran` file
+`"pre_queue": "short"` asks for the short path. scripts/pre_queue.py reads the patch, the brief's header lines and the row
+files, and says full for what it cannot read; then, and without that key, every step is as before. [NO-OLD-TEST-BEFORE-QUEUE-1]
+(George 2026-12-25 09:57 ET, D-S7CORE98-09) On the short path the type check and the route's own new tests (`red`, `green`) run, and
+no older test: the source guards and the other legs are left to the route gate (their {LEG:<name>} says so). As before a
+DRYWHEN run prefire demands of this patch still runs, by run_leg, and the brief says which older check that was;
+every test file prefire names (PIN, SCANLIT, GUARD, CALLS, MOUNT, SIT), the spec's `ran` file
 and the callset are written into the brief as tests for the gate: one RULE #8 line each, one DRY RUN line and a
 `## GATE TESTS` section, which the route gate adds to what it runs (orchestrator.py GATE-NAMED-TESTS-1). Nothing says
-"ran" for a test that did not. Source guards that cannot be listed or are switched off are a red. --no-legs after a
+"ran" for a test that did not. A `prefire --pins` that gives no list is a red. --no-legs after a
 short dry needs the short path again: the full set was never run. FINISH_SHORT_PATH=off: the full set, said.
 
 [FINISH-OVERLAP-FIRST-1] S7-CORE-94 Lane ORC (L-926): before the mint, scripts/patch_overlap.py names each other lane that is
@@ -192,6 +200,7 @@ clean), 1 a red, 2 usage,
 (FINISH-SINGLE-RUN-1: nothing run).
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -296,8 +305,10 @@ _LIVE_TEST = re.compile(r"(?:^|/)sit/|playwright", re.IGNORECASE)
 _SIT_REFUSED = re.compile(r"sit/\*\)(?:(?!;;).)*?\bexit\s+[1-9]", re.DOTALL)
 _SECTION = re.compile(r"^#{1,2}[ \t]")
 # [FINISH-SHORT-PATH-1]
-SHORT_LEG = "compile"
-SHORT_NOT_RUN = "not run before the queue (short path, D-S7CORE93-02): the route gate runs it"
+SHORT_LEG = "compile"                         # a spec without it takes the full set
+SHORT_LEGS = (SHORT_LEG, "red", "green")      # [NO-OLD-TEST-BEFORE-QUEUE-1] what runs on the short path
+LEGS_RAN = "legs.ran.json"                    # [NO-LEGS-RAN-RECORD-1]
+SHORT_NOT_RUN = "not run before the queue (short path, D-S7CORE98-09): the route gate runs it"
 GATE_TESTS_HEAD = "## GATE TESTS (named by the author for the route gate; short path, D-S7CORE93-02)"
 _SHORT_NAMED = re.compile(r"^(PIN|SCANLIT|GUARD|CALLS|MOUNT) ❌ .*? — ([^\s(]+\.\w+)(?=\s|:|$)")
 _JUDGED = re.compile(r"^##[ \t]+(?:DRY RUN \(pasted\)|RULE #8)[ \t]*$")
@@ -783,6 +794,8 @@ class Finisher:
         self.short = False                                     # [FINISH-SHORT-PATH-1] set by path_check
         self.short_why = ""
         self.gate_tests: list = []
+        self.legs_ran: list = []                               # [NO-LEGS-RAN-RECORD-1] the legs that really ran
+        self.older_ran: list = []                              # [NO-OLD-TEST-BEFORE-QUEUE-1] the DRYWHEN runs of this run
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def py(self, kind: str, script: str, *args, log: Optional[str] = None) -> tuple:
@@ -923,13 +936,16 @@ class Finisher:
     def step_guards(self) -> None:
         """[FINISH-GUARDS-FIRST-1] the repo's source-guard tests over this patch, before every other leg."""
         leg = self.s.get("guard_leg") or self.s.get("pin_leg")
-        if self.no_legs or not leg or not self.previewed:
+        if self.no_legs or not (leg or self.short) or not self.previewed:
             return
         log = self.work / "legs" / "guards.log"
         ran = self.work / "legs" / "guards.files"                   # [FINISH-SHORT-PATH-1] what --no-legs reads
         ran.unlink(missing_ok=True)
         ran.with_name("guards.said").unlink(missing_ok=True)        # [SHORT-PATH-RESULT-1]
         log.unlink(missing_ok=True)                                 # a line of an earlier run is not this run's
+        if self.short:                                              # [NO-OLD-TEST-BEFORE-QUEUE-1]
+            self.say("· step 1 guards: short path — the source-guard tests are named for the route gate, none runs here")
+            return
         if os.environ.get(GUARDS_VAR, "").strip().lower() == "off":
             self.say("· step 1 guards: %s=off — the source-guard tests run with the other legs only, said" % GUARDS_VAR)
             return
@@ -938,9 +954,6 @@ class Finisher:
         brief.write_text(without_judged(self.copy.read_text(encoding="utf-8")), encoding="utf-8")
         got = self.pins(brief, "guards.out")
         if got is None:
-            if self.short:                                          # [FINISH-SHORT-PATH-1]
-                raise Red("1 legs", "the short path runs the source guards before the queue, and prefire gave no list of "
-                          "them; nothing else ran (FINISH-SHORT-PATH-1)")
             self.say("· step 1 guards: not listed, so not run first — the other legs run as before, said")
             return
         cwd = leg.get("cwd")
@@ -1083,7 +1096,65 @@ class Finisher:
             self.say("· step 0 preview: this red is not kept (%s)" % e)
         raise Red("0 preview", words)
 
+    # -- [NO-LEGS-RAN-RECORD-1] ------------------------------------------------------------------------------------
+    def leg_set(self) -> list:
+        return [[str(l.get("name")), str(l.get("cmd")), str(l.get("cwd") or ""), str(l.get("expect", "pass"))]
+                for l in self.s.get("legs") or []]
+
+    def patch_digests(self) -> list:
+        out = []
+        for p in [self.s["patch"], *self.s["base_patches"]]:
+            try:
+                out.append(hashlib.sha256(Path(os.path.expanduser(str(p))).read_bytes()).hexdigest())
+            except OSError:
+                out.append("unread")
+        return out
+
+    def forget_legs(self) -> None:
+        """No earlier run's legs count from here on, however this run ends."""
+        try:
+            for name in ("patch.sha256", LEGS_RAN):
+                (self.work / "legs" / name).unlink(missing_ok=True)
+        except OSError as e:
+            raise Red("1 legs", "the mark of the last leg run cannot be taken away (%s); nothing ran" % e)
+
+    def write_legs(self, rec: dict) -> None:
+        f = self.work / "legs" / LEGS_RAN
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_name(f.name + ".tmp")
+            tmp.write_text(json.dumps(rec, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+            os.replace(tmp, f)
+        except OSError as e:
+            raise Red("1 legs", "what ran cannot be written down (%s)" % e)
+
+    def read_legs(self) -> dict:
+        """The record of the dry run whose legs --no-legs takes over; a Red when it does not carry this route as it is now."""
+        f, again = self.work / "legs" / LEGS_RAN, " — run the legs again (NO-LEGS-RAN-RECORD-1)"
+        try:
+            rec = json.loads(f.read_text(encoding="utf-8"))
+            well = rec["ended"] is True and all(type(r["exit"]) is int and (r["exit"] == 0) == (r["expect"] != "fail") for r in rec["ran"])
+            ran, was = [[r["name"], r["cmd"], r["cwd"], r["expect"], str(r["said"])] for r in rec["ran"]], rec["legs"]
+            patches, short = rec["patches"], rec["short"]
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise Red("1 legs", "--no-legs, but %s does not say which legs ran (%s)%s" % (f, type(e).__name__, again))
+        if not well:
+            raise Red("1 legs", "--no-legs, but %s records a leg run that was cut off or did not end as expected%s" % (f, again))
+        if was != self.leg_set():
+            raise Red("1 legs", "--no-legs, but the legs that ran (%s) are not the spec's legs, commands and expectations now (%s)%s"
+                      % (", ".join(str(l[0]) for l in was) or "none", ", ".join(l[0] for l in self.leg_set()), again))
+        if short is not self.short:
+            raise Red("1 legs", "--no-legs, but the dry run took the %s path and this run takes the %s one%s"
+                      % (*(("short", "full") if short else ("full", "short")), again))
+        if [r[:4] for r in ran] != [l for l in was if not short or l[0] in SHORT_LEGS]:
+            raise Red("1 legs", "--no-legs, but %s does not hold every leg of the spec%s" % (f, again))
+        if patches != self.patch_digests():
+            raise Red("1 legs", "--no-legs, but the patch or a base patch is not the one the legs ran on%s" % again)
+        return rec
+
     def step_legs(self) -> None:
+        if not self.no_legs:
+            self.forget_legs()
         self.leg_set_check("1 legs")                                # [FINISH-LEG-SET-EARLY-1]
         self.step_deps()                                            # [FINISH-DEPS-1]
         self.step_guards()                                          # [FINISH-GUARDS-FIRST-1]
@@ -1091,15 +1162,18 @@ class Finisher:
         began = time.time()                                         # [RED-BY-ASSERTION-1]
         if self.no_legs or not legs:
             self.say("· step 1 legs: skipped (%s), said" % ("--no-legs" if self.no_legs else "the spec names no leg"))
-        later = [l["name"] for l in legs if self.short and l["name"] != SHORT_LEG]      # [FINISH-SHORT-PATH-1]
+        later = [l["name"] for l in legs if self.short and l["name"] not in SHORT_LEGS]      # [FINISH-SHORT-PATH-1]
         if later and not self.no_legs:
             self.say("· step 1 legs: short path — left to the route gate: %s" % ", ".join(later))
-        for leg in [] if self.no_legs else legs:
+        rec = {"legs": self.leg_set(), "patches": self.patch_digests(), "short": self.short, "ran": [], "ended": False}
+        for leg, (name, cmd, cwd, expect) in [] if self.no_legs else zip(legs, rec["legs"]):
             if leg["name"] in later:
                 continue
             log = self.work / "legs" / ("%s.log" % leg["name"])
             rc, out = self.env.run("leg", ["bash", "-c", leg["cmd"]], cwd=leg.get("cwd"),
                                    timeout=leg.get("timeout_s", 3600), log=log)
+            rec["ran"].append({"name": name, "cmd": cmd, "cwd": cwd, "expect": expect, "exit": rc, "said": leg_summary(log)})
+            self.write_legs(rec)                                    # [NO-LEGS-RAN-RECORD-1] before it is judged
             self.no_result_check("1 legs", "leg %s" % leg["name"], rc, out, log)
             want_fail = leg.get("expect", "pass") == "fail"
             summary = leg_summary(log) or (out.strip().splitlines() or [""])[-1][:200]
@@ -1111,6 +1185,10 @@ class Finisher:
             self.say("· step 1 legs: %s exit %d ok — %s" % (leg["name"], rc, summary))
         mark = self.work / "legs" / "patch.sha256"                  # [FINISH-NO-LEGS-SAME-PATCH-1]
         if legs and not self.no_legs:
+            if rec["patches"] != self.patch_digests():
+                raise Red("1 legs", "the patch or a base patch changed while the legs ran — run the legs again")
+            rec["ended"] = True
+            self.write_legs(rec)
             mark.parent.mkdir(parents=True, exist_ok=True)
             mark.write_text(self.patch_sha() + (" short" if self.short else "") + "\n", encoding="utf-8")
         elif legs:
@@ -1118,6 +1196,9 @@ class Finisher:
                 ran_on = mark.read_text(encoding="utf-8").strip()
             except OSError:
                 raise Red("1 legs", "--no-legs, but %s records no leg run — run the legs" % mark)
+            if not mark.with_name(LEGS_RAN).exists():               # [NO-LEGS-RAN-RECORD-1] a dry run made before the record was
+                raise Blocked("1 legs", "this dry run is older than the finisher and holds no %s, so which legs ran cannot be told: "
+                              "run finish.sh dry; no try used" % LEGS_RAN)
             if ran_on.endswith(" short"):                           # [FINISH-SHORT-PATH-1]
                 if not self.short:
                     raise Red("1 legs", "--no-legs, but the dry run took the short path and this route needs the full set (%s)"
@@ -1127,9 +1208,11 @@ class Finisher:
             if ran_on != now:
                 raise Red("1 legs", "--no-legs, but the legs ran on patch %s and the patch is now %s — run the legs "
                           "again on this patch" % (ran_on[:8], now[:8]))
+            rec = self.read_legs()
+        self.legs_ran = rec["ran"]
+        said = {r["name"]: r["said"] for r in self.legs_ran}
         for leg in legs:
-            self.values["LEG:%s" % leg["name"]] = SHORT_NOT_RUN if leg["name"] in later else \
-                leg_summary(self.work / "legs" / ("%s.log" % leg["name"]))
+            self.values["LEG:%s" % leg["name"]] = SHORT_NOT_RUN if leg["name"] in later else said.get(leg["name"], "")
 
     def red_reason_check(self, name: str, out: str, began: float) -> None:
         """[RED-BY-ASSERTION-1] a RED leg counts by the tests that ran and failed on an assertion."""
@@ -1229,9 +1312,8 @@ class Finisher:
         text = with_depends(fill(text, self.values), self.s["depends_on"])
         self.copy.parent.mkdir(parents=True, exist_ok=True)
         self.copy.write_text(text, encoding="utf-8")
-        if self.short:                                          # [FINISH-SHORT-PATH-1] only the source guards ran
-            self.s["ran_leg"], ran = "source-guard", self.words(self.work / "legs" / "guards.files")
-            self.s["ran_result"] = leg_summary(self.work / "legs" / "guards.log") or "passed"
+        if self.short:                                          # [FINISH-SHORT-PATH-1] no older test ran
+            self.s["ran_leg"], self.s["ran_result"], ran = "source-guard", "passed", []
         else:
             ran = Path(self.s["ran"]).read_text(encoding="utf-8").split() if self.s.get("ran") else []
         self.ran.write_text("\n".join(ran) + "\n", encoding="utf-8")
@@ -1346,16 +1428,15 @@ class Finisher:
         asked = self.s.get("pre_queue")
         if asked is None:
             return
-        leg = self.s.get("guard_leg") or self.s.get("pin_leg")
         why = ""
         if asked != "short":
             why = "pre_queue is %r, not \"short\"" % (asked,)
         elif SHORT_LEG not in [l.get("name") for l in self.s.get("legs") or []]:
             why = "the spec has no `%s` leg" % SHORT_LEG
-        elif not self.s.get("preview") or not leg:
-            why = "the spec has no preview or no pin_leg, so the source guards cannot run first"
-        elif any(os.environ.get(v, "").strip().lower() == "off" for v in (PREVIEW_VAR, GUARDS_VAR)):
-            why = "%s or %s is off" % (PREVIEW_VAR, GUARDS_VAR)
+        elif not self.s.get("preview"):
+            why = "the spec has no preview, so the older tests cannot be named for the gate"
+        elif os.environ.get(PREVIEW_VAR, "").strip().lower() == "off":
+            why = "%s is off" % PREVIEW_VAR
         if not why:
             if str(HERE) not in sys.path:
                 sys.path.insert(0, str(HERE))
@@ -1370,7 +1451,7 @@ class Finisher:
                 self.short, why = pre_queue.verdict(m.group(1) if m else None, [self.s["patch"], *self.s["base_patches"]],
                                                     texts, self.s.get("full_set"))
         self.short_why = why
-        self.say("· pre-queue path: %s — %s (FINISH-SHORT-PATH-1)" % ("SHORT, type check and source check only" if self.short
+        self.say("· pre-queue path: %s — %s (FINISH-SHORT-PATH-1)" % ("SHORT, type check and the route's own tests" if self.short
                                                                      else "FULL", why))
 
     def preview_gate_tests(self, legs: list) -> list:
@@ -1404,10 +1485,14 @@ class Finisher:
         text = (text[:i] if i >= 0 else text).rstrip("\n") + "\n"
         said = "- Pre-queue path: short"
         text = "\n".join(l for l in text.split("\n") if not l.startswith(said) and "— for the route gate: " not in l)
-        checked = self.work / "legs" / "guards.said"               # [SHORT-PATH-RESULT-1] prefire wants a result with a count
-        got = " (%s)" % checked.read_text(encoding="utf-8") if checked.is_file() else ""
-        dry = [said + " (George 2026-12-22 18:09 ET \"all recs\", D-S7CORE93-02): the type check and the source check ran%s; "
-               "scripts/pre_queue.py read the patch: %s." % (got, self.short_why)]
+        # [SHORT-PATH-RESULT-1] prefire wants a result: each leg that really ran, its exit and what its log counted
+        got = "; ".join("%s exit %d%s%s" % (r["name"], r["exit"], ", as it must" if r["expect"] == "fail" else "",
+                                            " — " + r["said"] if r["said"] else "") for r in self.legs_ran)
+        n = len(self.older_ran)
+        older = "no older test" if not n else "no other older test; %s older safety check%s ran: %s" % (
+            "one" if n == 1 else n, "" if n == 1 else "s", ", ".join(self.older_ran))
+        dry = [said + " (George 2026-12-25 09:57 ET \"q98-15 yes\", D-S7CORE98-09): the type check and the route's own new tests "
+               "ran, %s (%s); scripts/pre_queue.py read the patch: %s." % (older, got, self.short_why)]
         if self.gate_tests:
             dry.append(said + ", for the route gate and not run here: %s." % ", ".join("`%s`" % f for f in self.gate_tests))
         text = with_dry_lines(text, dry)
@@ -1547,6 +1632,8 @@ class Finisher:
                                                                                      summary))
             with self.ran.open("a", encoding="utf-8") as f:
                 f.write("\n".join(files) + "\n")
+            m = re.search(r"\(([^()]+)\)\s*$", r["name"])
+            self.older_ran.append(m.group(1) if m else r["name"])
             self.say("· %s: DRYWHEN `%s` due — run_leg ran %s: %s" % (step, r["name"], ", ".join(files), summary))
         text = with_dry_lines(self.copy.read_text(encoding="utf-8"), add)
         if text is None:
@@ -1595,8 +1682,9 @@ class Finisher:
         self.stacked_check("2 autofill")
         self.kanban_precheck("2 autofill")                      # [FINISH-KANBAN-LINE-PRECHECK-1]
         self.drywhen_legs("2 autofill")                         # [FINISH-DRYWHEN-AUTOLEG-1]
-        self.reuse_lines("2 autofill", [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
-        self.flaky_lines("2 autofill", ["guards"] + [l["name"] for l in self.s.get("legs") or []] + self.drywhen_ran)
+        ran = [r["name"] for r in self.legs_ran]                # [NO-LEGS-RAN-RECORD-1] no log of a leg that did not run
+        self.reuse_lines("2 autofill", ran + self.drywhen_ran)
+        self.flaky_lines("2 autofill", ["guards"] + ran + self.drywhen_ran)
         if self.short:                                          # [FINISH-SHORT-PATH-1]
             self.name_gate_tests("2 autofill", self.words(self.work / "gate-tests.txt"))
         review = self.autofill("2 autofill")

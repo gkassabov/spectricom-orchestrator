@@ -4,8 +4,8 @@ found at their first use (handback of route 00000ol1, Observation; lane SV1's dr
   DL-1  a leg with no end holds other lanes only while its runner lives: a dead, stopped or gone one ends at its file's last write
   DL-2  a leg older than LEG_MAX_MIN is not alive, whatever its pid says; a brief in queue/failed holds nobody
   DL-3  heavy_leg.py stop writes when the leg ended
-  SR-1  a short dry run and the full run after it say how many source-guard files passed, in words prefire reads as a result;
-        none covering the patch is said as 0 files
+  SR-1  a short dry run and the full run after it say what the type check and the route's own tests gave, in words prefire reads as a
+        result, also when no older test covers the patch (no source guard runs before the queue: George 2026-12-25 09:57 ET, D-S7CORE98-09)
 """
 import json
 import os
@@ -78,14 +78,14 @@ def test_dl3_stop_writes_the_end(tmp_path):
 
 def result_lines(text):
     dry = text.split("## DRY RUN (pasted)\n")[1].split("\n## ")[0]
-    return [l for l in dry.splitlines() if "the type check and the source check ran" in l]
+    return [l for l in dry.splitlines() if "the type check and the route's own new tests ran" in l]
 
 
-def test_sr1_the_source_check_is_a_result(s):  # noqa: F811
+def test_sr1_what_ran_is_a_result(s):  # noqa: F811
     tmp, env, over = s
     assert go(tmp, env, "--dry", **over)[0] == 0
     one, = result_lines((tmp / "work" / "pf" / "00000t3-x.md").read_text())
-    assert "the source check ran (1 files, exit 0 — 1 passed in 0.1s); " in one and prefire._RESULT.search(one)
+    assert "ran, no older test (compile exit 0 — 5 passed in 0.1s; red exit 1, as it must — 3 failed in 0.1s; green exit 0 — 5 passed in 0.1s); " in one and prefire._RESULT.search(one)
     assert go(tmp, env, "--no-legs", **over)[0] == 0
     assert result_lines((tmp / "briefs" / "00000t3-x.md").read_text()) == [one]
 
@@ -96,4 +96,4 @@ def test_sr1_none_covers_it(s):  # noqa: F811
     rc, out = go(tmp, env, "--dry", **over)
     assert rc == 0, out
     one, = result_lines((tmp / "work" / "pf" / "00000t3-x.md").read_text())
-    assert "ran (0 files: no source-guard test covers" in one and prefire._RESULT.search(one)
+    assert "ran, no older test (compile exit 0 — 5 passed in 0.1s; " in one and prefire._RESULT.search(one)

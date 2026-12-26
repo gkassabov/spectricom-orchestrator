@@ -6,7 +6,7 @@ Why: on 2026-12-22 a small bundle merged at 23:15 changed one file of a bundle w
 hours ran on code that no longer existed and are run again.
 
 The rule: two routes that change one file go in the order of the tests behind them. The one with more test minutes goes
-first; the other waits, nothing minted. A route that keeps the full set (safety or privacy, pre_queue.verdict) never waits
+first; the other waits, nothing minted. A safety, privacy, access or agent route (pre_queue.goes_first) never waits
 for one that does not. A lane counts only while it is testing: a leg of it started or ended in the last ACTIVE_MIN minutes,
 and its brief is not in the queue, done, failed or held.
 
@@ -95,7 +95,7 @@ def queued(orch: Path, brief: str) -> bool:
 def _full(d: dict, repo, draft: str) -> bool:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import pre_queue
-    return not pre_queue.verdict(repo, [d["patch"], *(d.get("base_patches") or [])], [draft], d.get("full_set"))[0]
+    return pre_queue.goes_first(repo, [d["patch"], *(d.get("base_patches") or [])], [draft], d.get("full_set"))
 
 
 def verdict(spec_path, orch=None, now=None) -> tuple:

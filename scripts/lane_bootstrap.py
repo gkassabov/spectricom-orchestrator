@@ -34,7 +34,7 @@ files matching its pattern>` (`git ls-files`, read-only), before pinset; a run w
 no leg. After route.json is written or kept, one line per DRYWHEN run says whether the leg set covers it (⚠ when not).
 A repo with no `dry_required_runs_when` keeps the four legs, nothing said.
 [FINISH-SHORT-PATH-1] S7-CORE-94 (D-S7CORE93-02): route.json asks for the short pre-queue path (`"pre_queue": "short"`);
-scripts/pre_queue.py grants it or not from the patch, so a safety or privacy route keeps the full set.
+scripts/pre_queue.py grants it to every route it can read (D-S7CORE98-09: no older test before the queue, on any route).
 """
 import argparse
 import json
