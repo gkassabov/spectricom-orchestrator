@@ -27,6 +27,8 @@ The prompt carries a `## BUILD CHECK` section (outside the block George copies) 
                                                   the dev client cannot read (403)
   - typed: "Starting menopausal hormone …"       words the agent types: nothing to find, listed so it is covered
   - driver-waiver: "Begin visit" — <why, 3+ words>   [T2-PROMPT-CHOICES-1] a choice the T1 driver does not make, declared
+  - agreed: "he stops lisinopril" = DocumentReference/a8d92ac8-… "stop the lisinopril"   [T2-PROMPT-WAYS-1] what the prompt says
+                                                  was agreed, and the words of the visit's transcript that say so
 Coverage — the script also reads the prompt itself (outside BUILD CHECK) and refuses anything named there that no
 entry covers: every "double-quoted" or “curly-quoted” text, every `<Type>/<id>` reference, every email, every
 medicine-looking phrase (`<words> <number> mg|mcg|g|mL|IU|units`), and the words "visit type" with no visit-type entry.
@@ -114,7 +116,8 @@ STORE_KINDS = ("plan", "fact", "count", "login", "value")
 WALKED, WALK_PROOF = "walked", "walk-proof"        # [T2-PROMPT-WALKED-1] written by scripts/t2_walk.py
 WAIVER = "driver-waiver"                          # [T2-PROMPT-CHOICES-1] a declared choice beyond the T1 driver
 STAMP = "build"                                   # [T2-PROMPT-BUILD-STAMP-1] the build the prompt was written for
-KINDS = SOURCE_KINDS + STORE_KINDS + ("typed", WAIVER, STAMP, WALKED, WALK_PROOF)
+AGREED = "agreed"                                 # [T2-PROMPT-WAYS-1]
+KINDS = SOURCE_KINDS + STORE_KINDS + ("typed", WAIVER, STAMP, WALKED, WALK_PROOF, AGREED)
 VALUES_VAR, WALK_VAR = "T2_PROMPT_VALUES", "T2_PROMPT_WALK"
 VALUES_RULE = "George 2026-12-22 13:12 ET (S7-CORE-93), T2-PROMPT-VALUES-1"
 WALK_RULE = "George 2026-12-22 13:12 ET (S7-CORE-93), T2-PROMPT-WALKED-1"
@@ -686,6 +689,113 @@ def judge_signin(rest: str, entries: list[dict]) -> tuple[list[str], int]:
     return ["✅ SIGNIN the sign-in rule names the login email %s, checked by its login entry" % ", ".join(emails)], 0
 
 
+# ── [T2-PROMPT-WAYS-1] what was agreed, which ways are open, when a send has failed ─────────────────────────────────
+# S7-CORE-99 Lane OR101 (Kanban 2655 (2); RA-3: only adds refusals). Three rules left the Boot Card as "enforced by code" and were
+# not: (a) E-4 of D-S7CORE79-09 (George 2026-12-10 21:54 ET): the "agreed" list is read against the visit's transcript: each part of
+# a "we agreed: …" sentence (parts end with a semicolon) has an `- agreed:` entry, whose words stand in the transcript of a patient
+# of this prompt; (b) D-S7CORE61-23 (1) (George 2026-11-24 08:35 ET): `http://` and the app's own menus only: no https:// address, and
+# no step that opens an address other than the app's first page, /signin and /build-info.json; (c) the same ruling: a prompt with a
+# step that sends says that no confirmation on the screen is a FAIL. T2_PROMPT_WAYS=off: not judged (said).
+WAYS_VAR = "T2_PROMPT_WAYS"
+WAYS_RULE = "T2-PROMPT-WAYS-1; D-S7CORE61-23 (1), D-S7CORE79-09 E-4"
+_AGREED_SAID = re.compile(r"\bwe (?:have )?agreed(?: that| on)?\s*:\s*(?P<list>.+?)(?=\.(?:\s|$)|\n\s*\n|\Z)", re.IGNORECASE | re.DOTALL)
+_AGREED_LINE = re.compile(r"""^["“](?P<item>[^"”]+)["”]\s*=\s*(?P<ref>[A-Z][A-Za-z]+/[\w-]+)\s+["“](?P<words>[^"”]+)["”]\s*$""")
+_URL = re.compile(r"\bhttps?://[^\s\"'<>()`“”]+", re.IGNORECASE)
+_OPEN_PATHS = ("", "/", "/signin", "/build-info.json")
+_SENDS = re.compile(r"""\b(?:press|click|tap|hit|choose|select)\b[^.\n"“]{0,40}["“](?:Send|Reply|Submit message)\b"""
+                    r"""|\bsend (?:the|this|that|it|him|her|them|a|your)\b""", re.IGNORECASE)
+_NO_SIGN = re.compile(r"\b(?:no|without(?: an?| any)?)\s+(?:[\w-]+\s+){0,3}confirmation\b", re.IGNORECASE)
+
+
+def _plain(s: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", s.lower()))
+
+
+def transcript_text(res: dict, store) -> str:
+    """The words of a record: its own fields, and its attachments (inline, or the Binary it names)."""
+    import base64
+    out = [json.dumps(res, ensure_ascii=False)]
+    for c in res.get("content") or []:
+        a = c.get("attachment") if isinstance(c, dict) else None
+        for data in [(a or {}).get("data")] + [(b or {}).get("data") for b in [store.get(re.sub(r"^.*?(Binary/[\w-]+).*$", r"\1", a["url"]))]
+                                              if isinstance(b, dict)] if a and "Binary/" in str(a.get("url")) else [(a or {}).get("data")]:
+            try:
+                out.append(base64.b64decode(data or "").decode("utf-8", "replace"))
+            except (ValueError, TypeError):
+                continue
+    return _plain(" ".join(out))
+
+
+def judge_ways(rest: str, entries: list[dict], store) -> tuple[list[str], int, int]:
+    """[T2-PROMPT-WAYS-1] (report lines, refusals, not judged)."""
+    out, bad, unjudged = [], 0, 0
+    listed = []
+    for e in [e for e in entries if e["kind"] == AGREED]:
+        m = _AGREED_LINE.match(e["rest"].strip("` "))
+        if not m:
+            bad += 1
+            out.append('❌ AGREED line is not `"<what the prompt says>" = <Type>/<id> "<words of the transcript>"`: %s' % e["line"])
+            continue
+        listed.append((_plain(m.group("item")), m))
+    parts = [p.strip(" ,\n") for m in _AGREED_SAID.finditer(rest) for p in m.group("list").split(";") if _plain(p)]
+    for part in parts:
+        if not any(item and item in _plain(part) for item, _ in listed):
+            bad += 1
+            out.append('❌ AGREED the prompt says "we agreed: %s" and no `- agreed:` entry reads it from the transcript (%s)' % (part[:90], WAYS_RULE))
+    whole = _plain(" ; ".join(parts))
+    patients = list(own_patients(entries))
+    for item, m in listed:
+        if item not in whole:
+            bad += 1
+            out.append('❌ AGREED "%s" is in BUILD CHECK, but the prompt does not say it was agreed (%s)' % (m.group("item")[:80], WAYS_RULE))
+            continue
+        if store is None:
+            unjudged += 1
+            out.append('? AGREED "%s" — no store (--no-store)' % m.group("item")[:80])
+            continue
+        try:
+            res = store.get(m.group("ref"))
+            words, text = _plain(m.group("words")), transcript_text(res, store) if isinstance(res, dict) else ""
+        except StoreError as err:
+            unjudged += 1
+            out.append('? AGREED "%s" — %s' % (m.group("item")[:80], err))
+            continue
+        if not text or not isinstance(res, dict) or not res.get("resourceType"):
+            why = "%s not found" % m.group("ref")
+        elif patients and owner_of(res) not in patients:
+            why = "%s is not a record of a patient of this prompt" % m.group("ref")
+        elif len(words.split()) < 2 or words not in text:
+            why = "%s does not hold the words %r" % (m.group("ref"), m.group("words")[:80])
+        else:
+            out.append('✅ AGREED "%s" — %s: %r' % (m.group("item")[:80], m.group("ref"), m.group("words")[:80]))
+            continue
+        bad += 1
+        out.append('❌ AGREED "%s" — %s (%s)' % (m.group("item")[:80], why, WAYS_RULE))
+    for m in _URL.finditer(rest):
+        url = m.group(0).rstrip(".,;:")
+        if _negated(rest, m.start()):
+            continue
+        path = re.sub(r"^https?://[^/?#]+", "", url, flags=re.IGNORECASE).split("?")[0].split("#")[0]
+        if url.lower().startswith("https://"):
+            bad += 1
+            out.append("❌ WAYS the prompt names %s — http:// only (%s)" % (url[:90], WAYS_RULE))
+        elif path not in _OPEN_PATHS:
+            bad += 1
+            out.append("❌ WAYS the prompt sends the agent to %s — the app's own menus only; an address is typed for the first page, "
+                       "/signin and /build-info.json (%s)" % (url[:90], WAYS_RULE))
+    sends = [m for m in _SENDS.finditer(rest) if not _negated(rest, m.start())]
+    ruled = any("FAIL" in rest[slice(*_sentence(rest, m.start()))] for m in _NO_SIGN.finditer(rest))
+    if sends and not ruled:
+        bad += 1
+        out.append("❌ WAYS the prompt has a step that sends (%s) and does not say that no confirmation on the screen is a FAIL — FIX: add "
+                   "'A click with no on-screen confirmation is FAIL.' to its rules (%s)"
+                   % (" ".join(rest[sends[0].start():sends[0].start() + 60].split()), WAYS_RULE))
+    if not bad and not unjudged:
+        out.append("✅ WAYS http:// and the app's menus only; %d agreed part(s) read; %s" % (
+            len(parts), "a send with no confirmation is a FAIL" if sends else "no step sends"))
+    return out, bad, unjudged
+
+
 # ── the prompt's checks (A1, B2, …), its patients, its numbers and its steps ───────────────────────────────────────
 _CHECK = re.compile(r"^\s*(?:#+\s*)?\**([A-Z]\d{1,2})[.):]\**\s", re.MULTILINE)
 _CHECKS_END = re.compile(r"^\s*(?:REPORT\b|=====)", re.MULTILINE)
@@ -1077,7 +1187,7 @@ def judge_walk(rest: str, entries: list[dict], store, walk: dict) -> tuple[list[
 
 def check(text: str, source: Optional[Source], store, driver: Optional[Driver] = None,
           stamp: Optional[dict] = None, login_rule: bool = True, values_rule: bool = False,
-          walk: Optional[dict] = None) -> tuple[int, list[str]]:
+          walk: Optional[dict] = None, ways_rule: bool = False) -> tuple[int, list[str]]:
     """(exit code, report lines). `store` None ⇒ store entries are not judged (exit 2 if any). `driver` None ⇒ the
     choices are not judged ([T2-PROMPT-CHOICES-1]: main always passes the T1 driver, unless T2_PROMPT_CHOICES=off).
     `stamp` None ⇒ the build stamp is not judged; {"served": <sha or None>} ⇒ judged ([T2-PROMPT-BUILD-STAMP-1]).
@@ -1098,8 +1208,8 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
         if kind == "typed":
             lines.append("· typed %s — words the agent types; nothing to find" % e["values"][0][:60])
             continue
-        if kind in (WAIVER, STAMP, WALKED, WALK_PROOF):
-            continue                                   # judged with the choices / the stamp / the walk
+        if kind in (WAIVER, STAMP, WALKED, WALK_PROOF, AGREED):
+            continue                                   # judged with the choices / the stamp / the walk / the ways
         if kind in SOURCE_KINDS:
             if source is None:
                 unjudged += 1
@@ -1131,7 +1241,7 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
         bad += 0 if ok else 1
         lines.append("%s %s %s — %s" % ("✅" if ok else "❌", kind, e["values"][0], why))
     # a value or walked line proves a number or a step, never a label: it covers nothing here
-    for u in uncovered(rest, [e for e in entries if e["kind"] not in ("value", WALKED, WALK_PROOF)]):
+    for u in uncovered(rest, [e for e in entries if e["kind"] not in ("value", WALKED, WALK_PROOF, AGREED)]):
         bad += 1
         lines.append("❌ named in the prompt, no BUILD CHECK entry covers it: %s" % u)
     if login_rule:                                     # [T2-PROMPT-LOGIN-EMAIL-1]
@@ -1153,6 +1263,11 @@ def check(text: str, source: Optional[Source], store, driver: Optional[Driver] =
         bad += refused
     if walk is not None:                               # [T2-PROMPT-WALKED-1]
         more, refused, nj = judge_walk(rest, entries, store, walk)
+        lines += more
+        bad += refused
+        unjudged += nj
+    if ways_rule:                                      # [T2-PROMPT-WAYS-1]
+        more, refused, nj = judge_ways(rest, entries, store)
         lines += more
         bad += refused
         unjudged += nj
@@ -1249,6 +1364,9 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
     if "".join(os.environ.get(WALK_VAR, "").split()).lower() == "off":
         walk = None
         head.append("· the walk of the steps not judged (%s=off)" % WALK_VAR)
+    ways_rule = "".join(os.environ.get(WAYS_VAR, "").split()).lower() != "off"        # [T2-PROMPT-WAYS-1]
+    if not ways_rule:
+        head.append("· the agreed list, the ways and the sends not judged (%s=off)" % WAYS_VAR)
     store = None
     pilot = a.app.rstrip("/") == PILOT_APP and not a.store and not a.project          # [T2-PROMPT-PILOT-STORE-1]
     a.store, a.project = a.store or DEFAULT_STORE, a.project or DEV_PROJECT
@@ -1279,7 +1397,7 @@ def main(argv: Optional[list] = None, store_factory: Optional[Callable] = None,
                   "pilot's or Dr K's) — NOT JUDGED" % (proj, a.project))
             return EXIT_NOT_JUDGED
         head.append("dev store %s, project %s (GET only)" % (a.store, proj))
-    code, lines = check(text, source, store, driver, stamp, login_rule, values_rule, walk)
+    code, lines = check(text, source, store, driver, stamp, login_rule, values_rule, walk, ways_rule)
     if a.json:
         print(json.dumps({"exit": code, "context": head, "lines": lines}, indent=2, ensure_ascii=False))
     else:

@@ -8,7 +8,7 @@ tree the next run had deleted). rule #27 / #31 (h); RA-3 (a change that only add
   O3  a leg whose shell stays ⇒ takes the lock when it frees and runs (exit 0)
   O4  HEAVY_LEG_ORPHAN=off ⇒ an orphan keeps waiting (the old behaviour) until its --lock-wait
   O5  take_lock with no `wanted` keeps the one-shot timer: a plain timeout still returns None
-A tmp lock held by this test stands in for heavy.lock; tmp queue dir / queue-state; nothing real is locked.
+A tmp lock held by a stranger (tests/stranger_lock.py) stands in for heavy.lock; tmp queue dir / queue-state; nothing real is locked.
 """
 import fcntl
 import json
@@ -22,19 +22,19 @@ ROOT = Path(__file__).resolve().parent.parent
 HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 
 
 def setup(tmp: Path, queued: bool):
     lock = tmp / "heavy.lock"
-    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    other = Stranger(lock)
     qd = tmp / "queue"
     qd.mkdir()
     if queued:
         (qd / "00000x.md").write_text("x")
     qs = tmp / "queue-state.json"
     qs.write_text(json.dumps({"daemon_status": "running", "current_batch": None, "full_gate_running": None}))
-    return fd, lock, qd, qs
+    return other, lock, qd, qs
 
 
 def leg_cmd(tmp: Path, lock: Path, qd: Path, qs: Path, wait: int = 60) -> str:
@@ -69,7 +69,7 @@ def state(tmp: Path) -> dict:
 
 
 def test_O1_orphan_in_the_ranked_wait(tmp_path):
-    fd, lock, qd, qs = setup(tmp_path, queued=False)
+    other, lock, qd, qs = setup(tmp_path, queued=False)
     try:
         orphan(tmp_path, leg_cmd(tmp_path, lock, qd, qs))
         assert wait_for(lambda: "HEAVY-LEG-ORPHAN-WAIT-1" in (tmp_path / "leg.out").read_text()
@@ -78,43 +78,43 @@ def test_O1_orphan_in_the_ranked_wait(tmp_path):
         assert not (tmp_path / "ran.txt").exists()
         assert not list(Path(str(lock) + ".waiters").glob("*.json"))
     finally:
-        os.close(fd)
+        other.free()
 
 
 def test_O2_orphan_in_the_blocking_wait(tmp_path):
-    fd, lock, qd, qs = setup(tmp_path, queued=True)
+    other, lock, qd, qs = setup(tmp_path, queued=True)
     try:
         orphan(tmp_path, leg_cmd(tmp_path, lock, qd, qs))
         assert wait_for(lambda: "HEAVY-LEG-ORPHAN-WAIT-1" in (tmp_path / "leg.out").read_text()
                         if (tmp_path / "leg.out").exists() else False), (tmp_path / "leg.out").read_text()
         assert not (tmp_path / "ran.txt").exists()
     finally:
-        os.close(fd)
+        other.free()
 
 
 def test_O3_a_wanted_leg_waits_then_runs(tmp_path):
-    fd, lock, qd, qs = setup(tmp_path, queued=True)
+    other, lock, qd, qs = setup(tmp_path, queued=True)
     e = dict(os.environ)
     e.pop("HEAVY_LEG_ORPHAN", None)
     p = subprocess.Popen(leg_cmd(tmp_path, lock, qd, qs), shell=True, env=e, stdout=subprocess.PIPE,
                          stderr=subprocess.STDOUT, text=True)
     time.sleep(1.5)
     assert p.poll() is None
-    os.close(fd)
+    other.free()
     out, _ = p.communicate(timeout=60)
     assert p.returncode == 0, out
     assert (tmp_path / "ran.txt").read_text() == "ran"
 
 
 def test_O4_off_keeps_the_orphan_waiting(tmp_path):
-    fd, lock, qd, qs = setup(tmp_path, queued=False)
+    other, lock, qd, qs = setup(tmp_path, queued=False)
     try:
         orphan(tmp_path, leg_cmd(tmp_path, lock, qd, qs, wait=4), env={"HEAVY_LEG_ORPHAN": "off"})
         assert wait_for(lambda: "not taken within 4s" in (tmp_path / "leg.out").read_text()
                         if (tmp_path / "leg.out").exists() else False), (tmp_path / "leg.out").read_text()
         assert "HEAVY-LEG-ORPHAN-WAIT-1" not in (tmp_path / "leg.out").read_text()
     finally:
-        os.close(fd)
+        other.free()
 
 
 def test_O5_plain_timeout_unchanged(tmp_path):

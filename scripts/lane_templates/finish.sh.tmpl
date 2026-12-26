@@ -4,6 +4,12 @@
 #                                     finish.sh full -> finish_route.py --no-legs (the dry ran the legs: mint -> wait -> enqueue)
 # The CURRENT main finish_route.py, never a patched copy. Two full attempts at most (finish.attempts); a third is refused.
 # [FINISH-WAIT-NOT-ATTEMPT-1] a full run that stopped only because another lane goes first ran nothing and minted nothing: no attempt.
+# [NO-VERDICT-NO-ATTEMPT-1] (George 2026-12-25 20:31 ET Q98-45) the two attempts count judged runs only. No attempt: exit 3 (the slot, a
+# time limit, the machine, a stale tree), exit 4 (another run of this brief is alive), a run a signal ended, and a run whose end was never
+# written (the laptop went down). A red (exit 1) counts, whatever its reason; so does every run that had minted its rows (never twice).
+# One press at a time: finish.lock is held by this script and by the finisher it starts (whose own runs do not get it), so a second press
+# while either lives writes and counts nothing, exit 4. A line without an end is then a run that is dead; its own output says whether it
+# had come to a red.
 W=@@LANE_DIR@@
 MODE=${1:-dry}
 test -e @@SESSION_DIR@@/STOP && { echo "STOP marker present"; bash $W/log.sh "finish $MODE not started: STOP marker present"; exit 20; }
@@ -17,12 +23,18 @@ if [ "$MODE" = dry ]; then
   bash $W/log.sh "finish --dry ended rc=$rc · $(grep -E '^(✗|⊘)|step [0-9]' $OUT | tail -3 | tr '\n' ' ' | cut -c1-400) · out $OUT"
   exit $rc
 elif [ "$MODE" = full ]; then
-  N=$(grep -c ' start' $W/finish.attempts 2>/dev/null); N=$(( ${N:-0} + 1 ))
+  exec 8>> $W/finish.lock || { echo "finish.lock cannot be written - not starting"; exit 4; }
+  flock -n 8 || { echo "a run of finish.sh full is alive - not starting a second; nothing written or counted"; exit 4; }
+  N=$(awk '/ start$/ {s = 1; next} /(^| )rc=[0-9]+$/ {if (s) n++; s = 0; next} {s = 0} END {print n + 0}' $W/finish.attempts 2>/dev/null); N=$(( ${N:-0} + 1 ))
+  JUDGED='step 5 mint: rows .* minted READY|^✗|^FINISHED'
+  if tail -1 $W/finish.attempts 2>/dev/null | grep -q ' start$' && grep -qsE "$JUDGED" $W/finish$N.out; then echo "$(date '+%F %T %Z') its end was not written, it had come to a red or minted its rows: rc=1" >> $W/finish.attempts; N=$(( N + 1 )); fi
   if [ $N -gt 2 ]; then echo "two full attempts already - stop and report the evidence (two-attempt rule)"; exit 23; fi
   echo "$(date '+%F %T %Z') start" >> $W/finish.attempts
   OUT=$W/finish$N.out
-  python3 scripts/finish_route.py $W/route.json --no-legs > $OUT 2>&1; rc=$?
-  if [ $rc = 3 ] && grep -q 'another lane goes first, nothing minted' $OUT; then sed -i '$ s/ start$/ waited for another lane/' $W/finish.attempts; fi
+  [ -e $OUT ] && mv $OUT $OUT.no-result-$(date +%Y%m%d%H%M%S)
+  PYTHONUNBUFFERED=1 python3 scripts/finish_route.py $W/route.json --no-legs > $OUT 2>&1; rc=$?
+  if [ $rc = 3 ] && grep -q 'another lane goes first, nothing minted' $OUT; then sed -i '$ s/ start$/ waited for another lane/' $W/finish.attempts
+  elif ! grep -qE "$JUDGED" $OUT; then case $rc in 3|4|129|130|137|143) sed -i '$ s/ start$/ ended without a result/' $W/finish.attempts;; esac; fi
   echo "$(date '+%F %T %Z') rc=$rc" >> $W/finish.attempts
   echo "finish rc=$rc" >> $OUT
   ST=$(python3 @@ORCH_DIR@@/queue_daemon.py status --json 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); print('daemon_status=%s queue_count=%s current=%s' % (d.get('daemon_status'), d.get('queue_count'), d.get('current')))")

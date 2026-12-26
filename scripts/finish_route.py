@@ -132,6 +132,12 @@ state/queue-enqueued.json — said on one line; anything else stays the red it w
 and 3 copy those lines from the logs of the spec legs, and of a pin_leg / run_leg of this run, into the work copy's DRY
 RUN block, so the brief says which results were reused; a brief with no such block is a red. A leg that ran in full
 adds nothing. FINISH_REUSE_LINES=off writes none, said.
+[RED-BY-ASSERTION-1] S7-CORE-99 Lane OR101 (Kanban 2636; George 2026-12-25 20:31 ET D-5, D-S7CORE98-44; RA-3: only adds a
+check): a RED leg passed on any exit but 0, so a test file that cannot even be loaded without the patch counted as "it failed
+first". After a RED leg its output, and the lane's own `legs/red*.log` written by it, are read by scripts/red_reason.py: only a
+test that ran and failed on an assertion counts. None ⇒ a step-1 red that names what ended each file; some ⇒ the counts are
+said, and each file that counts 0. Logs that hold no failure in words that can be read are said and judged as before. The spec's
+`red_ok` (a reason) goes on without one, said: a file for a module that is new as a whole. FINISH_RED_REASON=off: not asked, said.
 [FINISH-GUARDS-FIRST-1] S7-CORE-93 Lane OE8 (dream DR-2026-12-22-1; Kanban 2246; RA-3: only adds a leg): on 12-21 seven
 dry runs in six lanes went red on an existing source-guard test after minutes of other legs (about 2 h). With step 0 on
 and a `pin_leg` (or a `guard_leg` of the same shape), step 1 first runs the guard tests that read source text and cover
@@ -159,6 +165,22 @@ short dry needs the short path again: the full set was never run. FINISH_SHORT_P
 testing a file this patch changes. One with more test minutes goes first: BLOCKED(environment), exit 3, nothing minted; a dry
 run says it. A safety or privacy route does not wait for a normal one. The spec's `overlap_ok` (a reason) goes on, said.
 OVERLAP_FIRST=off: not asked. A lane that cannot be read is said and holds nothing.
+[NO-VERDICT-NO-ATTEMPT-1] S7-CORE-99 Lane OR101 (Kanban 2637; George 2026-12-25 20:31 ET Q98-45, D-S7CORE98-46; L-964): a
+run that ended without a result is no red. A leg, the source guards, a pin_leg or a run_leg that never got the test slot
+(the slot's runner said REFUSED: the lock, a gate, the nightly, an orphan), ran into its time limit or was ended by a
+signal is BLOCKED(environment), exit 3, `blocked at step <n>`, and so is a quiet window or a Kanban lock that never came:
+the lane's finish.sh counts no try for it. It is a red as before when anything of a red was seen before the end (_A_RED: a
+failing test, a type or lint error, a traceback), in the output, which a time limit no longer throws away, or in the lane's
+own log of that leg; and in doubt: an output that cannot be told from one. A
+RED leg that ended so no longer counts as "failed as expected". FINISH_NO_RESULT=off: as before, said nowhere else.
+[PREVIEW-NO-SPIN-1] S7-CORE-99 Lane OR101 (Kanban 2634; George 2026-12-25 20:31 ET D-1, D-S7CORE98-40): 113 reds at step 0 on
+12-24 and 192 on 12-25. (a) Step 0 says everything it can find in one go: the brief's own words, the author's lines, the
+CALLS / SIT lines, a leg the spec lacks and the Kanban line; it stopped at the first kind. (b) After a red it keeps what it
+looked at (<work>/preview.red.json); the same brief on the same tree is not looked at again: the reason and every line of
+that red are said once more, exit 1. Same: draft, patch, base patches, row files, spec, callset, pinset, live main, the queue,
+the newest board and registry, the checks' config and code, every file of ours the brief names, and the FINISH_* / PREFIRE_*
+switches. A red with a line about something
+missing or unread is not kept, nor one whose live main cannot be read. FINISH_PREVIEW_SPIN=off: it looks again, said.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -268,6 +290,7 @@ REUSE_VAR = "FINISH_REUSE_LINES"
 REUSE_SAID = "· leg reuse: "                 # == leg_reuse.SAID (test-asserted)
 FLAKY_SAID = "· leg FLAKY: "                 # == leg_env.FLAKY_SAID (test-asserted)
 GUARDS_VAR = "FINISH_GUARDS_FIRST"           # [FINISH-GUARDS-FIRST-1]
+RED_REASON_VAR = "FINISH_RED_REASON"         # [RED-BY-ASSERTION-1]
 _PIN_NAMED = re.compile(r"^(PIN|SCANLIT|GUARD|CALLS) ❌ .*? — ([^\s(]+\.\w+)(?=\s|:|$)")
 _LIVE_TEST = re.compile(r"(?:^|/)sit/|playwright", re.IGNORECASE)
 _SIT_REFUSED = re.compile(r"sit/\*\)(?:(?!;;).)*?\bexit\s+[1-9]", re.DOTALL)
@@ -278,6 +301,49 @@ SHORT_NOT_RUN = "not run before the queue (short path, D-S7CORE93-02): the route
 GATE_TESTS_HEAD = "## GATE TESTS (named by the author for the route gate; short path, D-S7CORE93-02)"
 _SHORT_NAMED = re.compile(r"^(PIN|SCANLIT|GUARD|CALLS|MOUNT) ❌ .*? — ([^\s(]+\.\w+)(?=\s|:|$)")
 _JUDGED = re.compile(r"^##[ \t]+(?:DRY RUN \(pasted\)|RULE #8)[ \t]*$")
+
+
+# [NO-VERDICT-NO-ATTEMPT-1]
+NO_RESULT_VAR = "FINISH_NO_RESULT"
+NO_TRY = "it ended without a result, so it uses no try (NO-VERDICT-NO-ATTEMPT-1)"
+# the lanes' slot runner signs its lines "<its name>: "; it is neither named, imported nor started here (the pin O1 of
+# HEAVY-LEG-REFUSE-RELATED-1). Its words and exits below are held equal to it by tests/test_slot_and_tries_1.py NV5.
+_SLOT_REFUSED = re.compile(r"^\w+_leg: (REFUSED — (?:\S+ not taken within \d+s|GATE PHASE: |PARKED LEG HELD: |"
+                           r"HEAVY-LEG-ORPHAN-WAIT-1: )[^\n]*)", re.MULTILINE)
+_SLOT_RCS = (4, 5, 7, 10)                    # the lock, the nightly, a gate phase, an orphan (NV5)
+_TIME_RC = 124                               # Env.run's and `timeout`'s
+_SIGNAL_RCS = (129, 130, 137, 143)           # a shell's word for HUP, INT, KILL, TERM
+# anything of a red, in the words of vitest, pytest, tsc, eslint, node and python; wide on purpose: in doubt it is a red
+_A_RED = re.compile(r"\b[1-9]\d* (?:failed|failures?|errors?)\b|^[ \t]*(?:FAIL(?:ED)?|ERROR)\b|^[ \t]*[×✗✖❌]|\berror TS\d+|[✖×] ?[1-9]\d* problem"
+                    r"|^[.sxXpPRFE]*[FE][.sxXpPRFE]*(?:[ \t]+\[ *\d+%\])?[ \t]*$|^[^\n]*\.py [.sxXpPR]*[FE][.sxXFEpPR]*(?:[ \t]|$)"
+                    r"|\bTraceback \(most recent|^E[ \t]{2,}\S|^[ \t]*[A-Z]\w*(?:Error|Exception)\b|\bUnhandled\b|^not ok\b", re.MULTILINE)
+# [PREVIEW-NO-SPIN-1]
+SPIN_VAR = "FINISH_PREVIEW_SPIN"
+SPIN_NAME = "preview.red.json"
+_MAY_CHANGE = re.compile(r"does not exist|not found|cannot be read|could not|unread|timed out|no answer|not available", re.I)
+
+
+def no_result(rc: int, out: str, more: str = "") -> str:
+    """[NO-VERDICT-NO-ATTEMPT-1] why a run ended without a result; '' when it was judged, or when that is not certain:
+    anything of a red (_A_RED) before the end is a verdict, whatever ended the run after it."""
+    if os.environ.get(NO_RESULT_VAR, "").strip().lower() == "off":
+        return ""
+    if rc in _SLOT_RCS:                       # pytest has exits 4 and 5 of its own: only with the runner's own words
+        said = _SLOT_REFUSED.findall(out or "")
+        why = said[-1][:200] if said else ""
+    elif rc == _TIME_RC:
+        why = "its time limit was over"
+    elif rc < 0 or rc in _SIGNAL_RCS:
+        why = "signal %d ended it" % (-rc if rc < 0 else rc - 128)
+    else:
+        return ""
+    if not why:
+        return ""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import leg_env  # noqa: E402 — the one reader of a vitest / pytest red
+    text = _ANSI.sub("", "%s\n%s" % (out or "", more or ""))
+    return "" if leg_env.failing_files(text) or _A_RED.search(text) else why
 
 
 def legs_missing(texts: list, legs: list) -> list:
@@ -482,7 +548,8 @@ class Env:
             p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
             out, rc = (p.stdout or "") + (p.stderr or ""), p.returncode
         except subprocess.TimeoutExpired as e:
-            out, rc = "timed out after %ss: %s" % (timeout, e), 124
+            kept = [t.decode("utf-8", "replace") if isinstance(t, bytes) else t or "" for t in (e.stdout, e.stderr)]
+            out, rc = "%s\ntimed out after %ss: %s" % ("".join(kept), timeout, argv[0]), 124      # what it had said is kept
         if log:
             log.parent.mkdir(parents=True, exist_ok=True)
             log.write_text(out, encoding="utf-8")
@@ -548,7 +615,10 @@ def wait_for(env: Env, step: str, left, max_wait: float, what: str) -> None:
         if s <= 0:
             return
         if env.now() - start + s > max_wait:
-            raise Red(step, "%s not reached within %d s — nothing minted or enqueued" % (what, max_wait))
+            words = "%s not reached within %d s — nothing minted or enqueued" % (what, max_wait)
+            if step[0] != "5" or os.environ.get(NO_RESULT_VAR, "").strip().lower() == "off":     # step 6: the rows are minted
+                raise Red(step, words if step[0] == "5" else words.replace("nothing minted or", "not"))
+            raise Blocked(step, "%s; %s" % (words, NO_TRY))              # [NO-VERDICT-NO-ATTEMPT-1]
         env.sleep(min(s, 15.0) if s > 1 else s)
 
 
@@ -708,6 +778,7 @@ class Finisher:
         self.values: dict = {}
         self.main_sha = ""
         self.previewed = False                                 # [FINISH-GUARDS-FIRST-1] step 0 made the work copy
+        self.born = time.time()                                # [NO-VERDICT-NO-ATTEMPT-1]
         self.drywhen_ran: list = []                            # [FINISH-REUSE-LINES-1] run_leg logs of this run
         self.short = False                                     # [FINISH-SHORT-PATH-1] set by path_check
         self.short_why = ""
@@ -886,6 +957,7 @@ class Finisher:
                                timeout=leg.get("timeout_s", 7200), log=log)
         if rc != 0:
             bad = self.failed_files(out, began, files)
+            self.no_result_check("1 legs", "source guards", rc, out, log, bool(bad))
             raise Red("1 legs", "source guards first: exit %d on %d file(s) — %s; no other leg ran (log %s; "
                       "FINISH-GUARDS-FIRST-1)" % (rc, len(files), "red: " + ", ".join(bad) if bad else
                                                   "no failing file named in the log: " + (leg_summary(log) or "?"), log))
@@ -909,11 +981,114 @@ class Finisher:
         named += [f for l in out.splitlines() if l.startswith(leg_env.RED_SAID) for f in asked if f in l]
         return sorted({f for f in named if f in asked})
 
+    def no_result_check(self, step: str, what: str, rc: int, out: str, log: Path, judged: bool = False) -> None:
+        """[NO-VERDICT-NO-ATTEMPT-1] Blocked when this run ended without a result; its log is read too, and the lane's own logs of this
+        leg (<lane>/legs/<name>*.log written since this finisher began), where the red stands that a leg.sh ended early never printed."""
+        more, own = "", self.work.parent / "legs"
+        name = what[4:] if what.startswith("leg ") else "pin" if what.startswith(("pin", "source", "run_leg")) else ""
+        for p in [log] + sorted(own.glob(name + "*.log") if name else []):
+            try:
+                if p == log or p.stat().st_mtime >= self.born - 1:
+                    more += p.read_text(encoding="utf-8", errors="replace") + "\n"
+            except OSError:
+                more += "Unhandled: %s cannot be read\n" % p if p != log else ""      # in doubt it is a red
+        why = "" if judged else no_result(rc, out, more)
+        if why:
+            raise Blocked(step, "%s exit %d: %s — %s; run it again (log %s)" % (what, rc, why, NO_TRY, log))
+
+    # -- [PREVIEW-NO-SPIN-1] ---------------------------------------------------------------------------------------
+    def looked_at(self) -> str:
+        """What a brief check looks at, as one sha256; '' when live main cannot be read (then nothing is kept)."""
+        import hashlib
+        try:
+            repo, ref = self.target()
+            tip = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "-q", ref], capture_output=True, text=True,
+                                 timeout=30)
+        except (Red, OSError, subprocess.SubprocessError, ImportError):
+            return ""
+        if tip.returncode != 0 or not _SHA40.match(tip.stdout.strip()):
+            return ""
+        h = hashlib.sha256()
+
+        def put(name: str, data: bytes) -> None:
+            h.update(("%s %d\n" % (name, len(data))).encode("utf-8") + data)
+        put("main", tip.stdout.strip().encode())
+        put("spec", json.dumps({k: v for k, v in self.s.items() if k != "spec_path"}, sort_keys=True, default=str).encode("utf-8"))
+        put("patch", str(self.values.get("SHA")).encode())
+        cwd = (self.s.get("pin_leg") or {}).get("cwd")
+        files = [self.s["draft"], *self.s["rows"], self.s.get("ran") or "", str(self.orch / "prefire.py"), str(Path(__file__)),
+                 os.path.expanduser(self.s.get("callset") or str(self.work.parent / "callset.txt")),
+                 str(self.work.parent / "leg.sh"), os.path.join(str(cwd), ".sha") if cwd else ""]
+        files += self.s["base_patches"]
+        for f in files:
+            try:
+                put(f, Path(f).read_bytes() if f else b"")
+            except OSError:
+                put(f, b"(none)")
+        def stamps(paths) -> bytes:
+            out = []
+            for p in sorted(paths):
+                try:
+                    s = p.stat()
+                    out.append("%s %d %d" % (p, s.st_size, s.st_mtime_ns))
+                except OSError:
+                    out.append("%s gone" % p)
+            return "\n".join(out).encode("utf-8", "replace")
+        o = self.orch
+        put("queue", stamps((o / "queue").glob("*.md")))
+        put("checks", stamps([*o.glob("*.py"), *o.glob("*.json"), *(o / "config").glob("*"), *(o / "scripts").glob("*"),
+                              *(o / "executor" / "hooks").glob("*.py")]))
+        try:
+            text = Path(self.s["draft"]).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        put("named", stamps({Path(os.path.expanduser(m)) for m in re.findall(r"(?:~|/home/[\w.-]+)/[\w./@+-]+[\w]", text)}))
+        try:
+            board = [p for g in ("SCP_Kanban_v0-*.md", "SCA_Bug_Registry_v1-*.md") for p in self.kdir().glob(g)]
+        except Exception:                      # noqa: BLE001 — no board: the check itself says so
+            board = []
+        put("board", stamps(board))
+        put("switches", " ".join("%s=%s" % kv for kv in sorted(os.environ.items()) if kv[0].startswith(("FINISH_", "PREFIRE_"))).encode())
+        return h.hexdigest()
+
+    def spin_check(self, key: str) -> None:
+        """Red, with the lines of the last red, when that one looked at exactly this."""
+        try:
+            last = json.loads((self.work / SPIN_NAME).read_text(encoding="utf-8"))
+            same, at, words, lines = last["key"] == key, last["at"], last["words"], list(last["lines"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return
+        if not key or not same:
+            return
+        if os.environ.get(SPIN_VAR, "").strip().lower() == "off":
+            self.say("· step 0 preview: %s=off — the same brief on the same tree is looked at again, said" % SPIN_VAR)
+            return
+        for line in lines:
+            self.say("    • %s" % line)
+        raise Red("0 preview", "not looked at again: this brief on this tree was red at %s and nothing of it has changed "
+                  "(PREVIEW-NO-SPIN-1). %sIts reason: %s · To have it looked at again as it is: FINISH_PREVIEW_SPIN=off"
+                  % (at, "Fix every line above, then run it. " if lines else "", words))
+
+    def preview_red(self, key: str, reds: list, lines: list) -> None:
+        """One red for all kinds found, the first kind's words first; kept for spin_check unless a line may change by itself."""
+        words = str(reds[0]).split(": ", 1)[1]
+        if len(reds) > 1:
+            words += " · AND, to be fixed in the same go: " + " · ".join(str(r).split(": ", 1)[1] for r in reds[1:])
+        lines = lines + [str(r).split(": ", 1)[1] for r in reds if getattr(r, "own_line", False)]
+        try:
+            if key and not any(_MAY_CHANGE.search(x) for x in [words, *lines]):
+                (self.work / SPIN_NAME).write_text(json.dumps({"key": key, "at": datetime.now().isoformat(timespec="seconds"),
+                                                               "words": words, "lines": lines}, ensure_ascii=False), encoding="utf-8")
+        except OSError as e:
+            self.say("· step 0 preview: this red is not kept (%s)" % e)
+        raise Red("0 preview", words)
+
     def step_legs(self) -> None:
         self.leg_set_check("1 legs")                                # [FINISH-LEG-SET-EARLY-1]
         self.step_deps()                                            # [FINISH-DEPS-1]
         self.step_guards()                                          # [FINISH-GUARDS-FIRST-1]
         legs = self.s.get("legs") or []
+        began = time.time()                                         # [RED-BY-ASSERTION-1]
         if self.no_legs or not legs:
             self.say("· step 1 legs: skipped (%s), said" % ("--no-legs" if self.no_legs else "the spec names no leg"))
         later = [l["name"] for l in legs if self.short and l["name"] != SHORT_LEG]      # [FINISH-SHORT-PATH-1]
@@ -925,11 +1100,14 @@ class Finisher:
             log = self.work / "legs" / ("%s.log" % leg["name"])
             rc, out = self.env.run("leg", ["bash", "-c", leg["cmd"]], cwd=leg.get("cwd"),
                                    timeout=leg.get("timeout_s", 3600), log=log)
+            self.no_result_check("1 legs", "leg %s" % leg["name"], rc, out, log)
             want_fail = leg.get("expect", "pass") == "fail"
             summary = leg_summary(log) or (out.strip().splitlines() or [""])[-1][:200]
             if (rc == 0) == want_fail:
                 raise Red("1 legs", "leg %s exit %d, expected %s — %s (log %s)"
                           % (leg["name"], rc, "non-zero (the RED leg)" if want_fail else "0", summary, log))
+            if want_fail:
+                self.red_reason_check(leg["name"], out, began)          # [RED-BY-ASSERTION-1]
             self.say("· step 1 legs: %s exit %d ok — %s" % (leg["name"], rc, summary))
         mark = self.work / "legs" / "patch.sha256"                  # [FINISH-NO-LEGS-SAME-PATCH-1]
         if legs and not self.no_legs:
@@ -952,6 +1130,34 @@ class Finisher:
         for leg in legs:
             self.values["LEG:%s" % leg["name"]] = SHORT_NOT_RUN if leg["name"] in later else \
                 leg_summary(self.work / "legs" / ("%s.log" % leg["name"]))
+
+    def red_reason_check(self, name: str, out: str, began: float) -> None:
+        """[RED-BY-ASSERTION-1] a RED leg counts by the tests that ran and failed on an assertion."""
+        if os.environ.get(RED_REASON_VAR, "").strip().lower() == "off":
+            self.say("· step 1 legs: %s=off — why the RED leg failed is not asked, said" % RED_REASON_VAR)
+            return
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import red_reason  # noqa: E402
+        texts = [out]
+        for p in sorted((self.work.parent / "legs").glob("red*.log")):
+            try:
+                if p.stat().st_mtime >= began - 1:
+                    texts.append(p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        got = red_reason.read(texts)
+        if not got["read"]:
+            self.say("· step 1 legs: %s — why it failed cannot be read from its logs, said (RED-BY-ASSERTION-1)" % name)
+            return
+        words = red_reason.words(got)
+        if got["asserted"] or self.s.get("red_ok"):
+            self.say("· step 1 legs: %s failed for the right reason: %s%s" % (name, words, "" if got["asserted"] else
+                                                                             " — goes on, the spec's red_ok: %s" % self.s["red_ok"]))
+            return
+        raise Red("1 legs", "leg %s failed, but no test of it ran and failed on an assertion: %s — it does not show the fault; "
+                  "write a case that loads without the patch and fails on what it asserts, or say in the spec's `red_ok` why "
+                  "there can be none (RED-BY-ASSERTION-1, D-S7CORE98-44)" % (name, words))
 
     def patch_sha(self) -> str:
         sha = self.env.run("sha", ["sha256sum", self.s["patch"]])[1].split()[:1]
@@ -982,6 +1188,30 @@ class Finisher:
             if self.env.exists(m):
                 raise Red(step, "STOP marker %s is present — stand down; nothing (more) minted or enqueued (rule #32)"
                           % m)
+
+    def row_claim_check(self) -> None:
+        """[ROW-CLAIM-LOCK-1] (Kanban 2647) rows given by --rows that another lane's ROWS file claims: BLOCKED before any leg, exit 3,
+        nothing judged and no try used. The seat's claim for this bundle folder, an older cut's and a stopped lane's are no other lane's
+        (row_claim.same_work). A lane that handed over, or a brief of another lane that names one, is said; so are claims that cannot be read."""
+        if not self.given_rows or os.environ.get("FINISH_ROW_CLAIM", "").strip().lower() == "off":
+            return
+        lane = self.work.parent
+        try:
+            if str(HERE) not in sys.path:
+                sys.path.insert(0, str(HERE))
+            import row_claim  # noqa: E402
+            taken = row_claim.other(lane, self.given_rows) if lane.name.startswith("lane-") else {}
+        except Exception as e:  # noqa: BLE001
+            self.say("· step 0 rows: whose rows these are was not read (%s: %s)" % (type(e).__name__, e))
+            return
+        hard = {r: w for r, w in taken.items() if row_claim.refuses(w)}
+        for r, w in taken.items():
+            if r not in hard:
+                self.say("· step 0 rows: row %s is named by %s too, said" % (r, w))
+        if hard:                          # these words are the ones finish.sh already reads as "no attempt" (FINISH-WAIT-NOT-ATTEMPT-1)
+            raise Blocked("0 rows", "another lane goes first, nothing minted: %s — one row, one lane: settle it with that lane; its seat writes "
+                          "`row_claim.py claim <its folder> <row> --for %s` when this is its bundle folder, or `free` (ROW-CLAIM-LOCK-1)"
+                          % (" · ".join("row %s is with %s" % kv for kv in hard.items()), lane.name))
 
     def prepare(self) -> None:
         """The work copy: the draft (Depends-on written) with dummy rows and the patch sha filled in."""
@@ -1027,6 +1257,9 @@ class Finisher:
             self.say("· step 0 preview: skipped (%s=off), said" % PREVIEW_VAR)
             return
         self.prepare()
+        key = self.looked_at()                                        # [PREVIEW-NO-SPIN-1]
+        self.spin_check(key)
+        reds: list = []
         self.stacked_check("0 preview")
         rc, out = self.py("preview", "prefire.py", "--draft", str(self.copy), log="preview.out")
         if "=== " not in out:
@@ -1056,19 +1289,25 @@ class Finisher:
             if {problem_class(l) for l in text} & set(STUB_CLASSES):           # [FINISH-STUB-HINT-1]
                 self.say("    → `python3 scripts/brief_autofill.py %s --stubs --write` writes a TODO-REASON stub where "
                          "each OPX-1 / ASK / SMOKE line is owed; fill each, then re-run" % self.s["draft"])
-            raise Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
-                      "legs run (full report %s)" % (len(text) + len(author), class_counts(text + author),
-                                                     self.work / "preview.out"))
-        if author:
-            raise Red("0 preview", "%d author-only line(s) no leg or autofill writes — %s; write them before the legs run "
-                      "(FINISH-PREVIEW-AUTHOR-LINES-1; full report %s)"
-                      % (len(author), class_counts(author), self.work / "preview.out"))
+            reds.append(Red("0 preview", "%d problem(s) in the brief's own words no leg can fix — %s; fix the draft before the "
+                            "legs run (full report %s)" % (len(text) + len(author), class_counts(text + author),
+                                                           self.work / "preview.out")))
+        elif author:
+            reds.append(Red("0 preview", "%d author-only line(s) no leg or autofill writes — %s; write them before the legs run "
+                            "(FINISH-PREVIEW-AUTHOR-LINES-1; full report %s)"
+                            % (len(author), class_counts(author), self.work / "preview.out")))
         if late:
-            raise Red("0 preview", "%d CALLS / SIT line(s) that would go red after the legs — %s; fix the draft before the "
-                      "legs run (FINISH-PREVIEW-CALLS-SIT-1; full list %s)"
-                      % (len(late), class_counts(late), self.work / "preview.out"))
-        self.leg_set_check("0 preview")                               # [FINISH-LEG-SET-EARLY-1]
-        self.kanban_precheck("0 preview")                             # [FINISH-KANBAN-LINE-PRECHECK-1]
+            reds.append(Red("0 preview", "%d CALLS / SIT line(s) that would go red after the legs — %s; fix the draft before the "
+                            "legs run (FINISH-PREVIEW-CALLS-SIT-1; full list %s)"
+                            % (len(late), class_counts(late), self.work / "preview.out")))
+        for check in (self.leg_set_check, self.kanban_precheck):      # [FINISH-LEG-SET-EARLY-1], [FINISH-KANBAN-LINE-PRECHECK-1]
+            try:
+                check("0 preview")
+            except Red as e:                                          # [PREVIEW-NO-SPIN-1] said with the others, not after them
+                e.own_line = True
+                reds.append(e)
+        if reds:
+            self.preview_red(key, reds, text + author + late)
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
         self.previewed = True
 
@@ -1301,6 +1540,7 @@ class Finisher:
             summary = (leg_summary(log) or (o.strip().splitlines() or [""])[-1][:160]).replace(";", ",")
             summary = summary.replace(" · ", ", ")
             if rc != 0:
+                self.no_result_check(step, "run_leg for DRYWHEN `%s`" % r["name"], rc, o, log)
                 raise Red(step, "run_leg for DRYWHEN `%s` exit %d on %s — %s (log %s)"
                           % (r["name"], rc, ", ".join(files), summary, log))
             add.append("- DRYWHEN `%s` (finish_route run_leg on %s): %s — exit 0" % (r["name"], ", ".join(files),
@@ -1404,6 +1644,7 @@ class Finisher:
                                    cwd=leg.get("cwd"), timeout=leg.get("timeout_s", 3600), log=log)
             if rc != 0:
                 self.absent_pin_files(leg, ref, review, rc, out, log)       # [FINISH-FRESH-TREE-1]
+                self.no_result_check("3 pin", "pin_leg", rc, out, log)
                 raise Red("3 pin", "pin_leg exit %d on %s — %s (log %s)" % (rc, ", ".join(review[:6]),
                                                                             leg_summary(log), log))
             with self.ran.open("a", encoding="utf-8") as f:
@@ -1641,6 +1882,9 @@ class Finisher:
             self.say("· step 5 mint: kanban_write exit 2 (lock busy or board unreadable; nothing written) — retry %d "
                      "of 5 in 30 s, never forced" % attempt)
             self.env.sleep(30)
+        if rc == 2 and os.environ.get(NO_RESULT_VAR, "").strip().lower() != "off":
+            raise Blocked("5 mint", "kanban_write exit 2 five times — the board's lock was not to be had; nothing minted or "
+                          "enqueued; %s — %s" % (NO_TRY, out.strip()[-200:]))
         got = _MINTED.search(out)
         nums = [n.strip() for n in got.group(1).split(",") if n.strip()] if got else []
         if rc != 0 or len(nums) != len(files):
@@ -1717,6 +1961,7 @@ class Finisher:
         self.stage(pre + "started")                       # [LANE-STRANDED-LINE-1]
         try:
             self.stop_check("0 stop")
+            self.row_claim_check()                                 # [ROW-CLAIM-LOCK-1]
             self.path_check()                                      # [FINISH-SHORT-PATH-1]
             if self.s.get("preview") or self.preview_only:         # [FINISH-PREVIEW-1]
                 self.step_preview()

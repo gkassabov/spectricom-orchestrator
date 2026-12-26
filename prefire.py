@@ -2906,7 +2906,9 @@ def handback_name_problems(filepath: Path) -> list[str]:
 # red) or in queue/failed/ with its newest route log's last FINAL STATUS saying FAIL(product). Not counted: a
 # BLOCKED(environment) red (and its automatic re-check), a prefire refusal (queue/held/prefire/), a re-gate (a
 # `## Re-gate of:` brief: gates only), anything merged, a build parked because it ran out of time ([ORCH-TIMEOUT-PARKS];
-# D-S7CORE96-22, George 2026-12-24 10:01 ET: an attempt counts only when a patch was judged). Per row, across stems (t3r1 → t3r1r → …). PREFIRE_REFIRE_CAP=off
+# D-S7CORE96-22, George 2026-12-24 10:01 ET: an attempt counts only when a patch was judged), a FAIL(product) whose gate run was
+# ended by a signal and names no failing test ([NO-VERDICT-NO-ATTEMPT-1], George 2026-12-25 20:31 ET Q98-45; the queue stops on it
+# as before, queue_daemon.KILLED_LEG). Per row, across stems (t3r1 → t3r1r → …). PREFIRE_REFIRE_CAP=off
 # skips it.
 REFIRE_ENV = "PREFIRE_REFIRE_CAP"
 REFIRE_CAP = 2
@@ -2917,6 +2919,8 @@ _KANBAN_ROW_NUM = re.compile(r'\brows?\s+(\d{3,5})\b')
 _FINAL_LINE = re.compile(r'FINAL STATUS:[^\n]*')
 _LOG_TAIL = re.compile(r'^\d{8}-\d{6}\.log$')
 _PRODUCT_RED = "FAIL(product)"
+_KILLED_RED = re.compile(r"FAIL\(product\) — \w+: exit -\d+\b")      # the failing gate's own exit is a signal's
+_NAMES_A_RED = re.compile(r"\b[1-9]\d* (?:failed|failures?|errors?)\b|newly-failing|failing alone|REGRESSED|error TS\d|\bFAIL(?:ED)?\b(?!\(product\))")
 TIMEOUT_PARKED = "PARKED after a timeout"        # in the .reason of such a brief (queue_daemon.TIMEOUT_PARKED_PREFIX)
 TIMEOUT_REASON = re.compile(r"\S+ \S+: (?:SAFETY-tier build )?" + TIMEOUT_PARKED + r"\b")   # at its head: a quote is none
 
@@ -3028,6 +3032,8 @@ def failed_attempts(filepath: Path) -> dict[str, list[str]]:
             else:
                 final, log = last_final_status(p.stem, queue_header(p).get("repo"))
                 if not final or _PRODUCT_RED not in final:
+                    continue
+                if _KILLED_RED.search(final) and not _NAMES_A_RED.search(final):     # [NO-VERDICT-NO-ATTEMPT-1]
                     continue
                 why = f"{p.stem} ({_PRODUCT_RED}, {log.name})"
             seen.add(p.name)
@@ -3364,6 +3370,9 @@ PIN_TERMS_MAX = 400                         # terms read per brief — a cap on 
 PIN_SHOWN = 10                              # refusal lines named before "(+N more)"
 _PIN_TEST_FILE = re.compile(r'(?:^|/)(?:test_[^/]*\.py|[^/]*_test\.py|[^/]*\.(?:test|spec)\.[cm]?[jt]sx?)$')
 _PIN_SOURCE = re.compile(r'\.(?:[cm]?[jt]sx?|py)$')
+# [PIN-DOC-TEXT-1] (Kanban 2651; L-865; George 2026-12-25 20:31 ET Q98-44; RA-3): a changed document (docs/release-result-writers.md)
+# is pinned by the tests that read it, and those name its file. WQL1 went red on 2026-12-18 in one that no pin list had named.
+_PIN_DOC = re.compile(r'\.(?:mdx?|txt|rst)$', re.IGNORECASE)
 _PIN_EXPORT = re.compile(r'^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?'
                          r'(?:function\s*\*?|const|let|var|class|type|interface|enum)\s+([A-Za-z_$][\w$]*)')
 _PIN_EXPORT_LIST = re.compile(r'^\s*export\s+(?:type\s+)?\{([^}]*)\}')
@@ -3505,6 +3514,10 @@ def pin_terms(changes: dict, helper_globs=PIN_HELPER_GLOBS_DEFAULT) -> tuple[dic
         if _PIN_TEST_FILE.search(path):
             continue                                                  # a test the patch changes is the patch's own
         helper = any(_pin_glob(path, g) for g in helper_globs)
+        if _PIN_DOC.search(path) and not helper:                      # [PIN-DOC-TEXT-1]
+            if c["kind"] != "added":
+                fixed.setdefault(posixpath.basename(path), "%s: document changed (a test that names it reads its text)" % path)
+            continue
         if not (_PIN_SOURCE.search(path) or helper):
             continue
         py = path.endswith(".py")
@@ -5247,6 +5260,7 @@ def check(filepath: Path, enqueue: bool = False, draft: bool = False) -> list[st
         failures += stem_class_judge(filepath)[0]                       # STEMCLASS [QUEUE-STEM-CLASS-1] at enqueue only
         failures += selfcount_problems(filepath)                        # SELFCOUNT [BRIEF-SELF-CONSISTENCY-1]
         failures += a0check_problems(filepath)                          # A0CHECK [BRIEF-SELF-CONSISTENCY-1]
+        failures += reseed_problems(filepath)                           # RESEED [AFTER-MERGE-RESEED-1]
         failures += smoke_problems(filepath)                            # SMOKE [PREFIRE-SCRIPT-SMOKE-1]
         failures += p2scope_problems(filepath)                          # P2SCOPE [BRIEF-P2-SCOPE-1]
         failures += bug_rows_problems(filepath)                         # BUGROWS [BUG-ROWS-PREFIRE-1] at enqueue only
@@ -5334,6 +5348,16 @@ def bug_rows_problems(filepath: Path) -> list[str]:
 #              git ls-tree); a different count is refused. A brief with a `## Depends-on:` (a stacked base) or a repo /
 #              ref that cannot be read is not judged. PREFIRE_SELF_CONSISTENCY=off skips both.
 # (c) of the dream (a T2 prompt's "do not" list against each step's PASS) is a clinical-mp prompt check, not here.
+# [A0-TRUE-AT-BASE-1] S7-CORE-99 Lane OR101 (Kanban 2635; George 2026-12-25 20:31 ET D-2, D-S7CORE98-41; L-923): ps1 stopped on
+# 2026-12-22 on a pattern that matched 12 unrelated lines, 1 h 37 min; of 1,300 premise lines of the last 260 briefs more than half
+# are of a form the check above never ran. Read now as well, at the same commit:
+#   `<file>` contains `<text>` → N [and `<text>` → N]     the text stands N times in the file (a file that is not there: 0)
+#   `git grep -c … -- <files>` → `<file>:N` or N          the sum of the counts
+#   a second command on the same line, "nothing" for "no output", and a quoted `|` in a pattern
+# A line that says nothing is there and cannot be run as written (a pipe, a grep with no `-- <files>`, a command with no file) is
+# refused, since nobody can have run it. A brief with a `## Depends-on:` was never read; it is once every route it names is merged
+# (all the large builds of 12-25 were such briefs). A refusal names what was found, and says so when every hit stands in a file the brief
+# does not name: then the pattern is too wide. Other lines that cannot be read are not judged, as before.
 SELFC_ENV = "PREFIRE_SELF_CONSISTENCY"
 _PLINE = re.compile(r"^\s*-\s*\*\*P-(\d+):\*\*(.*)$", re.MULTILINE)
 _NEW_TESTS = re.compile(r"(?<![\w.-])(\d+)\s+new\s+(?:unit\s+|python\s+|vitest\s+|pytest\s+)?(?:tests?|test cases?)\b"
@@ -5343,8 +5367,12 @@ _RESULT_WORDS = re.compile(r"\b(?:passed|failed|errors?|skipped)\b", re.IGNORECA
 _PY_TEST_CASE = re.compile(r"^\+\s*(?:async\s+)?def\s+test_\w+\s*\(")
 _JS_TEST_CASE = re.compile(r"^\+\s*(?:it|test)(?:\.(?:only|skip|concurrent|todo|fails|each))?\s*\(")
 _A0_HEAD = re.compile(r"^##\s*A0\b.*$", re.MULTILINE)
-_A0_LINE = re.compile(r"^\s*(\d+)\.\s+`(git (?:grep|ls-files)\b[^`]*)`\s*→\s*(.+)$", re.MULTILINE)
-_A0_WANT = {"no output": 0, "one line": 1, "two lines": 2, "three lines": 3}
+_A0_WANT = {"no output": 0, "nothing": 0, "one line": 1, "two lines": 2, "three lines": 3}
+_A0_ITEM = re.compile(r"^\s*(\d+)\.\s+(\S.*)$", re.MULTILINE)                  # [A0-TRUE-AT-BASE-1]
+_A0_SPAN = re.compile(r"``(.+?)``(?!`)|`((?:\\`|[^`])+)`")
+_A0_ARROW = re.compile(r"\s*(?:→|->|=>)\s*(\S.*)$")
+_A0_COUNTED = re.compile(r"`[^`\s]+:(\d+)`")
+_A0_COMMAND = re.compile(r"(?:git|grep|rg|ls|find|test)\b")
 _A0_N = re.compile(r"^(\d+)\s+lines?\b")
 
 
@@ -5415,12 +5443,22 @@ def _a0_want(words: str) -> Optional[int]:
 def _a0_argv(cmd: str, ref: str) -> Optional[list]:
     """The A0 command's git arguments at `ref` (no checkout), or None when it is not one this judge reads."""
     import shlex
-    if any(t in cmd for t in ("|", ";", "&&", ">", "$(", "`")):
+    if "$(" in cmd or "`" in cmd.replace("\\`", ""):
         return None
     try:
-        words = shlex.split(cmd)
+        lex = shlex.shlex(cmd.replace("\\`", "`"), posix=True, punctuation_chars="|;&<>")     # an operator, not a `|` in a pattern
+        lex.whitespace_split, lex.commenters = True, ""
+        words = list(lex)
+        if any(set(w) <= set("|;&<>") for w in words if w) and words != shlex.split(cmd.replace("\\`", "`")):
+            return None
+        words = shlex.split(cmd.replace("\\`", "`"))
     except ValueError:
         return None
+    if any(w in ("|", ";", "&", "&&", "||", ">", "<", ">>") for w in words):
+        return None
+    opts = words[2:words.index("--")] if words[:2] == ["git", "grep"] and "--" in words else []
+    if any(re.match(r"-[A-DF-Za-df-z]*[Of]|--(?:open-files|no-index|file\b)", w) for i, w in enumerate(opts) if not i or opts[i - 1] != "-e"):
+        raise ValueError("an option that reads a pattern file, looks outside git or starts a program (-f, --no-index, -O)")
     if words[:2] == ["git", "grep"] and "--" in words:
         i = words.index("--")
         return ["grep", *words[2:i], ref, "--", *words[i + 1:]]
@@ -5429,13 +5467,74 @@ def _a0_argv(cmd: str, ref: str) -> Optional[list]:
     return None
 
 
+def _a0_claims(text: str) -> list[tuple]:
+    """[A0-TRUE-AT-BASE-1] what one A0 item says: ("file", path, text, N) | ("cmd", command, N or None, is_count) |
+    ("unread", what). A form that is not known gives nothing."""
+    out, path = [], None
+    for m in _A0_SPAN.finditer(text):
+        span, after = m.group(1) or m.group(2), text[m.end():]
+        if re.match(r"\s+contains\b", after):
+            path = span.strip()
+            continue
+        arrow = _A0_ARROW.match(after)
+        if path is not None and not span.startswith("git "):
+            n = re.match(r"(\d+)\b", arrow.group(1)) if arrow else None
+            if n:
+                out.append(("file", path, span, int(n.group(1))))
+            continue
+        if not _A0_COMMAND.match(span):
+            continue
+        path = None
+        if not arrow:
+            if re.search(r"(?:→|->|=>)\s*(?:no output|nothing)\b", after.split(";")[0]):
+                out.append(("unread", span))
+            continue
+        words, counts = arrow.group(1), bool(re.match(r"git grep\b(?:.*?\s)?(?:-[a-zA-Z]*c[a-zA-Z]*|--count)\s", span))
+        want = _a0_want(words)                   # "three lines": lines of output, also for a count, as before this check
+        by_count = counts and want is None
+        if by_count:
+            listed = _A0_COUNTED.findall(words.split(";")[0])
+            bare = re.match(r"`?(\d+)\b", words)
+            want = sum(map(int, listed)) if listed else int(bare.group(1)) if bare else None
+        out.append(("cmd", span, want, by_count))
+    return out
+
+
+def _a0_hits(filepath: Path, got_text: str) -> str:
+    """The files a "nothing there" line hit, and whether the brief names any of them."""
+    files = list(dict.fromkeys(l.split(":", 2)[1] if re.match(r"[0-9a-f]{40}:", l) else l for l in got_text.splitlines() if l.strip()))
+    if not files:
+        return ""
+    allowed = allowed_paths(filepath) or []
+    own = [f for f in files if any(path_matches(f, a) for a in allowed)]
+    return "; found in %s%s" % (", ".join(files[:3]) + (" (+%d more)" % (len(files) - 3) if len(files) > 3 else ""),
+                                "" if own or not allowed else " — none of them a file this brief names: the pattern is too wide, ask "
+                                "for the mark as a word of its own or name the files after `--`")
+
+
 def a0check_problems(filepath: Path) -> list[str]:
+    """A0CHECK. A judge that breaks on a line refuses the brief with the reason, never with a traceback."""
+    try:
+        return _a0check_problems(filepath)
+    except Exception as e:                      # noqa: BLE001 — fails closed, said
+        return ["A0CHECK ❌ the premise lines could not be judged (%s: %s) — write them in one of the known forms (`git grep … -- <files>` → "
+                "no output, `<file>` contains `<text>` → N); fails closed (A0-TRUE-AT-BASE-1)" % (type(e).__name__, str(e)[:160])]
+
+
+def _a0check_problems(filepath: Path) -> list[str]:
     if selfc_off():
         return []
     text = _read(filepath)
     sec = _a0_section(text)
-    if not sec or re.search(r"^##[ \t]*Depends-on:[ \t]*\S", text, re.MULTILINE):
+    if not sec:
         return []
+    if re.search(r"^##[ \t]*Depends-on:[ \t]*\S", text, re.MULTILINE):   # a stacked brief is read once all it stands on is merged
+        try:
+            deps, why = dependency_status(filepath, QUEUE_DIR, queue_repo)
+        except Exception:                                                 # noqa: BLE001 — A11 says what is wrong with the line
+            return []
+        if why or not deps or not all(d.merged for d in deps):
+            return []
     q = queue_repo(queue_header(filepath).get("repo") or "")
     if q is None or not q.path.is_dir():
         return []
@@ -5443,17 +5542,89 @@ def a0check_problems(filepath: Path) -> list[str]:
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         return []
     out = []
-    for m in _A0_LINE.finditer(sec):
-        want, argv = _a0_want(m.group(3)), _a0_argv(m.group(2), sha)
+    items = [(m.group(1), c) for m in _A0_ITEM.finditer(sec) for c in _a0_claims(m.group(2))]     # [A0-TRUE-AT-BASE-1]
+    texts = canon_assert.files_at(q.path, sha, sorted({c[1] for _, c in items if c[0] == "file"}))
+    for n, c in items:
+        if c[0] == "file":
+            text, want = texts.get(c[1]) or "", c[3]
+            got = text.count(c[2])
+            padded = c[2][1:-1] if c[2][:1] == c[2][-1:] == " " else None          # `` `x` `` : the spaces are the quoting's
+            if got != want and not (padded and text.count(padded) == want):
+                out.append("A0CHECK ❌ A0 %s `%s` holds `%s` %d time(s) at %s %s%s; the brief expects %d — the executor reads this as "
+                           "STOP (a): re-read it at the merge target (A0-TRUE-AT-BASE-1, D-S7CORE98-41)"
+                           % (n, c[1], c[2][:100], got, q.merge_target, sha[:8], "" if texts.get(c[1]) is not None else
+                              " (the file is not there)", want))
+            continue
+        try:
+            want, argv = (0, None) if c[0] == "unread" else (c[2], _a0_argv(c[1], sha))
+        except ValueError as e:
+            out.append("A0CHECK ❌ A0 %s `%s` uses %s: this check does not run it — write the pattern itself (A0-TRUE-AT-BASE-1, "
+                       "D-S7CORE98-41)" % (n, c[1][:120], e))
+            continue
+        if argv is None and want == 0:
+            out.append("A0CHECK ❌ A0 %s `%s` says that nothing is there and cannot be run as it is written (write `git grep … -- "
+                       "<files>` or `git ls-files <files>`, no pipe) — a line nobody could run was not run (A0-TRUE-AT-BASE-1, "
+                       "D-S7CORE98-41)" % (n, c[1][:120]))
         if want is None or argv is None:
             continue
         got_text = canon_assert.git(q.path, *argv)         # None: git grep found nothing (exit 1) — 0 lines
-        got = len([l for l in (got_text or "").splitlines() if l.strip()])
+        lines = [l for l in (got_text or "").splitlines() if l.strip()]
+        ends = [l.rsplit(":", 1)[-1].strip() for l in lines]                   # `-h` gives the number alone
+        got = sum(int(x) for x in ends if x.isdigit()) if c[3] else len(lines)
         if got != want:
-            out.append("A0CHECK ❌ A0 %s `%s` gives %d line(s) at %s %s; the brief expects %d — the executor reads "
+            out.append("A0CHECK ❌ A0 %s `%s` gives %d %s at %s %s; the brief expects %d%s — the executor reads "
                        "this as STOP (a): re-read it at the merge target (BRIEF-SELF-CONSISTENCY-1, DR-2026-12-15-5)"
-                       % (m.group(1), m.group(2)[:120], got, q.merge_target, sha[:8], want))
+                       % (n, c[1][:120], got, "hit(s)" if c[3] else "line(s)", q.merge_target, sha[:8], want,
+                          _a0_hits(filepath, got_text or "") if want == 0 else ""))
     return out
+
+
+# ── [AFTER-MERGE-RESEED-1] a changed cadence table or baseline template says what is seeded again after the merge ───────
+# S7-CORE-99 Lane OR101 (Kanban 2655 (1); L-744, D-S7CORE77-16; RA-3: only adds a refusal). 1306r and 1287r changed what the test
+# store is seeded from and nobody seeded it again: the nightly of 2026-12-09 was red in 3 live-store files. The rule stood on the
+# Boot Card as "enforced by code" and was not. At enqueue (and `--draft`): a brief whose patch or ALLOWED FILES name a path under
+# its repo's `after_merge_reseed` (config/repos.yaml) has a line "AFTER MERGE reseed: <what, or none (<why>)>" outside a fence, or
+# says it in its '## AFTER MERGE' section. PREFIRE_RESEED=off skips it.
+RESEED_ENV = "PREFIRE_RESEED"
+RESEED_KEY = "after_merge_reseed"
+_RESEED_LINE = re.compile(r"AFTER[ -]MERGE\W{0,4}\s*reseed\W*[:—–-]\s*(?P<what>.*)$", re.IGNORECASE)
+_AFTER_MERGE = re.compile(r"^##[ \t]*AFTER MERGE\b.*$", re.IGNORECASE)
+_RESEED_NONE = re.compile(r"\b(?:none|no reseed|not needed|n/a)\b", re.IGNORECASE)
+
+
+def reseed_problems(filepath: Path) -> list[str]:
+    if os.environ.get(RESEED_ENV, "").strip().lower() == "off":
+        return []
+    repo = queue_header(filepath).get("repo")
+    paths = _repo_entry(repo).get(RESEED_KEY)
+    if paths is None:
+        return []
+    if not (isinstance(paths, list) and paths and all(isinstance(p, str) and p.strip() for p in paths)):
+        return ["RESEED ❌ repos.yaml %s.%s is not a list of paths (%r); the check cannot judge this brief (fails closed; %s=off "
+                "skips it)" % (repo, RESEED_KEY, paths, RESEED_ENV)]
+    changed = set(patch_changed_paths(filepath) or ()) | set(allowed_paths(filepath) or ())
+    hit = sorted(c for c in changed if any(path_matches(c, p) for p in paths))
+    if not hit:
+        return []
+    said, inside = [], False
+    for _, raw in _unfenced(_read(filepath)):
+        if _SECTION_END.match(raw):
+            inside = bool(_AFTER_MERGE.match(raw))
+        m = _RESEED_LINE.search(raw)
+        if m:
+            said.append(m.group("what"))
+        elif inside and re.search(r"\breseed", raw, re.IGNORECASE):
+            said.append(raw)
+    good = []
+    for s in said:
+        none = _RESEED_NONE.search(s)
+        if len(_WORD.findall(_MD.sub("", s[none.end():]))) >= 3 if none else _WORD.search(s):
+            good.append(s)
+    if good:
+        return []
+    return ["RESEED ❌ the brief changes %s, which the test store is seeded from, and %s: write 'AFTER MERGE reseed: <command>', or "
+            "'none (<why, 3+ words>)' (AFTER-MERGE-RESEED-1, D-S7CORE77-16)"
+            % (_list(hit, 3), "says 'none' with no reason" if said else "no line says what is seeded again after the merge")]
 
 
 # ── [BRIEF-P2-SCOPE-1] P-2 names only test files the patch changes; unchanged pins go on a GATE RUNS line ───────────────

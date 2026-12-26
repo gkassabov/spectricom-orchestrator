@@ -133,4 +133,6 @@ def test_ol5_a_wait_is_no_attempt(world):  # noqa: F811
     wait = "⊘ step 5 mint: BLOCKED(environment) — another lane goes first, nothing minted: 00am1.md"
     assert [full(wait, 3) for _ in range(3)] == [3, 3, 3]
     assert (d / "finish.attempts").read_text().count(" waited for another lane") == 3
-    assert [full("⊘ step 3 pin: BLOCKED(environment) — stale tree", 3), full("✗ step 1 legs", 1), full(wait, 3)] == [3, 1, 23]
+    # [NO-VERDICT-NO-ATTEMPT-1] George 2026-12-25 20:31 ET Q98-45: a stale tree is no attempt either; two judged reds are two
+    assert [full("⊘ step 3 pin: BLOCKED(environment) — stale tree", 3), full("✗ step 1 legs", 1), full("✗ step 1 legs", 1),
+            full(wait, 3)] == [3, 1, 1, 23]

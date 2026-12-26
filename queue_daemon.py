@@ -90,7 +90,7 @@ CONTROL_ACK_WAIT_S = 15    # how long `pause` / `resume` wait for the acknowledg
 # reset) writes these back as it found them, never its own — it is not the daemon.
 DAEMON_OWNED_KEYS = ("daemon_status", "started_at", "current_batch", "paused_reason", "paused_at",
                      "pid", "control_ack", "control_result", "waiting", "full_gate_nightly", "full_gate_running",
-                     "depends_waiting", "owner_resumes", "side_batch", "idle_since", "dry_census")
+                     "depends_waiting", "owner_resumes", "side_batch", "idle_since", "dry_census", "test_turn")
 # [ORCH-LANE-1] O2 · S7-CORE-19: 104 sat unfired behind `[QUEUE] PAUSED — max-consecutive:10`, a line in the
 # daemon log and nowhere else, until Gemma read that log. Every pause the daemon takes writes its NOTICE
 # here (reason, at, next brief, the exact resume command) and sends it to Slack when a webhook is
@@ -1145,6 +1145,53 @@ def _marker_slug(repo_name) -> str:
     return slug or "unknown"
 
 
+# [DAEMON-STALE-CODE-1] (Kanban 2644; L-892, L-949; George 2026-12-25 20:31 ET Q98-44; S7-CORE-99 Lane OR101; RA-3: only words): a
+# merge into this repo is in force for the daemon only after its next start; BRT1 was on main for 2 h 46 min while the old code
+# closed a row wrongly. The daemon records at its start the commit it was started from; `status` names it beside main, and which of
+# its own files differ. Files a route starts anew (orchestrator.py, prefire's own command, scripts/) are in force at once.
+DAEMON_OWNED_KEYS += ("code",)
+CODE_FILES = ("queue_daemon.py", "prefire.py", "canon_assert.py", "admission.py", "agentic_pin.py", "ask_lint.py", "executor_auth.py",
+              "owner_alert.py", "rate_limiter.py", "repo_config.py", "slack_notify.py")
+
+
+def _code_git(*args: str) -> Optional[str]:
+    """git's answer, None when there is none. It feeds words only, so nothing that breaks in it may keep the daemon's loop from starting."""
+    try:
+        r = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), *args], capture_output=True, text=True, timeout=10)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except Exception:                    # noqa: BLE001 — no git, no answer in time, no process at all: not recorded, `status` says so
+        return None
+
+
+def code_commit() -> Optional[str]:
+    """The commit this process's files stand at: HEAD, with a '+' when one of CODE_FILES differs from it. None: no git."""
+    sha = _code_git("rev-parse", "HEAD")
+    if not sha:
+        return None
+    return sha + ("+" if _code_git("diff", "--name-only", "HEAD", "--", *CODE_FILES) else "")
+
+
+def code_state(st: dict, git: Callable = _code_git) -> dict:
+    """{"runs", "main", "stale": [the daemon's own files that differ], "words"}; `words` is '' when it runs what is on main."""
+    runs, main_sha = st.get("code"), git("rev-parse", "refs/heads/main")
+    out = {"runs": runs, "main": main_sha, "stale": [], "words": ""}
+    if not isinstance(runs, str) or not runs or not main_sha:
+        if st.get("daemon_status") and main_sha:
+            out["words"] = "code: the daemon did not record what it runs (it was started before DAEMON-STALE-CODE-1), main is %s" % main_sha[:8]
+        return out
+    sha = runs.rstrip("+")
+    if sha != main_sha:
+        diff = git("diff", "--name-only", sha, main_sha, "--", *CODE_FILES)
+        out["stale"] = sorted(diff.split()) if diff else []
+        if diff is None:
+            out["words"] = "code: the daemon runs %s, main is %s; what differs cannot be read" % (sha[:8], main_sha[:8])
+        elif out["stale"]:
+            out["words"] = "code: the daemon runs %s, main is %s; %s in force from its next start" % (sha[:8], main_sha[:8], ", ".join(out["stale"]))
+    if runs.endswith("+"):
+        out["words"] = (out["words"] + "; " if out["words"] else "code: ") + "it was started from files that were in no commit"
+    return out
+
+
 def status_line(st: dict) -> str:
     """P-PAUSE: the first line `status` prints — the three fields a human needs, from the file."""
     pid = st.get("pid")
@@ -2016,6 +2063,31 @@ def red_lane_problems(brief: Path, red: Optional[dict]) -> list:
     if repo != red.get("repo"):
         out.append(f"repo {repo}, the red is on {red.get('repo')}")
     return out
+
+
+# [RED-MAIN-FIX-LINE-SAID-1] (Kanban 2655 (3); S7-CORE-99 Lane OR101; RA-3: only words): while main is red, a tests-only brief for a
+# P0 or P1 on that repo that has no `## Red-on-main fix:` line waited in silence, though it may be the very repair. The log and
+# status line 1 name it with the line it lacks; it fires no more than before.
+def red_main_unsaid(briefs: list, reason: Optional[str], red: Optional[dict]) -> list:
+    """The queued briefs that could pass the red-on-main pause but for the missing fix line."""
+    if red_lane_off() or not str(reason or "").startswith(RED_ON_MAIN_PREFIX) or not isinstance(red, dict):
+        return []
+    out = []
+    for b in briefs:
+        try:
+            allowed = prefire.allowed_paths(b) or []
+            tests = [p for p in allowed if prefire.is_test_path(p)]
+            if (tests and all(prefire.is_test_path(p) or p.startswith("briefs/") for p in allowed) and not red_fix_paths(b)
+                    and prefire.parse_microfire_trigger(b) is not None and _parse_batch_header(b).get("repo") == red.get("repo")):
+                out.append(b.name)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def red_main_unsaid_line(names: list) -> str:
+    return ("⚠ main is red and %s (tests only, P0 / P1) waits for want of its line `## Red-on-main fix: <the red test file>`"
+            % ", ".join(names)) if names else ""
 
 
 # ── [KANBAN-AUTO-CLOSE-1] (retro S7-CORE-77 P5; LESSONS L-758; George 2026-12-09 19:18 ET "Yes to P1–P5") ─────────────
@@ -3073,6 +3145,35 @@ def _kill_args(cmd: str, args: list) -> Optional[str]:
     return None
 
 
+# ── [TEST-TURN-BETWEEN-1] one test turn between two builds (D-S7CORE97-14, George 2026-12-24 19:32 ET "e2 yes") ──────────
+# When a route has just ended and a SAFETY bundle holds the test slot, or is next in its line, the next queued route waits for that
+# ONE turn, then the queue goes on. scripts/slot_turn.py reads the slot and judges; its limits: one turn per ended route, 30 min
+# from the route's end, a dead, stuck or silent turn gives way at once, a P0 brief is never held (a P1 is). It is no pause: the
+# status stays `running` with `waiting: … waits for the test turn of <bundle>, since HH:MM`; a pause, a stop and KILL win at every
+# poll. Any doubt ⇒ no wait. Off: ORCH_TEST_TURN=off (a restart), or the file state/test-turn.off (read at every look).
+TEST_TURN_ENV = "ORCH_TEST_TURN"
+TEST_TURN_OFF_FILE = "test-turn.off"
+TEST_TURN_READ_S = 10             # the slot is read in a thread; no answer in this time ⇒ no wait
+TEST_TURN_CLOCK = datetime.now    # bound here so tests can move it
+
+
+def turn_wait_off() -> bool:
+    return os.environ.get(TEST_TURN_ENV, "").strip().lower() == "off" or (ORCH_DIR / "state" / TEST_TURN_OFF_FILE).exists()
+
+
+def slot_lock_path() -> Path:
+    """The lock of the lanes' one test slot, from this module's own folder (a test's folder has a slot of its own, or none)."""
+    return ORCH_DIR.parent / "_eos" / "s7core59" / "heavy.lock"
+
+
+def slot_turn_module():
+    scripts = str(Path(__file__).resolve().parent / "scripts")
+    if scripts not in sys.path:
+        sys.path.append(scripts)
+    import slot_turn
+    return slot_turn
+
+
 class QueueDaemon:
     """Background queue processor for Toni batches."""
 
@@ -3086,6 +3187,7 @@ class QueueDaemon:
         self.held = []                 # [ORCH-MERGE-HOLD-1] exit EXIT_HELD routes
         self.consecutive_count = 0
         self.started_at = None
+        self.code = None                 # [DAEMON-STALE-CODE-1] set at the start of the loop; persisted
         self.config = {
             # S7-CORE-11: raised from 10. The cap is a runaway guard, not a budget —
             # it counts across daemon restarts from the persisted state, so a queue
@@ -3163,6 +3265,7 @@ class QueueDaemon:
         self._state_saved = False        # [STATE-FILE-OWNER-1] has this daemon written its state once?
         self._cancel_early = None        # [CANCEL-BEFORE-PROCESS-1] the brief cancelled before its process was recorded
         self.memory_lost = False         # [STATE-FILE-OWNER-1] a start that refused the state and had no copy of its own
+        self.test_turn = None            # [TEST-TURN-BETWEEN-1] the record scripts/slot_turn.py judges; persisted
         self.lock = threading.Lock()
         self._ensure_dirs()
         self._load_state()
@@ -3195,6 +3298,8 @@ class QueueDaemon:
                 self.red_on_main = rom if isinstance(rom, dict) else None
                 ors = data.get("owner_resumes")                  # [ORCH-RESUME-GUARD-1]
                 self.owner_resumes = ors if isinstance(ors, list) else []
+                turn = data.get("test_turn")                     # [TEST-TURN-BETWEEN-1] a wait outlives a restart
+                self.test_turn = turn if isinstance(turn, dict) else None
                 since = data.get("idle_since")                   # [DRY-SPELL-RESTART-1]
                 if isinstance(since, str) and since:
                     cen = data.get("dry_census")
@@ -3207,6 +3312,7 @@ class QueueDaemon:
             data = {
                 "daemon_status": self.status,
                 "started_at": self.started_at,
+                "code": getattr(self, "code", None),   # [DAEMON-STALE-CODE-1]
                 "current_batch": self.current_batch,
                 "paused_reason": self.paused_reason,   # [QUEUE-PAUSE-OPAQUE] P-PAUSE
                 "paused_at": self.paused_at,
@@ -3220,6 +3326,7 @@ class QueueDaemon:
                 "side_batch": getattr(self, "side_batch", None),   # [PARALLEL-ORCH-ROUTE-1]
                 "idle_since": getattr(self, "idle_since", None),   # [QUEUE-DRY-LINE-1]
                 "dry_census": getattr(self, "dry_census", None),
+                "test_turn": getattr(self, "test_turn", None),     # [TEST-TURN-BETWEEN-1]
                 "owner_resumes": self.owner_resumes[-OWNER_RESUMES_KEPT:],   # [ORCH-RESUME-GUARD-1]
                 "full_gate_nightly": self.full_gate,   # [ORCH-GATE-COST-1] D4
                 "full_gate_running": self.full_gate_running,
@@ -3841,6 +3948,9 @@ class QueueDaemon:
             if red_fix_paths(brief) and self._red_lane_said.get(brief.name) != problems:
                 print(f"[QUEUE] 🚑 {brief.name} does not pass the red-on-main pause: {'; '.join(problems)}")
                 self._red_lane_said[brief.name] = problems
+            elif self._red_lane_said.get(brief.name) != problems and red_main_unsaid([brief], reason, rom):
+                print(f"[QUEUE] 🚑 {red_main_unsaid_line([brief.name])}")            # [RED-MAIN-FIX-LINE-SAID-1]
+                self._red_lane_said[brief.name] = problems
         return False
 
     def _end_red_lane(self, batch_name: Optional[str] = None, exit_code: Optional[int] = None):
@@ -4289,6 +4399,7 @@ class QueueDaemon:
         if isinstance(pending, int) and not isinstance(pending, bool) and pending > self.control_ack:
             self.control_ack = pending
         self.started_at = datetime.now().isoformat()
+        self.code = code_commit()        # [DAEMON-STALE-CODE-1]
         # [ORCH-CONTROL-SCOPE-1] C7b then C2: a dead route's tree is made safe, and a start with work
         # queued fires nothing until told (L-46) — `resume`, or a start with --start-running.
         held = self._recover_dead_routes()
@@ -4397,6 +4508,9 @@ class QueueDaemon:
             lane = _parse_batch_header(next_batch).get("repo")
             if not lane:
                 self._refuse(next_batch, NO_REPO_REFUSAL)
+                continue
+            if self._test_turn_step(next_batch):     # [TEST-TURN-BETWEEN-1] not current_batch yet: no test run is held by it
+                time.sleep(PAUSED_POLL_S)
                 continue
             start_time = datetime.now()
 
@@ -4621,6 +4735,11 @@ class QueueDaemon:
             else:
                 self.current_batch = None
                 self.current_process = None
+                # [TEST-TURN-BETWEEN-1] a route has ended: one turn may come before the next. A brief refused before the fire
+                # built nothing, so a turn given before it is not given again.
+                if exit_code in (0, EXIT_STOPPED, EXIT_HELD) or red_kind(
+                        route_record(batch_name, start_time.isoformat())) != RED_PREFIRE:
+                    self.test_turn = {"state": "due", "after": batch_name, "at": end_time.isoformat(timespec="seconds")}
             self._save_state()
 
         self._push_timeout_alerts()              # [ORCH-TIMEOUT-PARKS]
@@ -4652,6 +4771,40 @@ class QueueDaemon:
         if self.red_lane == batch_name:          # [RED-MAIN-LANE-1] paused again after the lane brief
             self._end_red_lane(batch_name, exit_code)
 
+
+    def _test_turn_step(self, brief: Path) -> bool:
+        """[TEST-TURN-BETWEEN-1] True: `brief` is not fired now, a safety bundle has its one test turn first. Never raises and
+        never pauses; whatever cannot be read ends the wait."""
+        rec = getattr(self, "test_turn", None)
+        if not isinstance(rec, dict) or rec.get("state") not in ("due", "waiting"):
+            return False
+        if self.status != "running" or self.red_lane or read_kill() is not None:
+            return False                             # those steps say what holds; the wait keeps its own end
+        said, now, before = None, TEST_TURN_CLOCK().timestamp(), self.waiting
+        try:
+            st = slot_turn_module()
+            if turn_wait_off():
+                new = st.spent(rec, "switched off", now)
+            elif st.urgent(brief, prefire.parse_microfire_trigger):
+                new = rec if rec["state"] == "due" else st.spent(rec, f"{brief.name} is a P0", now)
+            else:
+                slot, why = _read_within(TEST_TURN_READ_S, st.read_slot, slot_lock_path())
+                new, said = (st.spent(rec, f"the test slot: {why}", now), None) if why else st.judge(
+                    rec, slot, now, any_bundle=not SAFETY_TIER.match(brief.name))      # [GATE-SLOT-TURN-1]
+        except Exception as e:                       # a damaged record, a file that is not there: no wait
+            new, said = {"state": "spent", "why": f"not judged ({type(e).__name__}: {e})"}, None
+        line = f"{brief.name} {said}" if said else None
+        if new != rec or (line and line != before):
+            with self.lock:
+                if line or rec.get("state") == "waiting":
+                    self.waiting = line
+                self.test_turn = new
+                self._save_state()
+        if line and line != before:
+            print(f"[QUEUE] 🧪 {line} — one turn, then the queue goes on (TEST-TURN-BETWEEN-1)")
+        elif new.get("state") == "spent" and (new.get("bundle") or new["why"].startswith(("not judged", "the test slot"))):
+            print(f"[QUEUE] 🧪 test turn: {new['why']} — the queue goes on with {brief.name}")
+        return bool(said)
 
     def _nightly_through_pause(self) -> bool:
         """[EXECUTOR-AUTH-WATCH-1] George 2026-12-10 15:55 ET G-1: the nightly full gate needs no executor, so a pause
@@ -5549,6 +5702,7 @@ def main(argv: list) -> int:
         alert = auth_alert()                       # [EXECUTOR-AUTH-WATCH-1]
         apin = agentic_pin_last()                  # [AGENTIC-PIN-STATUS-1]
         apin_seg = agentic_pin_line(apin)
+        code = code_state(st)                      # [DAEMON-STALE-CODE-1]
         cap_seg = cap_stall_line(st)               # [CAP-STALL-STATUS-1]
         cb = st.get("current_batch") if isinstance(st.get("current_batch"), dict) else {}
         qwait = prefire.queue_waits(QUEUE_DIR, skip=(cb.get("file"),))   # [QUEUE-WAIT-RECORD-1]
@@ -5558,7 +5712,9 @@ def main(argv: list) -> int:
         ovl_sum = overload_summary(overload_runs())   # [GATE-OVERLOAD-STATUS-1]
         ovl_seg = overload_line(ovl_sum)
         strand = stranded_record()                 # [LANE-STRANDED-LINE-1]
-        lead = " | ".join(s for s in (safety_parked_line(safety_parked_files(parked)),   # [SAFETY-RED-PARK-1]
+        unsaid = red_main_unsaid(sorted(QUEUE_DIR.glob("*.md")), st.get("paused_reason"), st.get("red_on_main"))
+        lead = " | ".join(s for s in (red_main_unsaid_line(unsaid),                      # [RED-MAIN-FIX-LINE-SAID-1]
+                                      safety_parked_line(safety_parked_files(parked)),   # [SAFETY-RED-PARK-1]
                                       stranded_line(strand), queue_dry_line(st)) if s)   # [QUEUE-DRY-LINE-1]
         if unknown:                                # [STATE-FILE-OWNER-1]
             lead = (f"⚠ the daemon's state is UNKNOWN — {QUEUE_STATE.name} says {said_by['daemon_status']} "
@@ -5573,7 +5729,7 @@ def main(argv: list) -> int:
                   + (f" | {cap_seg}" if cap_seg else "")
                   + (f" | {qwait_seg}" if qwait_seg else "")
                   + (f" | {clock_seg}" if clock_seg else "")
-                  + (f" | {ovl_seg}" if ovl_seg else ""))
+                  + (f" | {ovl_seg}" if ovl_seg else "") + (f" | {code['words']}" if code["words"] else ""))
         r = d.get_status()
         r.update({k: st.get(k) for k in DAEMON_OWNED_KEYS})
         r["config"] = {**r["config"], **_executor_of(st)}   # the daemon's executor, not this process's
@@ -5591,6 +5747,7 @@ def main(argv: list) -> int:
         r["overload_runs"] = ovl_sum          # [GATE-OVERLOAD-STATUS-1] the last 24 h's OVERLOADED runs and re-runs
         r["queue_dry_min"] = queue_dry_minutes(st)   # [QUEUE-DRY-LINE-1] None when not dry (or no record)
         r["stranded"] = strand                # [LANE-STRANDED-LINE-1] the last scan's stranded routes ([] when none)
+        r["code_state"] = code                # [DAEMON-STALE-CODE-1] the commit it runs, main, the own files that differ
         if not argv[1:] and os.environ.get(STATUS_SHORT_VAR, "").strip().lower() != "off":
             r = short_status(r)                # [STATUS-SHORT-1]
         print(json.dumps(r, indent=2, default=str))

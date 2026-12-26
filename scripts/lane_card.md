@@ -21,6 +21,8 @@ canon: grep them at the point of use for a rule number, a D-id or an L-id; do no
    minted), then one `finish.sh full` (mint, wait, enqueue). Never mint Kanban rows or enqueue by hand.
 7. **Two failed attempts → stop.** `finish.sh full` refuses a third; report the evidence instead of retrying.
    Exit 3, "another lane goes first" (L-926): it is no attempt; run it again once that lane's route is merged.
+   Exit 3 of any other kind and exit 4 (no slot, a time limit, the machine, a run already alive) are no attempt either:
+   only a judged run counts (NO-VERDICT-NO-ATTEMPT-1). Look why it ended before you run it again.
 8. **Log every step** with `log.sh "…"` (lane log + session log, ET). A STOP marker in the session dir: stand down.
 9. **Report (≤150 words):** route stem · rows minted · each brief and what it delivers · anything dropped and why ·
    `python3 queue_daemon.py status --json` (repo root, not scripts/) daemon_status + queue_count · your token estimate · slips (DC `$`, live-git refusals)

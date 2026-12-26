@@ -15,7 +15,6 @@ LANE_PATTERN_KILL=off ⇒ not judged.
   K7 (RED)     EXIT_PATTERN_KILL = 9 in the docstring's exit list; cmd_run judges right after the wide-grep refusal
 Every e2e leg asserts the refusal exists BEFORE it runs heavy_leg (RED never runs a pkill); every pattern names no
 real process (zz-none-mc2-…). Tmp state, lock, queue-state and HOME only; nothing is signalled."""
-import fcntl
 import json
 import os
 import shutil
@@ -30,6 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 
 PAT = "zz-none-mc2-1503"
 HEAD = "REFUSED — PATTERN KILL: 🛡 pattern kill: "
@@ -102,12 +102,11 @@ def _run(tmp_path, *cmd, env=None, script=HL):
 ])
 def test_K4_end_to_end_refused_nothing_run_before_the_lock(tmp_path, cmd):
     lock = tmp_path / "heavy.lock"
-    fd = os.open(str(lock), os.O_RDWR | os.O_CREAT, 0o644)
-    fcntl.flock(fd, fcntl.LOCK_EX)                     # heavy.lock busy: a leg that reached the lock would wait 30 s
+    other = Stranger(lock)                             # heavy.lock busy: a leg that reached the lock would wait 30 s
     try:
         r, took = _run(tmp_path, *cmd)
     finally:
-        os.close(fd)
+        other.free()
     assert r.returncode == heavy_leg.EXIT_PATTERN_KILL == 9, r
     assert took < 20, "the refusal waited for heavy.lock"
     st = json.loads((tmp_path / "s.json").read_text())

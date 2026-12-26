@@ -22,6 +22,10 @@ max-consecutive:100 went unread (paused 01:06–01:25), 12-18 09:02 the max-cons
 last lane ended, authorable count, silent lanes) and lets it raise its record-only owner alerts; the exit code stays the
 queue's. Without --lanes nothing changes.
 
+[DAEMON-STALE-CODE-1] (Kanban 2644) when the daemon runs older code than main, one more line says which files are "in force from
+its next start"; [BOOT-STRANDED-ASSERT-1] (Kanban 2643) with --lanes, for 12 h after a restart of the laptop, one more line names
+the lanes, processes and finishers that did not come back (scripts/after_restart.py). The exit code stays the queue's.
+
 It runs exactly `python3 queue_daemon.py status --json` in the orchestrator folder (a sub-command always — never a bare
 `queue_daemon.py`, which starts a daemon, L-856) and reads nothing else; it changes nothing.
 """
@@ -128,8 +132,16 @@ def main(argv: Optional[list] = None, run: Callable = subprocess.run, alive: Cal
             sys.path.insert(0, str(Path(__file__).resolve().parent))
         import lane_heartbeat
         lanes = lane_heartbeat.tick_line(Path(a.lanes), Path(a.orch))
+        import after_restart                             # [BOOT-STRANDED-ASSERT-1]
+        cut = after_restart.tick_line(Path(a.lanes))
+        lanes = "\n".join(x for x in (lanes, cut) if x)
         v = {**v, "lanes": lanes}
+    code = ((st or {}).get("code_state") or {}).get("words") or ""     # [DAEMON-STALE-CODE-1]
+    if code:
+        v = {**v, "code": code}
     out(json.dumps(v, indent=2, default=str) if a.json else line(v))
+    if code and not a.json:
+        out(code)
     if lanes and not a.json:
         out(lanes)
     return v["exit"]

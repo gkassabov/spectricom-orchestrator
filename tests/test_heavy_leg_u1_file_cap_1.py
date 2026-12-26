@@ -5,7 +5,6 @@ rule id, the count and the cap printed, nothing run, before any lock wait) unles
 the files a RULE #8 grant re-pins are named with --granted-files and not counted. Every U-1 refusal names where the
 rule is written and the lean set to run instead. Tmp dirs, a tmp lock and a tmp queue-state only; never the live
 heavy.lock, queue or daemon state."""
-import fcntl
 import json
 import os
 import subprocess
@@ -18,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 
 CAP_RULE = "D-S7CORE70-04 U-1 file cap"
 KINDS = ("route-gate", "full-gate", "nightly", "on-demand-full-gate")
@@ -89,12 +89,11 @@ def test_c2_a_files_from_list_over_the_cap_is_refused(tmp_path):
 def test_c3_refused_before_any_lock_wait(tmp_path):
     """The refusal comes first: a held heavy.lock is never waited on for a leg the cap refuses (exit 6, not 4)."""
     v = fake_vitest(tmp_path)
-    fd = os.open(str(tmp_path / "heavy.lock"), os.O_RDWR | os.O_CREAT)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    other = Stranger(tmp_path / "heavy.lock")
     try:
         r = run(tmp_path, *base(tmp_path), "--", str(v), "run", *files(30))
     finally:
-        os.close(fd)
+        other.free()
     refused_by_cap(tmp_path, r, 30)
 
 

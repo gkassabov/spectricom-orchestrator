@@ -3,7 +3,6 @@ scripts/heavy_leg.py: on E1 a pre-READY dry run is tsc + the change's own new te
 `vitest related` set and no suite-wide sweep; the route gate runs the related set once. A `vitest related` leg or a
 whole-suite vitest leg is refused (exit 6, the rule id printed) unless --gate-call marks it as a gate's own run.
 Tmp dirs, a tmp lock and a tmp queue-state only; never the live heavy.lock, queue or daemon state."""
-import fcntl
 import json
 import os
 import subprocess
@@ -16,6 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 
 RULE = "D-S7CORE70-04 U-1"
 KINDS = ("route-gate", "full-gate", "nightly", "on-demand-full-gate")
@@ -88,12 +88,11 @@ def test_r3_whole_suite_without_a_gate_call_is_refused(tmp_path):
 def test_r4_refused_before_any_lock_wait(tmp_path):
     """The refusal comes first: a held heavy.lock is never waited on for a leg U-1 refuses (exit 6, not 4)."""
     v = fake_vitest(tmp_path)
-    fd = os.open(str(tmp_path / "heavy.lock"), os.O_RDWR | os.O_CREAT)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    other = Stranger(tmp_path / "heavy.lock")
     try:
         r = run(tmp_path, *base(tmp_path), "--", str(v), "related", "--run", "src/a.ts")
     finally:
-        os.close(fd)
+        other.free()
     refused_by_u1(tmp_path, r)
 
 

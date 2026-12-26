@@ -1,6 +1,5 @@
 """[LANE-HEAVY-LEG-GUARD-1] scripts/heavy_leg.py (empty list, heavy.lock, workers beside a live route, PID-only stop)
 and prefire's VERIFY line when no verifier report exists (L-561). Tmp dirs only; never the daemon's state."""
-import fcntl
 import json
 import os
 import subprocess
@@ -14,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 import prefire  # noqa: E402
 
 
@@ -98,12 +98,11 @@ def test_e5_not_vitest_needs_no_file(tmp_path):
 # ── L · heavy.lock ────────────────────────────────────────────────────────────────────────────────────────────────
 def test_l1_lock_held_elsewhere_refuses(tmp_path):
     v, q = fake_vitest(tmp_path), qstate(tmp_path)
-    fd = os.open(str(tmp_path / "heavy.lock"), os.O_RDWR | os.O_CREAT)
-    fcntl.flock(fd, fcntl.LOCK_EX)
+    other = Stranger(tmp_path / "heavy.lock")
     try:
         r = run(tmp_path, *base(tmp_path, q), "--", str(v), "run", "x.test.ts")
     finally:
-        os.close(fd)
+        other.free()
     assert r.returncode == 4, r
     assert not (tmp_path / "argv.json").exists()
 

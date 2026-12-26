@@ -602,6 +602,56 @@ def lock_held_by_ancestor(lock: Path, proc_locks: Path = Path("/proc/locks"), pi
     return bool(set(lock_holders(lock, proc_locks)) & set(_ancestors(pid or os.getpid())))
 
 
+# [SLOT-SELF-LOCK-1] (Kanban 2640; L-957, L-965; George 2026-12-25 20:31 ET Q98-44) a turn holds heavy.lock and one of its own
+# runs asks for the lock again (`--lock` where `--lock-held` was meant): it waited for itself until --lock-wait was over. PD5's
+# turn stood from 21:55 to 22:28 on 2026-12-23. The holder is then an ancestor of the run, which is what --lock-held asks for,
+# read the same way from /proc/locks; so the run says it and goes on under that lock. Everything else (U-1, the nightly hold,
+# the gate phase) is judged as for --lock-held. Two runs that one turn starts at once still go one after the other: each takes a
+# second lock, `<lock>.own-<pid of the holder>`, waited for like the big one, handed to the leg like it and removed after the
+# last; a run whose own ancestor holds that one goes on under it. HEAVY_LEG_SELF_LOCK=off: it waits, as before.
+SELF_LOCK_ENV = "HEAVY_LEG_SELF_LOCK"
+
+
+def own_holder(lock: Path, proc_locks: Path = Path("/proc/locks"), pid: int = 0) -> int:
+    """The pid of this process's own ancestor that holds `lock`; 0 when none does, or when it is switched off."""
+    if "".join(os.environ.get(SELF_LOCK_ENV, "").split()).lower() == "off":
+        return 0
+    up = _ancestors(pid or os.getpid())[1:]
+    return next((p for p in lock_holders(lock, proc_locks) if p in up), 0)
+
+
+def own_lock(lock: Path, holder: int) -> Path:
+    return Path("%s.own-%d" % (lock, holder))
+
+
+def take_own(path: Path, wait_s: float, wanted=None, wake_s: float = POLL_S):
+    """take_lock on the turn's second lock: the fd, or None. The file is removed after the last run, so the lock counts only when it is
+    still the file under that name."""
+    end = time.monotonic() + max(wait_s, 0)
+    while True:
+        fd = take_lock(path, max(end - time.monotonic(), 0), wanted, wake_s)
+        if fd is None:
+            return None
+        try:
+            here = os.stat(path)
+            if (here.st_dev, here.st_ino) == (os.fstat(fd).st_dev, os.fstat(fd).st_ino):
+                return fd
+        except FileNotFoundError:
+            pass
+        os.close(fd)
+
+
+def drop_own(path: Path) -> None:
+    """Remove the second lock's file when nobody holds it any more (a leg's leftover child may); else it stays."""
+    try:
+        fd = take_own(path, 0)
+        if fd is not None:
+            path.unlink(missing_ok=True)
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def take_lock(lock: Path, wait_s: float, wanted=None, wake_s: float = POLL_S):
     """An open fd holding an exclusive flock on `lock`, or None when not taken within wait_s. A blocking wait (as
     `flock -w` waits), so a leg queues fairly beside the lanes' `flock` waiters instead of polling behind them.
@@ -1145,6 +1195,27 @@ def cmd_run(a) -> int:
         if not lock:
             print("heavy_leg: name heavy.lock: --lock PATH, --lock-held PATH or $HEAVY_LOCK", file=sys.stderr)
             return EXIT_USAGE
+    mine = 0 if a.lock_held else own_holder(Path(lock))
+    if mine:                                            # [SLOT-SELF-LOCK-1]
+        st["lock"] = "%s (held by this turn itself, pid %d)" % (lock, mine)
+        say(st_path, st, "%s is held by this turn itself (pid %d, an ancestor of this run): no wait for its own lock, it goes on "
+                         "under it as with --lock-held (SLOT-SELF-LOCK-1)" % (lock, mine))
+        second = own_lock(Path(lock), mine)
+        if not lock_held_by_ancestor(second):
+            parent = os.getppid()
+            off = "".join(os.environ.get(ORPHAN_ENV, "").split()).lower() == "off"
+            try:
+                lock_fd = take_own(second, a.lock_wait, None if off else (lambda: os.getppid() == parent), a.poll)
+            except LegOrphaned:
+                st["state"] = "refused"
+                say(st_path, st, "REFUSED — %s: the shell that started this leg (pid %d) is gone while it waited for another run of its "
+                                 "own turn; nothing run" % (ORPHAN_RULE, parent))
+                return EXIT_ORPHAN
+            if lock_fd is None:
+                st["state"] = "refused"
+                say(st_path, st, "REFUSED — %s not taken within %ds; nothing run (another run of the same turn has it)" % (second, a.lock_wait))
+                return EXIT_LOCK
+    elif not a.lock_held:
         st["state"] = "waiting-lock"
         st["priority"] = line_priority(a.priority, st_path) if in_line else a.priority
         say(st_path, st, "waiting for %s (up to %ds; priority %s%s)" % (
@@ -1173,7 +1244,7 @@ def cmd_run(a) -> int:
             return EXIT_LOCK
         st["lock"], st["lock_since"] = "%s (taken)" % lock, time.time()
     try:
-        if lock_fd is None or not in_line:              # wait_in_line has read the gate under the lock
+        if lock_fd is None or mine or not in_line:      # wait_in_line has read the gate under the lock
             held = gate_phase_hold(a, st_path, st)      # [GATE-PHASE-MACHINE-CLEAR-1]
             if held is not None:
                 return held
@@ -1219,6 +1290,8 @@ def cmd_run(a) -> int:
     finally:
         if lock_fd is not None:
             os.close(lock_fd)
+            if mine:
+                drop_own(own_lock(Path(lock), mine))
 
 
 def _alive(pgid: int) -> bool:

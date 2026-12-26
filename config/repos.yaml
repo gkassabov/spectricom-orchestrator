@@ -378,6 +378,10 @@ repos:
     unit_hashed_answers:
       - when: ["src/lib/clinical/longevity/cadence.ts"]
         add: ["src/lib/cds/care-gaps/__tests__/small-fixes-23-due-context.test.ts"]
+    # AFTER-MERGE-RESEED-1 (Kanban 2655; L-744 / D-S7CORE77-16): the test store is seeded from these; a brief that changes one
+    # says "AFTER MERGE reseed: …" (prefire RESEED).
+    after_merge_reseed: ["src/lib/clinical/longevity/cadence.ts", "src/lib/clinical/longevity/baseline-*-template.ts",
+                         "src/lib/clinical/longevity/baseline-*-default.ts", "scripts/seed-longevity-baseline-*.ts"]
     # SIT-DATA-MAP-1 (L-744 / D-S7CORE77-16; George 2026-12-09 19:18 ET "Yes to P1–P5"): SIT files the
     # one-hop server/ import rule cannot relate — they read the cadence table, the Longevity baseline template, its
     # default and seed, and the care-plan materializer through src/ modules. 1306r (cadence.ts) and 1287r

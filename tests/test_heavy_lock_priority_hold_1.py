@@ -6,7 +6,6 @@
   N1 a parked leg refuses (exit 5, nothing run) while the nightly full gate runs, and inside 02:30–03:15 ET.
   N2 a normal leg in the window runs; a parked leg outside the window, nightly idle, runs.
 Tmp dirs only; never the daemon's state, never the live queue or heavy.lock."""
-import fcntl
 import json
 import os
 import subprocess
@@ -20,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 
 
 def qstate(tmp: Path, full=None) -> Path:
@@ -47,10 +47,8 @@ def args(tmp: Path, state: str, q: Path, queue: Path, *extra, wait="20"):
             "--watch-every", "0.2", *extra]
 
 
-def hold_lock(tmp: Path) -> int:
-    fd = os.open(str(tmp / "heavy.lock"), os.O_RDWR | os.O_CREAT, 0o644)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    return fd
+def hold_lock(tmp: Path) -> Stranger:
+    return Stranger(tmp / "heavy.lock")
 
 
 def wait_for_waiters(tmp: Path, n: int) -> None:
@@ -90,14 +88,14 @@ def test_o1_my_turn_ignores_dead_waiters(tmp_path):
 # ── O2 · on release, the refill leg first ─────────────────────────────────────────────────────────────────────────
 def test_o2_empty_queue_refill_leg_runs_before_an_earlier_normal_leg(tmp_path):
     q, queue = qstate(tmp_path), qdir(tmp_path, queued=False)
-    fd = hold_lock(tmp_path)
+    other = hold_lock(tmp_path)
     normal = subprocess.Popen(args(tmp_path, "n.json", q, queue, "--priority", "normal", "--", *marker_cmd(tmp_path, "normal")),
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     wait_for_waiters(tmp_path, 1)
     refill = subprocess.Popen(args(tmp_path, "r.json", q, queue, "--priority", "refill", "--expect-min", "8", "--",
                                    *marker_cmd(tmp_path, "refill")), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     wait_for_waiters(tmp_path, 2)
-    os.close(fd)
+    other.free()
     assert refill.wait(30) == 0 and normal.wait(30) == 0
     order = (tmp_path / "order.txt").read_text().split()
     print("[O2]", order)

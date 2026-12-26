@@ -29,6 +29,7 @@ HL = ROOT / "scripts" / "heavy_leg.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT))
 import heavy_leg  # noqa: E402
+from tests.stranger_lock import Stranger  # noqa: E402
 
 GATING = "Firing Toni\n🧾 Pre-merge gate on orch-mp-1: 3 file(s)\n"
 
@@ -106,12 +107,12 @@ def free(tmp: Path) -> bool:
 # ── S1 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 def test_s1_safety_first_then_by_arrival_with_work_queued(tmp_path):
     lab(tmp_path)
-    fd = hold(tmp_path)
+    other = Stranger(tmp_path / "heavy.lock")
     ps = []
     for i, (name, brief) in enumerate([("A", "00a-x.md"), ("B", "00000b-x.md"), ("C", "00c-x.md"), ("S", "0000000s-x.md")]):
         ps.append(start(tmp_path, lane(tmp_path, name, brief), name))
         until(lambda: len(heavy_leg.read_waiters(tmp_path / "heavy.lock")) == i + 1, what="%s in line" % name)
-    os.close(fd)
+    other.free()
     outs = [p.communicate(timeout=60)[0] for p in ps]
     assert [p.returncode for p in ps] == [0] * 4, outs
     assert (tmp_path / "order.txt").read_text().split() == ["S", "A", "B", "C"]
@@ -297,10 +298,10 @@ def test_s8_a_gates_own_run_waits_for_no_lane_leg(tmp_path):
 def test_s9_the_old_exits(tmp_path, gate, cfg, wait, rc, words):
     lab(tmp_path, gate=gate)
     (tmp_path / "c.yaml").write_text(cfg)
-    fd = hold(tmp_path)
+    other = Stranger(tmp_path / "heavy.lock")
     p = start(tmp_path, lane(tmp_path, "A"), "A", "--config", str(tmp_path / "c.yaml"), wait=wait)
     out, _ = p.communicate(timeout=30)
-    os.close(fd)
+    other.free()
     assert p.returncode == rc and words in out, out
     assert not (tmp_path / "order.txt").exists() and files(tmp_path) == []
 

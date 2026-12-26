@@ -19,6 +19,13 @@ says three kinds, one line each (`<file>:<n>: <kind> — <stamp>`):
                 said as `<stamp> after <that latest stamp>`
   ahead         the file's last stamped line more than --tolerance-min minutes LATER than the file's own mtime (same
                 day, under 12 h) — written ahead of the clock
+[LANE-CLAIM-EVIDENCE-1] (Kanban 2646; L-919, L-928, L-973; George 2026-12-25 20:31 ET Q98-44; S7-CORE-99 Lane OR101; RA-3)
+`lint --claims` also names, as `no-proof`, a stamped line that says changed / edited / written / checked / verified / started /
+done / merged / stored and carries nothing that shows it. Proof is: a diff hunk (`@@ -1,2 +1,3 @@`, `+12 -3`), a file with its
+line or version (`prefire.py:120`, `…_v0-37`), a commit or sha (7+ hex), a process id (`pid 123`), an exit (`rc=0`, `exit 0`), a
+count of a run (`12 passed`, `8 of 8`), a row (`row 2634`), an output file. "not started", "to be checked", a question and a plan
+("next: …") claim nothing. A line that begins with its day but no "- " is read too, and a log in which no stamped line was read
+is said ("0 stamped lines read"). PS1 logged a refused write as done and LH1 a driver as started that was not.
 Lines without a leading stamp are not judged. Last line: `lane_log lint: N finding(s) in F file(s) (estimated E,
 out-of-order O, ahead A)`. Exit 0 clean, 1 any finding, 2 usage / unreadable file.
 """
@@ -31,6 +38,15 @@ from datetime import datetime
 
 _STAMP = re.compile(r"^\s*[-*]\s+(?:\*\*)?(?P<date>\d{4}-\d{2}-\d{2}[ T])?(?P<tilde>~\s?)?"
                     r"(?P<h>\d{1,2}):(?P<m1>\d)(?P<m2>[\dxX])(?::(?P<s>\d{2}))?(?![\d])")
+_CLAIM = re.compile(r"\b(?:changed|edited|written|wrote|checked|verified|started|restarted|done|finished|merged|stored|enqueued|"
+                    r"deleted|removed)\b", re.IGNORECASE)
+_NO_CLAIM = re.compile(r"\b(?:not|never|no|nothing|un|to be|will be|must be|is|are|when|once|until|before|after|if|unless|gets?|being)\s+(?:yet\s+|been\s+|"
+                       r"it\s+is\s+|all\s+)?$", re.IGNORECASE)
+_PLAN = re.compile(r"\b(?:next|then|plan|todo|open)\s*:", re.IGNORECASE)
+_PROOF = re.compile(
+    r"@@ -\d|(?<!\w)[+]\d+\s*/?\s*[-−]\d+\b|\b[\w./-]+\.\w{1,5}:\d+|_v\d+-\d+|\bv\d+-\d+\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"
+    r"|\bpids?\s*[=:]?\s*\d+|\b(?:rc|exit|returncode)\s*[=:]?\s*-?\d+|\b\d+\s+(?:passed|failed|green|red|tests?|cases?|files?|rows?|lines?|hits?|errors?)\b"
+    r"|\b\d+\s+(?:of|/)\s*\d+\b|\b\d+/\d+\b|\brows?\s+\d+|\bB?\d+\s+rows?\b|[\w-]+\.(?:out|log|txt|patch|state|json|sum)\b", re.IGNORECASE)
 DAY_MIN = 24 * 60
 HALF_DAY_MIN = 12 * 60
 
@@ -97,7 +113,27 @@ def lint_text(lines: list, mtime: datetime = None, tolerance: float = 5.0) -> li
     return found
 
 
-def lint_files(paths: list, tolerance: float = 5.0) -> tuple:
+def _as_bullet(raw: str) -> str:
+    return "- " + raw if re.match(r"\d{4}-\d{2}-\d{2}[ T]\d{1,2}:\d", raw) else raw
+
+
+def claims_text(lines: list) -> list:
+    """[LANE-CLAIM-EVIDENCE-1] [(line no, "no-proof", "<stamp> <word>")]: a stamped line that claims an act and shows nothing of it."""
+    out = []
+    for n, raw in enumerate(map(_as_bullet, lines), 1):
+        got = read_stamp(raw)
+        if not got or _PROOF.search(raw[raw.find(got[0]) + len(got[0]):]):
+            continue
+        plan = _PLAN.search(raw)
+        body = raw[:plan.start()] if plan else raw
+        hit = next((m for m in _CLAIM.finditer(body) if not _NO_CLAIM.search(body[:m.start()])
+                    and not re.match(r"[^.;·]*\?", body[m.end():])), None)
+        if hit:
+            out.append((n, "no-proof", "%s says '%s'" % (got[0], hit.group(0))))
+    return out
+
+
+def lint_files(paths: list, tolerance: float = 5.0, claims: bool = False) -> tuple:
     """(findings [{file, line, kind, stamp}], unreadable [paths])."""
     out, bad = [], []
     for p in paths:
@@ -108,15 +144,16 @@ def lint_files(paths: list, tolerance: float = 5.0) -> tuple:
         except OSError:
             bad.append(p)
             continue
-        for n, kind, text in lint_text(lines, mtime, tolerance):
+        for n, kind, text in sorted(lint_text(lines, mtime, tolerance) + (claims_text(lines) if claims else [])):
             out.append({"file": p, "line": n, "kind": kind, "stamp": text})
     return out, bad
 
 
 def summary(found: list, files: int) -> str:
     c = {k: sum(1 for f in found if f["kind"] == k) for k in ("estimated", "out-of-order", "ahead")}
-    return ("lane_log lint: %d finding(s) in %d file(s) (estimated %d, out-of-order %d, ahead %d)"
-            % (len(found), files, c["estimated"], c["out-of-order"], c["ahead"]))
+    none = sum(1 for f in found if f["kind"] == "no-proof")
+    return ("lane_log lint: %d finding(s) in %d file(s) (estimated %d, out-of-order %d, ahead %d%s)"
+            % (len(found), files, c["estimated"], c["out-of-order"], c["ahead"], ", no-proof %d" % none if none else ""))
 
 
 def main(argv=None) -> int:
@@ -129,6 +166,7 @@ def main(argv=None) -> int:
     a2.add_argument("logs", nargs="+")
     a2.add_argument("--tolerance-min", type=float, default=5.0)
     a2.add_argument("--json", action="store_true")
+    a2.add_argument("--claims", action="store_true", help="also name a claim that carries no proof (LANE-CLAIM-EVIDENCE-1)")
     a = ap.parse_args(argv)
     if a.cmd == "add":
         print(add(a.log, " ".join(a.words)))
@@ -137,7 +175,7 @@ def main(argv=None) -> int:
         if a.tolerance_min < 0:
             print("usage: --tolerance-min must be >= 0", file=sys.stderr)
             return 2
-        found, bad = lint_files(a.logs, a.tolerance_min)
+        found, bad = lint_files(a.logs, a.tolerance_min, a.claims)
         if a.json:
             print(json.dumps({"findings": found, "unreadable": bad}, indent=1))
         else:
@@ -146,6 +184,10 @@ def main(argv=None) -> int:
             for p in bad:
                 print("unreadable: %s" % p)
             print(summary(found, len(a.logs) - len(bad)))
+            for p in [p for p in a.logs if a.claims and p not in bad]:
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    if not any(read_stamp(_as_bullet(raw)) for raw in f):
+                        print("%s: 0 stamped lines read" % p)
         if bad:
             return 2
         return 1 if found else 0
