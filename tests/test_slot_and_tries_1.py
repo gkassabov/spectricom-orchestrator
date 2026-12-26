@@ -535,6 +535,8 @@ def test_ps3_a_change_is_looked_at(g, what, monkeypatch):
     else:
         over = {"depends_on": ["00000a-b"]}
     env.h["preview"] = (0, CLEAN)
+    if what in ("queue", "board"):                             # others move these two: looked at when ten minutes are over (PREVIEW-TEN-MINUTES-1)
+        env.t += 600
     rc, out = go(tmp, env, "--preview", **over)
     assert rc == 0 and previews(env) == 2, out
 

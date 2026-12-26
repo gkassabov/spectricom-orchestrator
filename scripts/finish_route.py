@@ -189,6 +189,13 @@ that red are said once more, exit 1. Same: draft, patch, base patches, row files
 the newest board and registry, the checks' config and code, every file of ours the brief names, and the FINISH_* / PREFIRE_*
 switches. A red with a line about something
 missing or unread is not kept, nor one whose live main cannot be read. FINISH_PREVIEW_SPIN=off: it looks again, said.
+[PREVIEW-TEN-MINUTES-1] S7-CORE-100 Lane AU100 (Kanban 2702; George 2026-12-26 10:05 ET, question 21): 65 repeats of a red step 0
+in one night. Beside the rule above: for TEN_MINUTES after a red the check is not run again either when only the queue or the
+board has moved, which others move all the time; the last red is said once more, with the time from which it looks again. A red with a
+line about the queue or the board (_OF_THE_BOARD) is looked at again at once, as before. The same switch.
+[MERGED-SINCE-CUT-1] S7-CORE-100 Lane AU100 (Kanban 2703; the same go): before the mint, and in a dry run, the finisher lists what was
+merged since the patch was cut: each merge with its time and its first line. A list to be read: it holds nothing, picks nothing out
+and runs nothing. What it cannot read it says.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -331,6 +338,9 @@ _A_RED = re.compile(r"\b[1-9]\d* (?:failed|failures?|errors?)\b|^[ \t]*(?:FAIL(?
 # [PREVIEW-NO-SPIN-1]
 SPIN_VAR = "FINISH_PREVIEW_SPIN"
 SPIN_NAME = "preview.red.json"
+TEN_MINUTES = 600                            # [PREVIEW-TEN-MINUTES-1] seconds
+# in doubt a line is about them, and it is looked at again
+_OF_THE_BOARD = re.compile(r"\bA11\b|QUEUE|kanban|registry|\bboard\b|\bREADY\b|merged|BUGROWS|reserved", re.I)
 _MAY_CHANGE = re.compile(r"does not exist|not found|cannot be read|could not|unread|timed out|no answer|not available", re.I)
 
 
@@ -788,6 +798,7 @@ class Finisher:
         self.ran = self.work / "ran.txt"
         self.values: dict = {}
         self.main_sha = ""
+        self.still = ""                                        # [PREVIEW-TEN-MINUTES-1] brief and tree at step 0
         self.previewed = False                                 # [FINISH-GUARDS-FIRST-1] step 0 made the work copy
         self.born = time.time()                                # [NO-VERDICT-NO-ATTEMPT-1]
         self.drywhen_ran: list = []                            # [FINISH-REUSE-LINES-1] run_leg logs of this run
@@ -1010,8 +1021,9 @@ class Finisher:
             raise Blocked(step, "%s exit %d: %s — %s; run it again (log %s)" % (what, rc, why, NO_TRY, log))
 
     # -- [PREVIEW-NO-SPIN-1] ---------------------------------------------------------------------------------------
-    def looked_at(self) -> str:
-        """What a brief check looks at, as one sha256; '' when live main cannot be read (then nothing is kept)."""
+    def looked_at(self, moving: bool = True) -> str:
+        """What a brief check looks at, as one sha256; '' when live main cannot be read (then nothing is kept).
+        `moving=False`: without the queue and the board, which others move."""
         import hashlib
         try:
             repo, ref = self.target()
@@ -1048,7 +1060,8 @@ class Finisher:
                     out.append("%s gone" % p)
             return "\n".join(out).encode("utf-8", "replace")
         o = self.orch
-        put("queue", stamps((o / "queue").glob("*.md")))
+        if moving:
+            put("queue", stamps((o / "queue").glob("*.md")))
         put("checks", stamps([*o.glob("*.py"), *o.glob("*.json"), *(o / "config").glob("*"), *(o / "scripts").glob("*"),
                               *(o / "executor" / "hooks").glob("*.py")]))
         try:
@@ -1060,7 +1073,8 @@ class Finisher:
             board = [p for g in ("SCP_Kanban_v0-*.md", "SCA_Bug_Registry_v1-*.md") for p in self.kdir().glob(g)]
         except Exception:                      # noqa: BLE001 — no board: the check itself says so
             board = []
-        put("board", stamps(board))
+        if moving:
+            put("board", stamps(board))
         put("switches", " ".join("%s=%s" % kv for kv in sorted(os.environ.items()) if kv[0].startswith(("FINISH_", "PREFIRE_"))).encode())
         return h.hexdigest()
 
@@ -1071,16 +1085,36 @@ class Finisher:
             same, at, words, lines = last["key"] == key, last["at"], last["words"], list(last["lines"])
         except (OSError, ValueError, KeyError, TypeError):
             return
-        if not key or not same:
+        if not key:
+            return
+        left = 0 if same else self.ten_minutes_left(last, [words, *lines])        # [PREVIEW-TEN-MINUTES-1]
+        if not same and left <= 0:
             return
         if os.environ.get(SPIN_VAR, "").strip().lower() == "off":
             self.say("· step 0 preview: %s=off — the same brief on the same tree is looked at again, said" % SPIN_VAR)
             return
         for line in lines:
             self.say("    • %s" % line)
+        if not same:
+            raise Red("0 preview", "not looked at again: this brief on this tree was red at %s, not ten minutes ago, and only the "
+                      "queue or the board has moved since (PREVIEW-TEN-MINUTES-1); it looks again from %s. %sIts reason: %s · To "
+                      "have it looked at now: FINISH_PREVIEW_SPIN=off"
+                      % (at, time.strftime("%H:%M:%S", time.localtime(self.env.now() + left)),
+                         "Fix every line above, then run it. " if lines else "", words))
         raise Red("0 preview", "not looked at again: this brief on this tree was red at %s and nothing of it has changed "
                   "(PREVIEW-NO-SPIN-1). %sIts reason: %s · To have it looked at again as it is: FINISH_PREVIEW_SPIN=off"
                   % (at, "Fix every line above, then run it. " if lines else "", words))
+
+    def ten_minutes_left(self, last: dict, said: list) -> float:
+        """[PREVIEW-TEN-MINUTES-1] seconds in which the last red still answers for a brief and a tree that have not changed; 0 when
+        they have, when the ten minutes are over, or when a line of that red is about the queue or the board."""
+        try:
+            left = TEN_MINUTES - (self.env.now() - float(last["t"]))
+        except (KeyError, TypeError, ValueError):
+            return 0
+        if not 0 < left <= TEN_MINUTES or any(_OF_THE_BOARD.search(re.sub(r"\((?:full (?:report|list)|FINISH-)[^)]*\)", "", str(x))) for x in said):
+            return 0
+        return left if last.get("still") and last["still"] == self.still else 0
 
     def preview_red(self, key: str, reds: list, lines: list) -> None:
         """One red for all kinds found, the first kind's words first; kept for spin_check unless a line may change by itself."""
@@ -1090,7 +1124,8 @@ class Finisher:
         lines = lines + [str(r).split(": ", 1)[1] for r in reds if getattr(r, "own_line", False)]
         try:
             if key and not any(_MAY_CHANGE.search(x) for x in [words, *lines]):
-                (self.work / SPIN_NAME).write_text(json.dumps({"key": key, "at": datetime.now().isoformat(timespec="seconds"),
+                (self.work / SPIN_NAME).write_text(json.dumps({"key": key, "still": self.still, "t": self.env.now(),
+                                                               "at": datetime.now().isoformat(timespec="seconds"),
                                                                "words": words, "lines": lines}, ensure_ascii=False), encoding="utf-8")
         except OSError as e:
             self.say("· step 0 preview: this red is not kept (%s)" % e)
@@ -1339,7 +1374,7 @@ class Finisher:
             self.say("· step 0 preview: skipped (%s=off), said" % PREVIEW_VAR)
             return
         self.prepare()
-        key = self.looked_at()                                        # [PREVIEW-NO-SPIN-1]
+        key, self.still = self.looked_at(), self.looked_at(moving=False)    # [PREVIEW-NO-SPIN-1], [PREVIEW-TEN-MINUTES-1]
         self.spin_check(key)
         reds: list = []
         self.stacked_check("0 preview")
@@ -1392,6 +1427,32 @@ class Finisher:
             self.preview_red(key, reds, text + author + late)
         self.say("· step 0 preview: ok — no problem in the brief's own words; %d line(s) for the legs" % len(legs))
         self.previewed = True
+
+    def merged_since(self) -> None:
+        """[MERGED-SINCE-CUT-1] what was merged since the patch was cut, one line each, to be read. It never holds anything."""
+        def git(where, *a) -> str:
+            r = subprocess.run(["git", "-C", str(where), *a], capture_output=True, text=True, errors="replace", timeout=60)
+            if r.returncode != 0:
+                raise ValueError((r.stderr.strip().splitlines() or ["git exit %d" % r.returncode])[-1])
+            return r.stdout.strip()
+        try:
+            repo, ref = self.target()
+            base = str(self.s.get("base") or "").strip()
+            if not base:
+                cwd = (self.s.get("pin_leg") or {}).get("cwd")
+                m = _ARCHIVE_SUBJECT.match(git(cwd, "log", "-1", "--format=%s")) if cwd else None
+                if not m:
+                    raise ValueError("the spec names no `base`, and pin_leg's tree does not say its own")
+                base = m.group(1)
+            out = git(repo, "log", "--first-parent", "--date=format:%Y-%m-%d %H:%M", "--format=%h %cd  %s", "%s..%s" % (base, ref))
+        except (Red, OSError, subprocess.SubprocessError, ImportError, ValueError) as e:
+            self.say("· merged since the patch was cut: NOT READ (%s) — look yourself (MERGED-SINCE-CUT-1)" % str(e)[:200])
+            return
+        lines = [l for l in out.splitlines() if l.strip()]
+        self.say("· merged since the patch was cut at %s: %s (MERGED-SINCE-CUT-1)"
+                 % (base[:8], "%d, read them" % len(lines) if lines else "nothing"))
+        for l in lines:
+            self.say("    · %s" % l[:240])
 
     def overlap_check(self) -> None:                     # [FINISH-OVERLAP-FIRST-1] L-926
         """A lane with more test minutes behind it that changes one of this patch's files goes first: BLOCKED, nothing
@@ -2064,6 +2125,7 @@ class Finisher:
                 self.step_pin()
                 self.step_draft()
                 files = self.row_files()
+                self.merged_since()                                 # [MERGED-SINCE-CUT-1]
                 self.say("DRY: would mint %d row(s) (%s), wait >= %d s after the newest Kanban bump, write %s, run "
                          "prefire --enqueue and enqueue — nothing minted, written or enqueued"
                          % (len(files), ", ".join(str(f) for f in files), self.s["min_gap_s"],
@@ -2071,6 +2133,7 @@ class Finisher:
                 self.stage("dry PASS")
                 return 0
             self.quiet_mint_ready()
+            self.merged_since()                                     # [MERGED-SINCE-CUT-1]
             if not self.given_rows:
                 self.stop_check("5 mint")
             nums = self.step_mint()

@@ -17,6 +17,7 @@ canon: grep them at the point of use for a rule number, a D-id or an L-id; do no
 5. **Legs only through `leg.sh`** (`scripts/heavy_leg.py` under heavy.lock, STOP marker, nightly window; `heavy_leg.py line` says who holds the slot and who is next). Lean E1: py_compile or
    tsc, the change's own tests (RED on main, GREEN patched). No older test before the queue, on any route (George 2026-12-25
    09:57 ET, D-S7CORE98-09) but a run prefire demands (agent-write-gate-1); the finisher names every other for the gate, which runs it once.
+   A light probe goes through `python3 scripts/light_probe.py <copy> <test files> -- <command>`: it refuses an older file.
 6. **Finish only via `finish_route.py`** (`scripts/finish_route.py`, run by `finish.sh`): `finish.sh dry` (legs, autofill, PIN refresh, `prefire --draft`; nothing
    minted), then one `finish.sh full` (mint, wait, enqueue). Never mint Kanban rows or enqueue by hand.
 7. **Two failed attempts → stop.** `finish.sh full` refuses a third; report the evidence instead of retrying.
