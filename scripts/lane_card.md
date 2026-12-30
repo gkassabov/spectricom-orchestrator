@@ -7,7 +7,7 @@ canon: grep them at the point of use for a rule number, a D-id or an L-id; do no
 2. **Path-scoped greps only.** Name the folder or the files; never a repo-wide, `~/_eos`-wide or home-wide grep
    (D-S7CORE76-19). Under a live route read git only with log / show / ls-files / rev-parse / cat-file, and read code
    from your own dry copy (`setup.sh` cut it at main); never checkout / stash / reset / fetch / merge in a live
-   checkout. Never print `.env` or a credential file.
+   checkout. Never print `.env` or a credential file. A script a permission check refused: `scripts/lane_proc.py refuse <script>`.
 3. **Measure first.** Grep main for what already does part of the job and build on it. Every premise gets a `file:line`;
    a cause is a hypothesis until a count or a replay shows it (card #7). Paste what you measured into the DRY RUN.
 4. **BUNDLE RULE.** One route = 3–6 briefs of one feature area, one repo; 1–2 only for a P1 / SAFETY blocker or a

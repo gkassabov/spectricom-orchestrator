@@ -76,7 +76,8 @@ Exit: the command's own exit; 2 usage; 3 refused (empty list / whole suite not a
       7 refused (GATE-PHASE-MACHINE-CLEAR-1: the daemon is in a gate phase — policy refuse, or still after the wait);
       8 refused (HEAVY-LEG-NO-WIDE-GREP-1, rule -19: a recursive grep / rg over a repo root, ~/_eos, $HOME or `/`;
         LANE-WIDE-FIND-GUARD-1: a find from ~/_eos, $HOME or `/`);
-      9 refused (NO-PATTERN-KILL-HOOK-1, rule #27: a pattern kill — pkill / killall, or pgrep|pidof + kill — judged by
+      9 refused (NO-PATTERN-KILL-HOOK-1, rule #27: a pattern kill — pkill / killall, fuser -k, or pgrep|pidof|ps-and-grep + kill, in
+        the command or in a shell script it starts, NO-KILL-BY-NAME-1 — judged by
         executor/hooks/long_wait.py's PATTERN-KILL-DENY-1; long_wait unloadable ⇒ refused; LANE_PATTERN_KILL=off lifts).
 Reads queue-state.json, the route's orch log, config/repos.yaml and /proc/meminfo; never runs queue_daemon.py;
 standard library only, plus PyYAML for the config (absent ⇒ the 2-worker fallback).
@@ -540,7 +541,225 @@ def load_long_wait(path=None):
     return mod
 
 
+# [NO-KILL-BY-NAME-1] S7-CORE-102 (Kanban 2853; DR-2026-12-26-5; George 2026-12-30 10:47 ET "all recs", D-S7CORE101-10). What that
+# judge let through, now refused at the lanes' gate as well (this runner and lane_proc.py spawn; the executor's own hook is as it was):
+#  · `fuser -k`: whoever holds a port or a file dies, whatever it is;
+#  · a kill fed by a search for a name: `ps … | grep x | xargs kill`, `kill $(ps … | awk '/x/ …')`, a variable or a loop that takes
+#    its pids from such a search. `ps -p <pid> | grep …` looks at one known process and is no search; `kill <pid>` stays allowed;
+#  · the same words behind setsid, nohup, nice and their like;
+#  · all of it in the shell scripts the command starts (bash F, . F, F itself), and in those these start, SCRIPT_DEPTH deep. Here only a
+#    kill that is fed by the search counts: every lane's legrun.sh, which leg.sh starts, looks with pgrep whether the full test runs and
+#    ends its own watcher by its pid (measured 2026-12-30: 76 of 903 scripts), and that is what the rule asks for. The older judge
+#    follows scripts named by a plain path only and refuses pgrep beside any kill in them; that stands as it is. New is a path that holds
+#    a variable, as every lane writes it (bash $W/legrun.sh).
+# The script that holds the kill is then renamed `<name>.refused` on the spot when it lies under ~/_eos, so it cannot run later; for a
+# script some other permission check refused, `lane_proc.py refuse <script>` does the same. The same switch: LANE_PATTERN_KILL=off.
+NAME_KILL_WRAPPERS = ("setsid", "nohup", "nice", "ionice", "stdbuf", "exec", "command", "time", "env", "sudo", "timeout")
+NAME_SEARCHERS = ("grep", "egrep", "fgrep", "rg", "awk", "gawk", "mawk", "sed")
+SHELLS = ("bash", "sh", "dash", "zsh", "ksh")
+PS_ONE = ("-p", "--pid", "-q", "--ppid", "-g", "-s", "--sid")            # ps that is told whom to show searches no name
+SCRIPT_DEPTH, SCRIPT_MAX = 3, 1_000_000
+REFUSED_SUFFIX = ".refused"
+_FED_VAR = re.compile(r"(?:^|[\s;(])(?:(\w+)=[\"']?(?:\$\(|`)|for\s+(\w+)\s+in\s+(?:\$\(|`))([^\n]*)|([^\n]*)\|\s*while\s+(?:IFS=\S*\s+)?read\s+(?:-r\s+)?(\w+)")
+_ASSIGNED = re.compile(r"(?:^|;|&&)[ \t]*(?:export[ \t]+)?(\w+)=([\"']?)([^\s\"'`();|&]*)\2(?=[ \t]*(?:$|;|&&|#))", re.MULTILINE)
+
+
+def _unwrapped(words: list) -> list:
+    """The command behind setsid, nohup, timeout and their like."""
+    w = list(words)
+    while w and os.path.basename(w[0]) in NAME_KILL_WRAPPERS:
+        head, w = os.path.basename(w[0]), w[1:]
+        while w and (w[0].startswith("-") or re.match(r"\w+=", w[0]) or (head in ("nice", "ionice") and w[0].isdigit())):
+            w = w[1:]
+        if head == "timeout" and w:
+            w = w[1:]
+    return w
+
+
+def _name_search(cmds: list) -> bool:
+    if any(os.path.basename(w[0]) in ("pgrep", "pidof") for w in cmds):
+        return True
+    ps = [w for w in cmds if os.path.basename(w[0]) == "ps" and not any(a.startswith(PS_ONE) for a in w[1:])]
+    return bool(ps) and any(os.path.basename(w[0]) in NAME_SEARCHERS for w in cmds)
+
+
+def _kill_operands(w: list):
+    """What a kill is aimed at; None for `kill -l`."""
+    if "-l" in w or "-L" in w:
+        return None
+    out, skip = [], False
+    for a in w[1:]:
+        if skip or a.startswith("-"):
+            skip = a in ("-s", "-n")
+            continue
+        out.append(a)
+    return out
+
+
+def _bodies(lw, nf, text: str, depth: int = 0) -> list:
+    """`text`, and the body of every `bash -c '…'` in it."""
+    out = [text]
+    try:
+        cmds = lw._command_words(nf, nf.split_commands(text), 0)
+    except nf.Unreadable:
+        return out                                                 # read roughly: a body cannot be told from its words
+    for w in filter(None, map(_unwrapped, cmds)) if depth < SCRIPT_DEPTH else []:
+        at = next((i for i, a in enumerate(w[1:], 1) if re.fullmatch(r"-[a-z]*c[a-z]*", a)), None) if os.path.basename(w[0]) in SHELLS else None
+        if at is not None and len(w) > at + 1:
+            out += _bodies(lw, nf, w[at + 1], depth + 1)
+    return out
+
+
+def _name_kill(lw, nf, text: str) -> str:
+    """The words of the first kill by name in `text` that long_wait's judge does not know, else ''."""
+    return next((k for k in (_name_kill_in(lw, nf, t) for t in _bodies(lw, nf, text)) if k), "")
+
+
+def _name_kill_in(lw, nf, text: str) -> str:
+    def words(t):
+        try:
+            got = lw._command_words(nf, nf.split_commands(t), 0)
+        except nf.Unreadable:
+            got = lw._fallback_words(nf, t)
+        return [u for u in map(_unwrapped, got) if u]
+    every = words(text)
+    for w in every:
+        name = os.path.basename(w[0])
+        if name in lw.PATTERN_KILLERS or (name == "fuser" and any(
+                a == "--kill" or re.fullmatch(r"-[a-zA-Z]*k[a-zA-Z]*", a) for a in w[1:])):
+            return lw._short(w)
+    if not any(os.path.basename(w[0]) == "kill" for w in every):
+        return ""
+    fed = set()
+    for m in _FED_VAR.finditer(text):
+        if _name_search(words((m.group(3) or m.group(4) or "").rstrip(")`\"' ;"))):
+            fed.add(m.group(1) or m.group(2) or m.group(5))
+    for line in re.sub(r"(\\|\|)[ \t]*\n", r"\1 ", text).replace("\\ ", " ").split("\n") + [text if "\n" not in text else ""]:
+        if "kill" not in line:
+            continue
+        cmds = words(line)
+        search = _name_search(cmds)
+        for w in cmds:
+            aim = _kill_operands(w) if os.path.basename(w[0]) == "kill" else None
+            if aim is None:
+                continue
+            if (search and (not aim or any("$(" in a or "`" in a for a in aim))) or any(
+                    re.search(r"\$\{?%s\b" % re.escape(v), a) for v in fed for a in aim):
+                return lw._short(["a search for a name", "…"] + w)
+    return ""
+
+
+def _scripts_started(lw, nf, text: str, cwd: Path) -> list:
+    """The shell scripts `text` starts that can be found: `bash F`, `. F`, `source F`, F itself."""
+    known = {"HOME": os.environ.get("HOME") or str(Path.home())}
+    for m in _ASSIGNED.finditer(text):
+        known.setdefault(m.group(1), m.group(3))
+    try:
+        cmds = lw._command_words(nf, nf.split_commands(text), 0)
+    except nf.Unreadable:
+        cmds = lw._fallback_words(nf, text)
+    out = []
+    for w in filter(None, map(_unwrapped, cmds)):
+        name, aim = os.path.basename(w[0]), None
+        if name in SHELLS:
+            opts = [a for a in w[1:] if a.startswith("-")]
+            if not any(re.fullmatch(r"-[a-z]*[cn][a-z]*", a) for a in opts):         # a -c body is read as text; -n runs nothing
+                aim = next((a for a in w[1:] if not a.startswith("-")), None)
+        elif name in (".", "source"):
+            aim = w[1] if len(w) > 1 else None
+        elif "/" in w[0]:
+            aim = w[0]
+        if not aim:
+            continue
+        for _ in range(4):
+            aim = re.sub(r"\$\{?(\w+)\}?", lambda m: known.get(m.group(1), m.group(0)), aim)
+        p = Path(cwd) / os.path.expanduser(aim)
+        try:
+            if "$" in aim or not p.is_file() or p.stat().st_size > SCRIPT_MAX:
+                continue
+            if name not in SHELLS + (".", "source"):
+                with open(p, "rb") as f:
+                    head = f.readline(200)
+                if not re.match(rb"#!.*\b(?:ba|da|z|k)?sh\b", head):
+                    continue
+        except OSError:
+            continue
+        out.append(p)
+    return out
+
+
+def _script_kill(lw, nf, text: str, cwd: Path, depth: int = 0, seen=None) -> tuple:
+    """(line, script) of the first kill by name in a script `text` starts, else ("", None)."""
+    seen = set() if seen is None else seen
+    for p in [p for t in _bodies(lw, nf, text) for p in _scripts_started(lw, nf, t, cwd)] if depth < SCRIPT_DEPTH else []:
+        if p.resolve() in seen:
+            continue
+        seen.add(p.resolve())
+        body = p.read_text(encoding="utf-8", errors="replace")
+        more = _name_kill(lw, nf, body) if "kill" in body or "fuser" in body else ""
+        if more:
+            at = next((n for n, l in enumerate(body.splitlines(), 1) if ("kill" in l or "fuser" in l) and not l.lstrip().startswith("#")
+                       and _name_kill(lw, nf, l.strip())), None)
+            return "%s [in %s%s]" % (lw.MSG_KILL % more, p, ":%d" % at if at else ""), p
+        deeper = _script_kill(lw, nf, body, cwd, depth + 1, seen)
+        if deeper[0]:
+            return deeper
+    return "", None
+
+
+def refuse_script(path, why: str = "") -> str:
+    """[NO-KILL-BY-NAME-1] a refused script is renamed `<name>.refused`, so that it cannot run later; what was done, in words.
+    Only a file of the lanes (under ~/_eos): anything else is left as it is, said."""
+    p = Path(path)
+    try:
+        home = Path(os.environ.get("HOME") or Path.home()).resolve() / "_eos"
+        if p.is_symlink() or not p.is_file():
+            return "%s is no file of its own: not renamed" % p
+        if home not in p.resolve().parents:
+            return "%s does not lie under ~/_eos: not renamed, it is not a lane's" % p
+        if p.name.endswith(REFUSED_SUFFIX):
+            return "%s is set aside already" % p
+        to, n = p.with_name(p.name + REFUSED_SUFFIX), 1
+        while to.exists():
+            n += 1
+            to = p.with_name("%s%s-%d" % (p.name, REFUSED_SUFFIX, n))
+        os.rename(p, to)
+        os.chmod(to, to.stat().st_mode & ~0o111)
+        return "%s is now %s%s" % (p, to.name, " (%s)" % why[:200] if why else "")
+    except OSError as e:
+        return "%s could not be renamed (%s): do not run it" % (p, e.strerror)
+
+
+def kill_judged(cmd: list[str], cwd=None) -> tuple:
+    """(pattern_kill_refusal's line or '', the script that holds the kill or None)."""
+    if "".join(os.environ.get(PATTERN_KILL_OFF_VAR, "").split()).lower() == "off":
+        return "", None
+    why, script = _pattern_kill_refusal(cmd, cwd), None
+    try:
+        lw = load_long_wait(LONG_WAIT)
+        nf = lw._parser()
+        lw._KILL_ON[0], lw._GREP["on"], lw.sleep_seconds = True, False, lambda args: 0.0
+        text, here = shlex.join(cmd), Path(cwd or Path.cwd())
+        more = _name_kill(lw, nf, text)
+        line = lw.MSG_KILL % more if more else ""
+        if not line:
+            line, script = _script_kill(lw, nf, text, here)
+    except Exception as e:
+        return why or ("REFUSED — PATTERN KILL: the kill-by-name judge failed (%s) — the leg cannot be judged, so it is refused (fails closed; "
+                "%s=off is the way out) (%s); nothing run" % (type(e).__name__, PATTERN_KILL_OFF_VAR, PATTERN_KILL_RULE)), None
+    if why or not line:                                 # the older judge's words stand; it names no script
+        return why, script
+    return ("REFUSED — PATTERN KILL: %s (%s); stop a process by the pid / pgid you recorded (lane_proc.py reap); "
+            "nothing run" % (line, PATTERN_KILL_RULE)), script
+
+
 def pattern_kill_refusal(cmd: list[str], cwd=None) -> str:
+    """The refusal line when CMD, or a script it starts, ends a process by its name, else '' (_pattern_kill_refusal, then
+    [NO-KILL-BY-NAME-1])."""
+    return kill_judged(cmd, cwd)[0]
+
+
+def _pattern_kill_refusal(cmd: list[str], cwd=None) -> str:
     """The refusal line when CMD is a pattern kill (long_wait's walk: _parser → split_commands → _command_words →
     pattern_kill, _fallback_words when Unreadable; `bash -c '…'` bodies, eval and scripts fed to a shell through its
     judge_text, as the hook judges them), else ''."""
@@ -1172,6 +1391,9 @@ def cmd_run(a) -> int:
     why = pattern_kill_refusal(cmd, Path.cwd())
     if why:                                             # [NO-PATTERN-KILL-HOOK-1] (1503) rule #27
         say(st_path, st, why)
+        script = kill_judged(cmd, Path.cwd())[1]
+        if script is not None:                          # [NO-KILL-BY-NAME-1] (2853) it cannot run later either
+            say(st_path, st, refuse_script(script, "a kill by name"))
         return EXIT_PATTERN_KILL
     if a.gate_call:
         st["gate_call"] = a.gate_call

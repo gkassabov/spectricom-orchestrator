@@ -8905,14 +8905,25 @@ def _full_gate_dry_run(ref: str, sha: str, ck: Optional[str], refusal: Optional[
     return rc
 
 
+def _full_gate_due(due: Optional[str], started: datetime) -> dict:
+    """[NIGHTLY-MISSED-SAID-1] {due_at, began_late_min} of a scheduled run; {} without a time that can be read."""
+    try:
+        at = datetime.fromisoformat(str(due)) if due else None
+        return {"due_at": at.isoformat(), "began_late_min": max(0, int((started - at).total_seconds() // 60))} if at else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def full_gate(ref: str = "", dry_run: bool = False, log_path: Optional[str] = None,
-              trigger: str = "on-demand", requested_by: Optional[str] = None) -> int:
+              trigger: str = "on-demand", requested_by: Optional[str] = None, due: Optional[str] = None) -> int:
     """[ORCH-GATE-COST-1] D4: the `full-gate` subcommand for the active repo. Exit 0 only when nothing is new
     (PASS); 1 for NEW FAILURES or BLOCKED; 2 when refused — a fire lock for the repo held, the daemon reporting a
     route live, or a ref that is not a commit — with nothing run. Writes `log_path` (else
     logs/<log_subdir>/full-gate-<ts>.log) and state/full-gate-<repo>.json.
     [ORCH-FULLGATE-CACHE-1] 1c: `requested_by` — who asked for an on-demand run (main() refuses one without it);
-    recorded in the state file."""
+    recorded in the state file.
+    [NIGHTLY-MISSED-SAID-1] `due`: when a scheduled run was due (the daemon says it); the state file then holds `due_at`
+    and `began_late_min`."""
     repo, ref = ACTIVE_REPO_NAME, ref or MERGE_TARGET
     sha = _git_read(f"git rev-parse --verify -q {shlex.quote(ref + '^{commit}')}", PROJECT_ROOT)
     if not sha:
@@ -8981,7 +8992,7 @@ def full_gate(ref: str = "", dry_run: bool = False, log_path: Optional[str] = No
                    else "BLOCKED" if any(l.get("outcome") == "BLOCKED" for l in legs) else "PASS")
         finished = datetime.now()
         state = {"repo": repo, "ref": ref, "sha": sha, "content_key": ck, "trigger": trigger,
-                 **({"requested_by": requested_by} if requested_by else {}),
+                 **({"requested_by": requested_by} if requested_by else {}), **_full_gate_due(due, started),
                  "started_at": started.isoformat(), "finished_at": finished.isoformat(),
                  "duration_s": round((finished - started).total_seconds(), 1), "outcome": outcome,
                  "exit_code": 0 if outcome == "PASS" else 1, "log": log_path, "sit": sit, "unit": unit,
@@ -10760,6 +10771,7 @@ def main():
     fgp.add_argument("--dry-run", action="store_true", help="enumerate and print the plan; run nothing, take no lock")
     fgp.add_argument("--log-file", default=None, help=argparse.SUPPRESS)   # the queue daemon's: it holds the stdout
     fgp.add_argument("--trigger", default="on-demand", choices=("on-demand", "nightly"), help=argparse.SUPPRESS)
+    fgp.add_argument("--due", default="", help=argparse.SUPPRESS)          # [NIGHTLY-MISSED-SAID-1] the queue daemon's
     # [ORCH-FULLGATE-CACHE-1] 1c (D-S7CORE33-36): an on-demand full gate is George's — who asked is required
     fgp.add_argument("--requested-by", default="", help="who asked for this on-demand run (required unless "
                                                           "--trigger nightly or --dry-run); recorded in the state file")
@@ -10893,7 +10905,8 @@ def main():
                   f"nothing run", file=sys.stderr)
             sys.exit(2)
         sys.exit(full_gate(a.ref, a.dry_run, a.log_file, a.trigger,
-                           **({"requested_by": who} if who and a.trigger == "on-demand" else {})))
+                           **({"requested_by": who} if who and a.trigger == "on-demand" else {}),
+                           **({"due": a.due} if a.due and a.trigger == "nightly" else {})))
 
     elif a.cmd == "preflight":
         top = _git_read("git rev-parse --show-toplevel", Path.cwd())

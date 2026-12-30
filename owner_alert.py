@@ -68,6 +68,8 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "lane-gap": "Spectricom: the lane slot is empty with authorable work on the Kanban (Gemma's step)",
          "outage": "Spectricom: the queue was down",
          "route-died": "Spectricom: a route died with its process",
+         "build-red": "Spectricom: a build ended red (Gemma's step)",
+         "queue-empty": "Spectricom: the queue is empty after a red build and a cleared brief waits (Gemma's step)",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
@@ -86,8 +88,9 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
 # read it. outage, nightly-missed and route-died are shown on the desktop; OUTAGE_PUSH=off makes nightly-missed record
 # only again (the other two are then not pushed at all).
 OUTAGE_VAR = "OUTAGE_PUSH"
+# [QUEUE-EMPTY-AFTER-RED-1] S7-CORE-102: build-red / queue-empty are the main session's to act on, record only.
 RECORD_ONLY_KINDS = frozenset({"lane-silent", "lane-gap", "gemma-step", "gate-new-kind", "clock-step", "safety-parked",
-                               "queue-dry", "finish-red", "build-timeout"})
+                               "queue-dry", "finish-red", "build-timeout", "build-red", "queue-empty"})
 WAIT_TIMEOUT_MIN, WAIT_POLL_S = 90.0, 30.0
 RECORD_ONLY_TOAST = "record only (a Gemma step: no desktop toast)"
 EXIT_OK, EXIT_PENDING, EXIT_USAGE = 0, 1, 2

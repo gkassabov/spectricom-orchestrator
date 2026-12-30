@@ -26,6 +26,10 @@ lane's processes are never stopped by the group they happen to be in — only by
   lane_proc.py kills <file | folder> …
       [PATTERN-KILL-REFUSE-1] (Kanban 2649) reads shell scripts (a folder: its *.sh) before one is started and names each pattern kill
       with its line, by the judge `spawn` asks. It runs, stops and changes nothing. Exit 0 none · 1 at least one · 2 unreadable.
+  lane_proc.py refuse <script> …
+      [NO-KILL-BY-NAME-1] (Kanban 2853) a script that a permission check refused is renamed `<name>.refused` on the spot, so it cannot
+      run later. `spawn` and the slot runner do it by themselves for a script in which they found a kill by name. Only files under
+      ~/_eos. Exit 0 every one renamed · 1 one was not.
 
 Never a name or pattern kill: a process is chosen by its /proc identity after its argv is judged. LANE_REAPER=off (any
 case) ⇒ reap / reap-all / wide say off and signal nothing. Exits: 0 done · 2 usage · 8 wide grep · 9 pattern kill.
@@ -182,6 +186,9 @@ def cmd_spawn(a) -> int:
     why = heavy_leg.pattern_kill_refusal(cmd, Path.cwd())
     if why:
         say(why)
+        script = heavy_leg.kill_judged(cmd, Path.cwd())[1]
+        if script is not None:                                  # [NO-KILL-BY-NAME-1]
+            say(heavy_leg.refuse_script(script, "a kill by name"))
         return heavy_leg.EXIT_PATTERN_KILL
     why = heavy_leg.wide_grep_refusal(cmd, Path.cwd(), Path(os.environ.get("HOME") or Path.home()))
     if why:
@@ -433,7 +440,7 @@ def script_hits(path: Path) -> list:
     """[(line number or 0, refusal)] of one shell script: line by line, then as a whole when no single line shows it."""
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     judge = lambda t: heavy_leg.pattern_kill_refusal(["bash", "-c", t], cwd=Path(path).parent)   # noqa: E731
-    lines = [(n, l) for n, l in enumerate(text.splitlines(), 1) if "kill" in l and not l.lstrip().startswith("#")]
+    lines = [(n, l) for n, l in enumerate(text.splitlines(), 1) if ("kill" in l or "fuser" in l) and not l.lstrip().startswith("#")]
     hits = [(n, w) for n, l in lines for w in [judge(l.strip())] if w and "🛡" in w]
     if not hits and lines:
         whole = judge(text)
@@ -455,6 +462,15 @@ def cmd_kills(a) -> int:
             say("%s cannot be read (%s)" % (f, e.strerror))
     say("%d pattern kill(s) in %d script(s)" % (found, len(files)))
     return 2 if bad else 1 if found else 0
+
+
+def cmd_refuse(a) -> int:
+    left = 0
+    for p in a.paths:
+        said = heavy_leg.refuse_script(p, "refused by a permission check")
+        left += " is now " not in said
+        say(said)
+    return 1 if left else 0
 
 
 def _grace(v: str) -> float:
@@ -485,8 +501,11 @@ def main(argv=None) -> int:
     w.add_argument("--pid", type=int, nargs="+", action="extend", default=[])
     k = sp.add_parser("kills")
     k.add_argument("paths", nargs="+")
+    x = sp.add_parser("refuse")
+    x.add_argument("paths", nargs="+")
     a = ap.parse_args(argv)                          # a usage error exits 2 (argparse)
-    return {"spawn": cmd_spawn, "reap": cmd_reap, "reap-all": cmd_reap_all, "wide": cmd_wide, "kills": cmd_kills}[a.verb](a)
+    return {"spawn": cmd_spawn, "reap": cmd_reap, "reap-all": cmd_reap_all, "wide": cmd_wide, "kills": cmd_kills,
+            "refuse": cmd_refuse}[a.verb](a)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,7 @@ Can also run standalone for testing:
   `status` line 1 names each repo's last full-gate result.
 """
 
-import contextlib, os, re, sys, json, time, shlex, shutil, signal, threading, subprocess
+import contextlib, hashlib, os, re, sys, json, time, shlex, shutil, signal, threading, subprocess
 from pathlib import Path
 from datetime import datetime, time as dtime, timedelta, timezone
 from typing import Callable, Optional
@@ -333,6 +333,15 @@ def owner_push(kind: str, text: str, key: Optional[str] = None, toast: Optional[
         return owner_alert.push(kind, text, key=key, orch_dir=ORCH_DIR, **({"toast": toast} if toast else {}))
     except Exception as e:
         return f"owner alert failed ({e})"
+
+
+def owner_alerts_pending() -> list:
+    """[QUEUE-EMPTY-AFTER-RED-1] the owner alerts not yet acknowledged ([] when they cannot be read)."""
+    try:
+        import owner_alert
+        return owner_alert.pending(ORCH_DIR)
+    except Exception:
+        return []
 
 
 def owner_stop_alert_text(n: dict, why: str) -> str:
@@ -944,6 +953,9 @@ def beat(daemon, now: Optional[datetime] = None) -> None:
         "at": (now or datetime.now()).isoformat(timespec="seconds"), "pid": os.getpid(), "boot_id": boot_id(),
         "daemon_status": daemon.status, "paused_reason": daemon.paused_reason,
         "batch": (daemon.current_batch or {}).get("file")})
+    note = getattr(daemon, "_note_awake", None)              # [NIGHTLY-MISSED-SAID-1]
+    if note is not None:
+        note(now or datetime.now())
 
 
 def start_heartbeat(daemon, every_s: Optional[float] = None, stop: Optional[threading.Event] = None
@@ -1264,6 +1276,76 @@ def queue_dry_alert_text(since: str, now: datetime, census: dict) -> str:
     return (f"Queue dry since {str(since)[11:16]} ({mins} min) with {census.get('authorable')} authorable on the "
             f"Kanban; next {census.get('next') or '?'} — author and enqueue now (rule #11; "
             f"`python3 scripts/kanban_census.py`)")
+
+
+# [QUEUE-EMPTY-AFTER-RED-1] S7-CORE-102 (Kanban 2850; DR-2026-12-27-5; George 2026-12-30 10:47 ET "all recs", D-S7CORE101-10).
+# A build that ended red was said only on the daemon's own output: the queue then lay empty while the next cleared brief sat in
+# a lane. Now a red is one line in state/main-session-alerts.log at once, and one record-only owner alert (build-red) unless
+# another alert tells of the same red already (safety-parked, a build out of time, a stop only George lifts). While the queue
+# then stays empty and a lane holds a cleared brief or a mend, "QUEUE EMPTY n min after <route> red" is written there every
+# EMPTY_AFTER_RED_MIN minutes until something is queued or built; its owner alert (queue-empty) is one at a time: a new
+# one only after the last was acknowledged. Read only: nothing is queued, resumed or fired. ORCH_EMPTY_AFTER_RED=off: none of it.
+EMPTY_AFTER_RED_VAR = "ORCH_EMPTY_AFTER_RED"
+EMPTY_AFTER_RED_MIN = 10
+MAIN_ALERTS_NAME = "main-session-alerts.log"
+MAIN_ALERTS_KEEP = 500                               # lines
+BUILD_RED_KIND, QUEUE_EMPTY_KIND = "build-red", "queue-empty"
+CLEARED_MAX_AGE_D = 7
+
+
+def empty_after_red_on() -> bool:
+    return os.environ.get(EMPTY_AFTER_RED_VAR, "").strip().lower() != "off"
+
+
+def tell_main_session(text: str, now: Optional[datetime] = None) -> None:
+    """One line at the end of state/main-session-alerts.log, the newest MAIN_ALERTS_KEEP kept. Never raises."""
+    line = f"{(now or datetime.now()).isoformat(timespec='seconds')} {' '.join(str(text).split())}"
+    print(f"[QUEUE] 📣 {line}")
+    f = ORCH_DIR / "state" / MAIN_ALERTS_NAME
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        with open(f, "a", encoding="utf-8") as h:
+            h.write(line + "\n")
+        lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
+        if len(lines) > MAIN_ALERTS_KEEP + 100:
+            tmp = f.with_name(f.name + ".tmp")
+            tmp.write_text("\n".join(lines[-MAIN_ALERTS_KEEP:]) + "\n", encoding="utf-8")
+            os.replace(tmp, f)
+    except OSError as e:
+        print(f"[QUEUE] could not write {f}: {e}")
+
+
+def _lane_cleared(lane: Path) -> Optional[str]:
+    """The brief of a lane that was cleared and is nowhere in queue/: its GOSHA names the patch as it is, no NOFULL holds it."""
+    go = lane / "GOSHA"
+    if (lane / "NOFULL").exists() or datetime.now().timestamp() - go.stat().st_mtime > CLEARED_MAX_AGE_D * 86400:
+        return None
+    spec = json.loads((lane / "route.json").read_text(encoding="utf-8"))
+    sha = hashlib.sha256(Path(os.path.expanduser(spec["patch"])).read_bytes()).hexdigest()
+    ok = go.read_text(encoding="utf-8").split()[:1] == [sha] and not _brief_in_queue(str(spec["brief"]))
+    return re.sub(r"\.md$", "", str(spec["brief"])) if ok else None
+
+
+def ready_in_lanes(red_at: Optional[datetime]) -> list:
+    """What could fill the queue: ['lane-X: <stem> is cleared', 'lane-Y: READY-Z.md, written after the red']. Reads only."""
+    out = []
+    try:
+        lanes = sorted(p for p in (ORCH_DIR.parent / "_eos").glob("*/lane-*") if p.is_dir())
+    except OSError:
+        return []
+    for lane in lanes:
+        try:
+            stem = _lane_cleared(lane)
+            if stem:
+                out.append(f"{lane.name}: {stem} is cleared")
+        except (OSError, ValueError, KeyError, TypeError):      # no GOSHA, no spec, no patch: nothing cleared there
+            pass
+        try:
+            out += [f"{lane.name}: {f.name}, written after the red" for f in sorted(lane.glob("READY-*.md"))
+                    if red_at is not None and f.stat().st_mtime > red_at.timestamp()]
+        except OSError:
+            continue
+    return out
 
 
 def queue_dry_on() -> bool:
@@ -2820,6 +2902,86 @@ def missed_window(rec, hh: int, mm: int, now: datetime) -> Optional[str]:
     return day
 
 
+# [NIGHTLY-MISSED-SAID-1] S7-CORE-102 (Kanban 2849; DR-2026-12-30-1; George 2026-12-30 10:47 ET "all recs", D-S7CORE101-10).
+# From 12-27 to 12-30 the laptop was off or asleep: three nights had no full test and nothing said it, because the check
+# above ran once for each daemon start and this daemon had only slept; the late test then began 83 s before the clock
+# stepped back 12.8 s. Now:
+#  · the daemon knows that it slept: two heartbeats more than OUTAGE_GAP_S apart. After a sleep, as after a start, a window
+#    that passed without a run is said; the alert leads with how many nights had no test, the last PASS, its commit and age;
+#  · a late test waits for a clock at rest on two facts only: a step of the clock (state/clock-steps.json), or a wake or a
+#    boot of the MACHINE, in the last NIGHTLY_QUIET_MIN minutes (the step of 12-30 came 83 s after the test had begun, two
+#    minutes after the wake). NIGHTLY_QUIET_MIN minutes at most, then it runs; no build of that repo goes in front of it
+#    meanwhile. A daemon that was only started anew, a test that is late behind a build, a test on its time: no wait;
+#  · orchestrator.py writes `due_at` and `began_late_min` into the result file; `status` line 1 says how old the last one is.
+# ORCH_NIGHTLY_MISSED=off: no line, no alert and no wait. OUTAGE_PUSH=off beats no heart, so a sleep is not seen.
+NIGHTLY_LATE_S = 60                  # a test that begins later than this after its time is late
+NIGHTLY_QUIET_MIN = 10
+WOKE_GAP_S = 5 * 60                  # two signs of life (one a minute) further apart than this: the machine stood still
+WOKE_SUSPENDED_S = 5                 # so much more suspended time than at the last sign of life: it was suspended
+
+
+def suspended_s() -> Optional[float]:
+    """How long this machine has been suspended since it booted (boottime − monotonic), or None."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+    except (AttributeError, OSError):
+        return None
+
+
+def machine_booted_at() -> Optional[datetime]:
+    try:
+        return datetime.fromtimestamp(time.time() - time.clock_gettime(time.CLOCK_BOOTTIME))
+    except (AttributeError, OSError, OverflowError, ValueError):
+        return None
+
+
+def nightly_missed_off() -> bool:
+    return os.environ.get(NIGHTLY_MISSED_VAR, "").strip().lower() == "off"
+
+
+def nights_missed(rec, day: str) -> int:
+    """How many nights, `day` (missed_window's answer) the last of them, had no full test; at least 1."""
+    last = rec.get("last") if isinstance(rec.get("last"), dict) else {}
+    ran = max(str(rec.get("ran_day") or "")[:10], str(last.get("at") or "")[:10])
+    try:
+        return max(1, (datetime.fromisoformat(day) - datetime.fromisoformat(ran)).days)
+    except (TypeError, ValueError):
+        return 1
+
+
+def age_words(at, now: datetime) -> str:
+    """'3 d 7 h', '5 h 12 min' or '12 min'; 'age unknown' for a time that cannot be read or lies ahead."""
+    try:
+        mins = int((now - datetime.fromisoformat(str(at)).replace(tzinfo=None)).total_seconds() // 60)
+    except (TypeError, ValueError):
+        return "age unknown"
+    if mins < 0:
+        return "age unknown"
+    d, h, m = mins // 1440, mins % 1440 // 60, mins % 60
+    return f"{d} d {h} h" if d else f"{h} h {m} min" if h else f"{m} min"
+
+
+def last_full_pass(repo: str) -> Optional[dict]:
+    """{sha, at} of the newest full test of `repo` that ended PASS, from its result file and the history in it."""
+    d = _read_json(ORCH_DIR / "state" / f"{FULL_GATE_PREFIX}{_marker_slug(repo)}.json")
+    rows = [{"sha": d.get("sha"), "at": d.get("finished_at"), "outcome": d.get("outcome")}]
+    rows += [h for h in reversed(d.get("history") or []) if isinstance(h, dict)]
+    return next(({"sha": r.get("sha"), "at": r.get("at")} for r in rows if r.get("outcome") == "PASS"), None)
+
+
+def nightly_missed_words(repo: str, rec, day: str, now: datetime) -> str:
+    n, ok = nights_missed(rec, day), last_full_pass(repo)
+    return (f"nightly test missed {n} night{'' if n == 1 else 's'}, last PASS "
+            + (f"{str(ok['sha'] or '?')[:8]}, {age_words(ok['at'], now)} old" if ok else "none on record"))
+
+
+def last_full_test_line(summary: dict, now: Optional[datetime] = None) -> str:
+    """The status segment: how old each repo's last full test is; '' when none has a time."""
+    now = now or datetime.now()
+    said = [f"{name} {age_words(s['at'], now)} ago" for name, s in sorted((summary or {}).items()) if s.get("at")]
+    return "🌙 last full test: " + ", ".join(said) if said else ""
+
+
 def full_gate_schedule() -> dict:
     """{repo: (hour, minute, "HH:MM")} for each repos.yaml entry with a valid full_gate_nightly. A value that is
     not a quoted "HH:MM" is said once and not scheduled (unquoted, YAML reads 02:30 as the integer 150)."""
@@ -3229,6 +3391,12 @@ class QueueDaemon:
         self.full_gate = {}
         self.full_gate_running = None
         self._missed_checked = False   # [NIGHTLY-MISSED-FLAG-1] the missed-window check runs once per daemon start
+        self._alive_at = None            # [NIGHTLY-MISSED-SAID-1] the last heartbeat of this daemon; how long the machine had
+        self._suspended_at = None        # been suspended then; when it last woke; the sleep (from, to) not yet looked at for
+        self._woke_at = None             # a missed window; {repo: (due, since)} of a late test that waits for the clock, and
+        self._slept = None               # the repos whose test waits now
+        self._late_from, self._late_waits = {}, set()
+        self._empty_said = None          # [QUEUE-EMPTY-AFTER-RED-1] (the red, the ten minutes) looked at last
         # [PILOT-REFRESH-SCHEDULE-1] the day the scheduled pilot refresh was judged (run or skipped), and what was
         # last said about a refresh holding the queue — in memory; the refresh's own state is state/pilot-refresh.json
         self.pilot_refresh_day = None
@@ -4466,6 +4634,7 @@ class QueueDaemon:
             self._send_pause_notice()
             self._dry_step()                                         # [QUEUE-DRY-LINE-1]
             self._finish_red_step()                                  # [FINISH-RED-WAKE-1]
+            self._empty_after_red_step()                             # [QUEUE-EMPTY-AFTER-RED-1]
             if self.status == "paused" and not self._red_lane_step():   # [RED-MAIN-LANE-1]
                 self._full_gate_step()   # [ORCH-GATE-COST-1] D4: says a window missed while paused; never runs one
                 time.sleep(PAUSED_POLL_S)
@@ -4508,6 +4677,9 @@ class QueueDaemon:
             lane = _parse_batch_header(next_batch).get("repo")
             if not lane:
                 self._refuse(next_batch, NO_REPO_REFUSAL)
+                continue
+            if lane in self._late_waits and not self.red_lane:   # [NIGHTLY-MISSED-SAID-1] its late full test goes first
+                time.sleep(PAUSED_POLL_S)
                 continue
             if self._test_turn_step(next_batch):     # [TEST-TURN-BETWEEN-1] not current_batch yet: no test run is held by it
                 time.sleep(PAUSED_POLL_S)
@@ -4654,6 +4826,7 @@ class QueueDaemon:
         duration_s = (end_time - start_time).total_seconds()
         timeout = None if exit_code in (0, EXIT_STOPPED, EXIT_HELD) else timeout_judgement(      # [ORCH-TIMEOUT-PARKS]
             batch_name, start_time.isoformat(), b_repo, exit_code, log_path, before, claim)
+        pause = None
 
         with self.lock:
             entry = {
@@ -4743,6 +4916,8 @@ class QueueDaemon:
             self._save_state()
 
         self._push_timeout_alerts()              # [ORCH-TIMEOUT-PARKS]
+        if exit_code not in (0, EXIT_STOPPED, EXIT_HELD):
+            self._tell_red(entry, pause)         # [QUEUE-EMPTY-AFTER-RED-1]
         if exit_code == 0:                       # [KANBAN-AUTO-CLOSE-1] outside self.lock: it may wait on a lock
             said = auto_close(QUEUE_DONE / batch_name if (QUEUE_DONE / batch_name).exists() else next_batch,
                               batch_name, b_repo, log_path)
@@ -4893,6 +5068,54 @@ class QueueDaemon:
         except OSError as e:
             print(f"[QUEUE] could not write {queue_dry_spells_file()}: {e}")
 
+    def _tell_red(self, entry: dict, pause: Optional[str]) -> None:
+        """[QUEUE-EMPTY-AFTER-RED-1] a build ended red: one line for the main session at once. Never raises."""
+        if not empty_after_red_on():
+            return
+        try:
+            name = str(entry.get("file"))
+            goes = f"the queue is paused ({pause})" if pause else f"the queue goes on, {len(self._scan_queue())} queued"
+            text = (f"BUILD RED: {re.sub(r'[.]md$', '', name)} (exit {entry.get('exit_code')}, "
+                    f"{float(entry.get('duration_s') or 0) / 60:.0f} min, {entry.get('red') or 'not judged'}); {goes}; log "
+                    f"{entry.get('log_file')}")
+            tell_main_session(text)
+            told = (owner_stop(pause) if pause else None) or entry.get("red") == RED_TIMEOUT or (
+                entry.get("safety_park") and not pause)
+            if not told:
+                print(f"[QUEUE] 📣 {owner_push(BUILD_RED_KIND, text, key=f'{BUILD_RED_KIND}:{name}:' + str(entry.get('started_at')))}")
+        except Exception as e:                      # a word never takes the daemon down
+            print(f"[QUEUE] 📣 the red was not told ({type(e).__name__}: {e})")
+
+    def _empty_after_red_step(self, now: Optional[datetime] = None) -> None:
+        """[QUEUE-EMPTY-AFTER-RED-1] every EMPTY_AFTER_RED_MIN minutes while the last build was red and nothing is queued or
+        built: say it when a lane holds something that could go. Never raises."""
+        if not empty_after_red_on() or self.current_batch or getattr(self, "side_batch", None) or not self.failed:
+            return
+        try:
+            red = self.failed[-1]
+            at = str(red.get("finished_at") or "")
+            if any(str(e.get("finished_at") or "") > at for e in self.completed[-1:] + self.stopped[-1:] + self.held[-1:]):
+                return                                       # something was built since
+            if self._scan_queue():
+                return
+            now = now or datetime.now()
+            since = max(datetime.fromisoformat(s) for s in (at, str(getattr(self, "idle_since", None) or at)))
+            mins = int((now - since).total_seconds() // 60)
+            slot = (red.get("file"), at, mins // EMPTY_AFTER_RED_MIN)
+            if mins < EMPTY_AFTER_RED_MIN or slot == self._empty_said:
+                return
+            self._empty_said = slot
+            ready = ready_in_lanes(datetime.fromisoformat(at))
+            if not ready:
+                return
+            text = (f"QUEUE EMPTY {mins} min after {re.sub(r'[.]md$', '', str(red.get('file')))} red — " + "; ".join(ready[:6])
+                    + (f" (+{len(ready) - 6} more)" if len(ready) > 6 else ""))
+            tell_main_session(text, now)
+            if not any(r.get("kind") == QUEUE_EMPTY_KIND for r in owner_alerts_pending()):
+                print(f"[QUEUE] 📣 {owner_push(QUEUE_EMPTY_KIND, text, key=f'{QUEUE_EMPTY_KIND}:{slot}')}")
+        except Exception as e:                      # a look never takes the loop down
+            print(f"[QUEUE] 📣 the empty queue was not looked at ({type(e).__name__}: {e})")
+
     def _finish_red_step(self, mono: Optional[float] = None, now: Optional[datetime] = None) -> None:
         """[FINISH-RED-WAKE-1] every FINISH_RED_SCAN_EVERY_S: the stranded scan, its record, one alert per red."""
         if not (stranded_on() and finish_red_wake_on()):
@@ -4938,9 +5161,15 @@ class QueueDaemon:
             return False
         now = FULL_GATE_CLOCK()
         today, changed = now.date().isoformat(), False
+        self._late_waits = set()                         # [NIGHTLY-MISSED-SAID-1]
+        if self._alive_at is not None:                   # the loop may be awake before the next heartbeat is
+            self._note_awake(max(now, self._alive_at))
         if not self._missed_checked:                     # [NIGHTLY-MISSED-FLAG-1] once per daemon start
-            self._missed_checked = True
+            self._missed_checked, self._slept = True, None
             changed = self._note_missed_windows(schedule, now)
+        elif self._slept:                                # [NIGHTLY-MISSED-SAID-1] and once after each sleep
+            slept, self._slept = self._slept, None
+            changed = self._note_missed_windows(schedule, now, slept)
         for repo, (hh, mm, hhmm) in sorted(schedule.items()):
             rec = self.full_gate.setdefault(repo, {})
             missed = rec.get("deferred_day")
@@ -4954,9 +5183,11 @@ class QueueDaemon:
             if self.status != "running" and not self._nightly_through_pause():
                 why = f"daemon {self.status}" + (f" ({self.paused_reason})" if self.paused_reason else "")
             else:
-                ok, adm = admission.admit(repo, f"{FULL_GATE_PREFIX}nightly", orch_dir=ORCH_DIR,
-                                          config_path=REPOS_CONFIG)
-                why = None if ok else f"busy — {adm}"
+                why = self._late_wait(repo, now, datetime.combine(now.date(), dtime(hh, mm)))   # [NIGHTLY-MISSED-SAID-1]
+                if not why:
+                    ok, adm = admission.admit(repo, f"{FULL_GATE_PREFIX}nightly", orch_dir=ORCH_DIR,
+                                              config_path=REPOS_CONFIG)
+                    why = None if ok else f"busy — {adm}"
             if why:
                 kind = why.split(" — ")[0].split(" (")[0]
                 if rec.get("deferred_day") != today or rec.get("deferred_kind") != kind:
@@ -4977,14 +5208,52 @@ class QueueDaemon:
                 self._save_state()
         return False
 
-    def _note_missed_windows(self, schedule: dict, now: datetime) -> bool:
+    def _note_awake(self, now: datetime) -> None:
+        """[NIGHTLY-MISSED-SAID-1] a sign of life. Two of them more than WOKE_GAP_S apart, or more suspended time than at the
+        last one: the machine has just woken. More than OUTAGE_GAP_S apart: it slept, and a window may have passed."""
+        (prev, self._alive_at), (was, self._suspended_at) = (self._alive_at, now), (self._suspended_at, suspended_s())
+        if prev is None:
+            return
+        gap = (now - prev).total_seconds()
+        if gap > OUTAGE_GAP_S:
+            self._slept = (prev, now)
+        if gap > WOKE_GAP_S or (was is not None and self._suspended_at is not None and self._suspended_at - was > WOKE_SUSPENDED_S):
+            self._woke_at = now
+            print(f"[QUEUE] 💓 the machine is awake again: last sign of life {prev:%m-%d %H:%M}, now {now:%m-%d %H:%M}")
+
+    def _late_wait(self, repo: str, now: datetime, due: datetime) -> Optional[str]:
+        """[NIGHTLY-MISSED-SAID-1] why a full test that is late does not begin yet; None: it may. NIGHTLY_QUIET_MIN minutes at
+        most, counted from the first time it had to wait. While it waits, run_loop fires no build of `repo` (_late_waits)."""
+        if nightly_missed_off() or (now - due).total_seconds() < NIGHTLY_LATE_S:
+            return None
+        steps = clock_steps()
+        try:
+            step = datetime.fromisoformat(str(steps[-1]["at"])).replace(tzinfo=None) if steps else None
+        except ValueError:
+            step = None
+        facts = [f"{what} {at:%H:%M:%S}" for what, at in (("the clock stepped at", step), ("the machine woke at", self._woke_at),
+                                                          ("the machine booted at", machine_booted_at()))
+                 if at is not None and 0 <= (now - at).total_seconds() < NIGHTLY_QUIET_MIN * 60]
+        if not facts:
+            return None
+        if self._late_from.get(repo, (None,))[0] != due:
+            self._late_from[repo] = (due, now)
+        until = self._late_from[repo][1] + timedelta(minutes=NIGHTLY_QUIET_MIN)
+        if now >= until:
+            return None
+        self._late_waits.add(repo)
+        return f"late — it waits for a clock at rest ({', '.join(facts)}), until {until:%H:%M:%S} at the latest; no build of {repo} goes first"
+
+    def _note_missed_windows(self, schedule: dict, now: datetime, slept: Optional[tuple] = None) -> bool:
         """[NIGHTLY-MISSED-FLAG-1] each scheduled repo whose latest window no daemon saw (missed_window) is said MISSED
         once, with one record-only owner alert (kind nightly-missed, keyed repo + day). Today's window: it runs at the
         next idle moment as before (the catch-up). An earlier day's: today's window, still ahead, covers it.
         ORCH_NIGHTLY_MISSED=off ⇒ nothing. Writes no record: returns False (the caller's save flag)."""
-        if os.environ.get(NIGHTLY_MISSED_VAR, "").strip().lower() == "off":
+        if nightly_missed_off():
             return False
         today = now.date().isoformat()
+        why = ("no daemon was running at the window" if not slept else
+               f"the machine slept through the window ({slept[0]:%m-%d %H:%M} to {slept[1]:%m-%d %H:%M})")
         for repo, (hh, mm, hhmm) in sorted(schedule.items()):
             rec = self.full_gate.setdefault(repo, {})
             day = missed_window(rec, hh, mm, now)
@@ -4997,8 +5266,11 @@ class QueueDaemon:
             else:
                 mins = int((datetime.combine(now.date(), dtime(hh, mm)) - now).total_seconds() // 60)
                 plan = f"today's {hhmm} window (in {mins} min) runs a full gate over the same main — it covers it"
-            line = f"full-gate {repo}: MISSED {day} {hhmm} — no daemon was running at the window ({prior}); {plan}"
+            line = f"full-gate {repo}: MISSED {day} {hhmm} — {why} ({prior}); {plan}"
+            told = nightly_missed_words(repo, rec, day, now)                    # [NIGHTLY-MISSED-SAID-1]
             print(f"[QUEUE] 🌙 {line}")
+            print(f"[QUEUE] 🌙 full-gate {repo}: {told}")
+            line = f"{told}. {line}"
             named = (lambda *_: "named in the outage alert") if (repo, day) in self._outage_nightly else None
             print(f"[QUEUE] 🌙 {owner_push('nightly-missed', line, key=f'nightly-missed:{repo}:{day}', toast=named)}")
         return False
@@ -5011,7 +5283,8 @@ class QueueDaemon:
         started = datetime.now()
         log_path = LOG_DIR / _log_subdir(repo) / f"{FULL_GATE_PREFIX}{started:%Y%m%d-%H%M%S}.log"
         cmd = (f"cd {shlex.quote(str(ORCH_DIR))} && unset ANTHROPIC_API_KEY && python3 -u orchestrator.py full-gate "
-               f"--repo {shlex.quote(repo)} --trigger nightly --log-file {shlex.quote(str(log_path))}")
+               f"--repo {shlex.quote(repo)} --trigger nightly --log-file {shlex.quote(str(log_path))}"
+               f" --due {started.date().isoformat()}T{hhmm}:00")                 # [NIGHTLY-MISSED-SAID-1]
         with self.lock:
             self.full_gate_running = {"repo": repo, "started_at": started.isoformat(), "log": str(log_path)}
             self._save_state()
@@ -5690,6 +5963,7 @@ def main(argv: list) -> int:
         # [ORCH-GATE-COST-1] D4: and each repo's last full-gate result, from state/full-gate-<repo>.json.
         summary = full_gate_summary()
         fg = full_gate_line(st, summary)
+        fg_age = last_full_test_line(summary)      # [NIGHTLY-MISSED-SAID-1]
         # [ORCH-DEPENDS-ON-1] D4: the briefs the daemon passes over for a queued dependency, and those it held.
         deps = depends_on_line(st.get("depends_waiting"), depends_held())
         # [ORCH-QUEUE-PARK-RED-1] the briefs parked after a product red, waiting for George
@@ -5722,6 +5996,7 @@ def main(argv: list) -> int:
                     f"{HEARTBEAT_EVERY_S} s" + (f" | {lead}" if lead else ""))
         if argv[1:] != ["--json"]:
             print((f"{lead} | " if lead else "") + status_line(st) + (f" | {pause_notice_line(notice)}" if notice else "") + (f" | {fg}" if fg else "")
+                  + (f" | {fg_age}" if fg_age else "")
                   + (f" | {deps}" if deps else "") + (f" | {park}" if park else "")
                   + (" | ⛔ STOP marker: " + ", ".join(stops) + " — enqueue refused" if stops else "")
                   + (f" | {auth_alert_line(alert)}" if alert else "")
