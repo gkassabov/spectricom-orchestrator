@@ -3407,6 +3407,7 @@ class QueueDaemon:
         self.product_reds = []
         self.recheck = None
         self.park_waiting = {}
+        self._passed_over = set()        # [PREDECESSOR-RETIRED-1] (parked brief, its next cut), each said once
         self._timeout_alerts = []        # [ORCH-TIMEOUT-PARKS] (kind, text, key) to push once self.lock is free
         # [RED-MAIN-LANE-1] the red-on-main verdict the queue is paused on ({brief, repo, error, at}; persisted), the
         # brief firing through that pause (None when none), and the briefs already said not to qualify.
@@ -3906,11 +3907,26 @@ class QueueDaemon:
         for p in sorted(tray.glob("*.md")):
             if _parse_batch_header(p).get("repo") != repo:
                 continue
+            after = self._next_cut_queued(p, repo)          # [PREDECESSOR-RETIRED-1]
+            if after:
+                if (p.name, after) not in self._passed_over:
+                    self._passed_over.add((p.name, after))
+                    print(f"[QUEUE] 🅿 parked {p.name} holds nothing any more: its next cut {after} lies in the queue")
+                continue
             shared = shared_allowed_paths(brief, p)
             if shared is None:
                 return f"parked {p.name}: an ALLOWED FILES list is missing, so the two are not shown independent"
             if shared:
                 return f"shares {', '.join(shared[:4])}{' …' if len(shared) > 4 else ''} with parked {p.name}"
+        return None
+
+    def _next_cut_queued(self, parked: Path, repo) -> Optional[str]:
+        """[PREDECESSOR-RETIRED-1] (S7-CORE-102, Kanban 2851) the brief in queue/ that is the next cut of a parked one: the same repo, and
+        its `## Kanban:` line names every row of the parked one. A parked brief that names no row has none."""
+        rows = set(prefire.kanban_rows(parked))
+        for q in self._scan_queue() if rows else []:
+            if q.name != parked.name and _parse_batch_header(q).get("repo") == repo and rows <= set(prefire.kanban_rows(q)):
+                return q.name
         return None
 
     def _park(self, brief: Path, record: Optional[dict], safety: Optional[str] = None,

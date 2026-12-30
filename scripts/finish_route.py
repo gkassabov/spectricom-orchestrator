@@ -196,6 +196,27 @@ line about the queue or the board (_OF_THE_BOARD) is looked at again at once, as
 [MERGED-SINCE-CUT-1] S7-CORE-100 Lane AU100 (Kanban 2703; the same go): before the mint, and in a dry run, the finisher lists what was
 merged since the patch was cut: each merge with its time and its first line. A list to be read: it holds nothing, picks nothing out
 and runs nothing. What it cannot read it says.
+[SAME-TREE-1] S7-CORE-102 Lane WV108 (Kanban 2786; George 2026-12-30 10:47 ET, D-S7CORE101-10 "Keep test results when the code is
+identical"): --no-legs refused the record of a leg run whenever the LIST of patches was another one, also when a patch in front had
+only gone from that list into main, so that the code was the same to the byte (BK1 12-26 21:52, BL1 12-27 11:05: about 14 minutes of
+legs again each). The record now also holds the tree the legs ran on: the commit their copy was cut at + the base patches + the
+patch, without briefs/. When the list differs, the finisher works out the tree the build meets now, live main + the base patches +
+the patch, the same way, and takes the record when the two are the same; it says so. Refused as before: another own patch, one line of
+a front patch changed on its way into main, any other commit on main, packages or settings among them, a patch that does not apply, a
+brief in the queue in front that the spec does not name, a record without a tree, whatever cannot be told, and every record the checks
+before this one refuse. An unchanged list is judged as before. Nothing is written into the repo. FINISH_SAME_TREE=off: the list alone.
+[LIST-GUARDS-ONCE-1] the same lane (Kanban 2852; JT-2, George 2026-12-27 09:38 ET "Yes"): after the legs the tests that only read the
+program's text (scripts/text_only_tests.py makes the list from the patched tree itself) run once for each build, by `text_leg`, else
+run_leg, else pin_leg. A red names the file to add and the list it is missing from. The same patch on the same tree is not run
+again. A spec whose own leg `textonly` runs them keeps that leg. FINISH_TEXT_ONLY=off: not run, said.
+[MERGED-TESTS-ONCE-1] the same lane (Kanban 2854; JT-1, George 2026-12-30 10:47 ET E-3, D-S7CORE101-07): the tests that came with builds
+merged since the patch was cut and import a file the patch changes run once before the queue, at live main with the patch (BQ1 went red
+at its gate on one of them, 12-27). Live-store tests are named and left to the gate. FINISH_MERGED_TESTS=off: not run, said.
+[PREDECESSOR-RETIRED-1] the same lane (Kanban 2851; DR-2026-12-27-3): after a second cut is enqueued, the parked brief of the first cut
+(the same repo, no Kanban row the second does not name; or a stem in the spec's `supersedes`) goes with its reason to
+queue/held/_superseded, said. It still counts as an attempt (prefire REFIRE-CAP-2). A file of this brief's name in briefs_dir is looked
+at before the rows are minted: one that was never queued is set aside, said; one that was queued is the red it was, now with nothing
+minted. This finisher's own render of an earlier press is left to step 7, as before. FINISH_RETIRE=off: as before.
 Spec (JSON): brief (enqueue name, tier zeros), draft, rows [row files], patch, briefs_dir, by; optional work,
 base_patches, depends_on, legs [{name, cmd, expect, cwd, timeout_s}], ran, ran_leg (default pinset), ran_result,
 pin_leg {cmd, cwd}, run_leg {cmd, cwd, timeout_s} (FINISH-DRYWHEN-AUTOLEG-1), deps_tree (FINISH-DEPS-1), preview
@@ -262,6 +283,7 @@ _DEP_LINE = re.compile(r"^##[ \t]*Dependency change[ \t]*:", re.IGNORECASE)
 _DIFF_PATHS = re.compile(r"^diff --git a/(\S+) b/(\S+)", re.MULTILINE)
 # [FINISH-FRESH-TREE-1] the pin_leg tree's base must be live main; a PIN-named file absent from it is BLOCKED
 FRESH_VAR = "FINISH_FRESH_TREE"
+_QUEUE_REPO = re.compile(r"^#!queue\b.*?\brepo=(\S+)", re.MULTILINE)       # [SAME-TREE-1]
 _ARCHIVE_SUBJECT = re.compile(r"^main ([0-9a-f]{7,40})$")
 _SHA40 = re.compile(r"^[0-9a-f]{40}$")
 _NO_TEST_FILES = re.compile(r"No test files found|file or directory not found|ERROR: not found:")
@@ -341,6 +363,27 @@ SPIN_NAME = "preview.red.json"
 TEN_MINUTES = 600                            # [PREVIEW-TEN-MINUTES-1] seconds
 # in doubt a line is about them, and it is looked at again
 _OF_THE_BOARD = re.compile(r"\bA11\b|QUEUE|kanban|registry|\bboard\b|\bREADY\b|merged|BUGROWS|reserved", re.I)
+# [SAME-TREE-1], [LIST-GUARDS-ONCE-1], [MERGED-TESTS-ONCE-1], [PREDECESSOR-RETIRED-1]
+SAME_TREE_VAR, TEXT_ONLY_VAR, MERGED_TESTS_VAR, RETIRE_VAR = "FINISH_SAME_TREE", "FINISH_TEXT_ONLY", "FINISH_MERGED_TESTS", "FINISH_RETIRE"
+TEXT_ONLY_LEG, TEXT_ONLY_NAME, MERGED_NAME = "textonly", "textonly.json", "merged-tests.json"
+SUPERSEDED_MARK = "SUPERSEDED by "            # == prefire.SUPERSEDED_MARK (test-asserted)
+_IMPORTS = re.compile(r"(?:\bfrom|\bimport|\brequire\(|\bimport\(|\bvi\.(?:mock|importActual)\()\s*['\"]([^'\"\n]+)['\"]")
+_PY_IMPORTS = re.compile(r"^\s*(?:from\s+([\w.]+)\s+import\s+([\w, ]+)|import\s+([\w., ]+))", re.MULTILINE)
+_MODULE_END = re.compile(r"(?:/index)?\.(?:d\.ts|[cm]?[jt]sx?|json|py)$")
+_FAIL_LINE = re.compile(r"^\s*(?:FAIL|FAILED|[×✗❯])\s+(?:\|?[\w-]+\|?\s+)?(\S+?\.(?:test|spec)\.[cm]?[jt]sx?|\S*test_\w+\.py)")
+TREE_OF = r'''set -e
+R=$1; B=$2; shift 2
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/o"
+G=$(git -C "$R" rev-parse --absolute-git-dir)
+O=$(cd "$R" && cd "$(git rev-parse --git-path objects)" && pwd)
+B=$(git -C "$R" rev-parse --verify -q "$B^{commit}")
+cd "$T"
+export GIT_DIR=$G GIT_INDEX_FILE=$T/ix GIT_OBJECT_DIRECTORY=$T/o GIT_ALTERNATE_OBJECT_DIRECTORIES=$O
+git read-tree "$B"
+for p in "$@"; do git apply --cached "$p"; done
+echo "base $B"
+git ls-tree "$(git write-tree)"
+'''
 _MAY_CHANGE = re.compile(r"does not exist|not found|cannot be read|could not|unread|timed out|no answer|not available", re.I)
 
 
@@ -777,6 +820,61 @@ def stems_naming(path: str, dirs: list, skip: str) -> list:
     return out
 
 
+def tree_top(out: str) -> Optional[dict]:
+    """[SAME-TREE-1] {base, top: {name: id}} of TREE_OF's answer, briefs/ left out; None when it is none."""
+    lines = out.splitlines()
+    base = next((l.split()[1] for l in lines if re.match(r"base [0-9a-f]{40}$", l)), None)
+    top = {m.group(2): m.group(1) for m in (re.match(r"(\d{6} \w+ [0-9a-f]{40,64})\t(.+)$", l) for l in lines) if m}
+    top.pop("briefs", None)
+    return {"base": base, "top": top} if base and top else None
+
+
+def imported(text: str, at: str) -> set:
+    """[MERGED-TESTS-ONCE-1] what the test file `at` imports or stands in for, as repo paths without their ending."""
+    out = set()
+    for spec in _IMPORTS.findall(text):
+        if spec.startswith("."):
+            p = os.path.normpath(os.path.join(os.path.dirname(at), spec))
+        elif spec.startswith("@/"):
+            p = "src/" + spec[2:]
+        elif spec.startswith(("src/", "server/", "scripts/", "sit/")):
+            p = spec
+        else:
+            continue
+        out.add(_MODULE_END.sub("", p))
+    if at.endswith(".py"):
+        for a, names, b in _PY_IMPORTS.findall(text):
+            out |= {m.strip().split(" as ")[0].replace(".", "/") for m in ([a] + ["%s.%s" % (a, n.strip()) for n in names.split(",")] if a
+                                                                             else b.split(",")) if m.strip()}
+    return out
+
+
+def touches(mods: set, paths: list) -> list:
+    """The changed files among `mods`; a python module is known by its last names, wherever sys.path put it."""
+    out = []
+    for p in paths:
+        stem = _MODULE_END.sub("", p)
+        if stem in mods or (p.endswith(".py") and any(m == stem or stem.endswith("/" + m) for m in mods)):
+            out.append(p)
+    return out
+
+
+def list_gaps(texts: list, paths: list) -> list:
+    """[LIST-GUARDS-ONCE-1] [(file of the patch, the test whose red names it)]: what is missing from which list."""
+    out = []
+    for text in texts:
+        test = None
+        for line in _ANSI.sub("", text or "").splitlines():
+            m = _FAIL_LINE.match(line)
+            if m:
+                test = m.group(1)
+                continue
+            for p in paths if test else []:
+                if p != test and re.search(r"(?<![\w./-])%s(?![\w-])" % re.escape(p), line) and (p, test) not in out:
+                    out.append((p, test))
+    return out
+
+
 APPLY_CHECK = r'''set -e
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 git -C "$1" archive "$2" | tar -x -C "$T"
@@ -807,6 +905,7 @@ class Finisher:
         self.gate_tests: list = []
         self.legs_ran: list = []                               # [NO-LEGS-RAN-RECORD-1] the legs that really ran
         self.older_ran: list = []                              # [NO-OLD-TEST-BEFORE-QUEUE-1] the DRYWHEN runs of this run
+        self.once: dict = {}                                   # [LIST-GUARDS-ONCE-1], [MERGED-TESTS-ONCE-1] {kind: the line for the brief}
 
     # -- helpers ---------------------------------------------------------------------------------------------------
     def py(self, kind: str, script: str, *args, log: Optional[str] = None) -> tuple:
@@ -1183,9 +1282,292 @@ class Finisher:
                       % (*(("short", "full") if short else ("full", "short")), again))
         if [r[:4] for r in ran] != [l for l in was if not short or l[0] in SHORT_LEGS]:
             raise Red("1 legs", "--no-legs, but %s does not hold every leg of the spec%s" % (f, again))
-        if patches != self.patch_digests():
-            raise Red("1 legs", "--no-legs, but the patch or a base patch is not the one the legs ran on%s" % again)
+        now = self.patch_digests()
+        if patches != now:
+            why = self.other_tree(rec, patches, now)            # [SAME-TREE-1]
+            if why:
+                raise Red("1 legs", "--no-legs, but the patch or a base patch is not the one the legs ran on (%s)%s" % (why, again))
+            self.say("· step 1 legs: the list of patches is another one, the tree is the same: the legs ran at %s, the build meets the "
+                     "same files at live main; the record counts (SAME-TREE-1)" % rec["tree"]["base"][:8])
         return rec
+
+    # -- [SAME-TREE-1] ---------------------------------------------------------------------------------------------
+    def tree_at(self, base: str) -> Optional[dict]:
+        """{base, top} of `base` + the base patches + the patch, or None: it cannot be told. Nothing is written into the repo."""
+        try:
+            repo, _ = self.target()
+            rc, out = self.env.run("tree", ["bash", "-c", TREE_OF, "tree", str(repo), base, *self.s["base_patches"], self.s["patch"]],
+                                   timeout=600)
+            return tree_top(out) if rc == 0 else None
+        except Exception:  # noqa: BLE001 — cannot be told
+            return None
+
+    def cut_at(self) -> Optional[str]:
+        """The commit the legs' copy was cut at: its own `main <sha>`, else the spec's `base`; None when neither says it."""
+        for leg in (self.s.get("run_leg"), self.s.get("pin_leg"), *(self.s.get("legs") or [])):
+            cwd = (leg or {}).get("cwd")
+            if not cwd:
+                continue
+            try:
+                rc, out = self.env.run("cut-at", ["git", "-C", str(cwd), "log", "-1", "--format=%s"])
+            except Exception:  # noqa: BLE001
+                continue
+            m = _ARCHIVE_SUBJECT.match(out.strip()) if rc == 0 else None
+            if m:
+                return m.group(1)
+        return str(self.s.get("base") or "").strip() or None
+
+    def leg_tree(self) -> Optional[dict]:
+        base = self.cut_at()
+        return self.tree_at(base) if base else None
+
+    def aliens(self) -> list:
+        """Briefs of this repo in the queue that land before this one and that the spec does not name; a brief or a daemon that cannot be
+        read is one of them."""
+        d = self.env.status(self.orch)
+        if not isinstance(d, dict) or not d:
+            return ["the queue's status cannot be read"]
+        first = {str((d.get(k) or {}).get("file") or "") for k in ("current_batch", "side_batch")}
+        own, known = self.s["brief"], {s.split("@")[0] for s in self.s["depends_on"]} | {Path(p).stem for p in self.s["base_patches"]}
+        head = Path(self.s["draft"]).read_text(encoding="utf-8")
+        mine, out = _QUEUE_REPO.search(head), []
+        for p in sorted((self.orch / "queue").glob("*.md")):
+            if p.name == own or p.stem in known or not (p.name < own or p.name in first):
+                continue
+            try:
+                m = _QUEUE_REPO.search(p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                m = None
+            if not (m and mine and m.group(1) != mine.group(1)):
+                out.append(p.stem)
+        return out
+
+    def other_tree(self, rec: dict, was: list, now: list) -> str:
+        """Why the record of another list of patches does not count; "" when the legs ran on the very tree the build meets."""
+        if os.environ.get(SAME_TREE_VAR, "").strip().lower() == "off":
+            return "%s=off, so the tree is not looked at" % SAME_TREE_VAR
+        if not isinstance(was, list) or was[:1] != now[:1] or "unread" in now:
+            return "the route's own patch is another one or cannot be read"
+        tree = rec.get("tree")
+        if not (isinstance(tree, dict) and isinstance(tree.get("top"), dict) and tree["top"] and tree.get("base")):
+            return "the record does not say which tree they ran on"
+        alien = self.aliens()
+        if alien:
+            return "in the queue before it and not named in the spec: %s" % ", ".join(alien[:4])
+        meets = self.tree_at(self.target()[1])
+        if meets is None:
+            return "the tree it would meet now cannot be told: a patch does not apply, or main cannot be read"
+        a, b = tree["top"], meets["top"]
+        other = sorted(n for n in set(a) | set(b) if a.get(n) != b.get(n))
+        return "the tree is another one: %s differ%s" % (", ".join(other[:6]), "s" if len(other) == 1 else "") if other else ""
+
+    # -- [LIST-GUARDS-ONCE-1] --------------------------------------------------------------------------------------
+    def one_leg(self) -> dict:
+        return self.s.get("text_leg") or self.s.get("run_leg") or self.s.get("pin_leg") or {}
+
+    def once_file(self, name: str) -> dict:
+        try:
+            d = json.loads((self.work / name).read_text(encoding="utf-8"))
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def keep_once(self, name: str, d: dict) -> None:
+        try:
+            self.work.mkdir(parents=True, exist_ok=True)
+            (self.work / name).write_text(json.dumps(d, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        except OSError as e:
+            self.say("· %s not kept (%s): a next run looks again" % (name, e))
+
+    def lane_texts(self, out: str, since: float) -> list:
+        """A leg's output and what the lane's own logs took of it since `since`."""
+        texts = [out]
+        for p in sorted((self.work.parent / "legs").glob("*.log")):
+            try:
+                if p.stat().st_mtime >= since - 1:
+                    texts.append(p.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        return texts
+
+    def step_text_only(self, rec: dict) -> None:
+        """The tests that only read the program's text, once for each build, on the patched tree."""
+        if os.environ.get(TEXT_ONLY_VAR, "").strip().lower() == "off":
+            self.say("· step 1 text-only: %s=off — the tests that only read the program's text do not run here, said" % TEXT_ONLY_VAR)
+            return
+        if any(r["name"] == TEXT_ONLY_LEG for r in rec["ran"]):
+            self.say("· step 1 text-only: the spec's own leg `%s` ran them" % TEXT_ONLY_LEG)
+            return
+        leg = self.one_leg()
+        cwd = leg.get("cwd")
+        if not cwd or not self.env.exists(str(cwd)):
+            self.say("· step 1 text-only: not listed: the spec names no patched tree that is there (%s), said" % (cwd or "no run_leg"))
+            return
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import text_only_tests  # noqa: E402
+        mine = patch_paths(self.s["patch"])
+        try:
+            files, _ = text_only_tests.listing(cwd, mine)
+        except OSError as e:
+            raise Blocked("1 text-only", "the patched tree cannot be read (%s); %s" % (e, NO_TRY))
+        if not files:
+            self.say("· step 1 text-only: this tree has no test that only reads the program's text")
+            return
+        key = _sha256_text(json.dumps([rec["patches"], (rec.get("tree") or {}).get("top"), files], sort_keys=True))
+        kept = self.once_file(TEXT_ONLY_NAME)
+        if kept.get("key") == key and rec.get("tree") and kept.get("said"):
+            self.once["text"] = kept["said"]
+            self.say("· step 1 text-only: ran once already for this patch on this tree (%s): %s" % (kept.get("at"), kept["said"]))
+            return
+        log, began = self.work / "legs" / "text-only.log", time.time()
+        rc, out = self.env.run("text-leg", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(files))], cwd=cwd,
+                               timeout=leg.get("timeout_s", 3600), log=log)
+        if rc != 0:
+            texts = self.lane_texts(out, began)
+            gaps, bad = list_gaps(texts, mine), self.failed_files(out, began, files)
+            self.no_result_check("1 text-only", "the tests that only read the program's text", rc, out, log, bool(bad or gaps))
+            for p, test in gaps:
+                self.say("    • add %s to the list in %s, or mend what that test names in it" % (p, test))
+            raise Red("1 text-only", "exit %d — %s (log %s; LIST-GUARDS-ONCE-1)" % (rc, "; ".join(
+                "%s is missing from the list in %s" % g for g in gaps[:6]) or ("red: " + ", ".join(bad) if bad else
+                                                                                 "no failing file named: " + (leg_summary(log) or "?")), log))
+        said = "%d test files that only read the program's text, exit 0 — %s" % (len(files), leg_summary(log) or "passed")
+        self.once["text"] = said
+        self.keep_once(TEXT_ONLY_NAME, {"key": key, "said": said, "files": files, "at": datetime.now().isoformat(timespec="seconds")})
+        self.say("· step 1 text-only: %s" % said)
+
+    # -- [MERGED-TESTS-ONCE-1] -------------------------------------------------------------------------------------
+    def merged_tests(self, repo: Path, ref: str) -> None:
+        """Once for each: a test that came with a build merged since the cut and imports a file the patch changes."""
+        if os.environ.get(MERGED_TESTS_VAR, "").strip().lower() == "off":
+            self.say("· step 3 pin: %s=off — the tests of builds merged since the cut do not run here, said" % MERGED_TESTS_VAR)
+            return
+        base, mine, hits, live = self.cut_at(), patch_paths(self.s["patch"]), {}, []
+        try:
+            if not base:
+                raise ValueError("neither the legs' tree nor the spec says at which commit the patch was cut")
+            def git(*a):
+                rc, out = self.env.run("merged", ["git", "-C", str(repo), *a])
+                if rc != 0:
+                    raise ValueError("git %s exit %d" % (a[0], rc))
+                return out
+            for f in sorted({l.strip() for l in git("log", "--format=", "--name-only", "%s..%s" % (base, self.main_sha)).splitlines()}):
+                if not f or f in mine or not _TEST_FILE.search(f):
+                    continue
+                blob = git("ls-tree", self.main_sha, "--", f).split()
+                if len(blob) < 3:
+                    continue                                    # gone again
+                if touches(imported(git("show", "%s:%s" % (self.main_sha, f)), f), mine):
+                    (live.append(f) if _LIVE_TEST.search(f) else hits.update({f: blob[2]}))
+        except Exception as e:  # noqa: BLE001
+            self.say("· step 3 pin: the tests of builds merged since the cut: NOT READ (%s) — look yourself (MERGED-TESTS-ONCE-1)" % str(e)[:200])
+            return
+        if live:
+            self.say("· step 3 pin: %d live-store test(s) that came with a build merged since the cut are left to the gate: %s" % (len(live), ", ".join(live[:6])))
+        own, kept = self.patch_digests()[0], self.once_file(MERGED_NAME)
+        seen = kept.get("ran") or {} if kept.get("patch") == own else {}
+        todo = [f for f in hits if seen.get(f) != hits[f]]
+        if hits and not todo:
+            self.once["merged"] = kept.get("said") or ""
+            self.say("· step 3 pin: the %d test(s) that came with builds merged since the cut ran already with this patch" % len(hits))
+        if not todo:
+            return
+        leg = self.s.get("run_leg") or self.s.get("pin_leg")
+        if not leg:
+            raise Red("3 pin", "%d test file(s) came with builds merged since the patch was cut at %s and import what it changes: %s — "
+                      "give the spec a run_leg, they run once before the queue (MERGED-TESTS-ONCE-1)" % (len(todo), base[:8], ", ".join(todo[:6])))
+        self.fresh_tree_check(leg, repo, ref, todo)              # at live main, or re-cut there; else BLOCKED
+        log = self.work / "legs" / "merged-tests.log"
+        began = time.time()
+        rc, out = self.env.run("merged-leg", ["bash", "-c", leg["cmd"].replace("{FILES}", " ".join(todo))], cwd=leg.get("cwd"),
+                               timeout=leg.get("timeout_s", 3600), log=log)
+        if rc != 0:
+            self.absent_pin_files(leg, ref, todo, rc, out, log)
+            bad = self.failed_files(out, began, todo)
+            self.no_result_check("3 pin", "the tests of merged builds", rc, out, log, bool(bad))
+            raise Red("3 pin", "a test that came with a build merged since the cut at %s is red with this patch: %s — exit %d, %s (log %s; "
+                      "MERGED-TESTS-ONCE-1)" % (base[:8], ", ".join(bad or todo[:6]), rc, leg_summary(log) or "?", log))
+        said = "%d test file(s) that came with builds merged since the cut and import what this patch changes, exit 0 — %s: %s" % (
+            len(todo), leg_summary(log) or "passed", ", ".join(todo))
+        self.once["merged"] = said
+        self.keep_once(MERGED_NAME, {"patch": own, "ran": {**seen, **{f: hits[f] for f in todo if f in hits}}, "said": said})
+        with self.ran.open("a", encoding="utf-8") as f:
+            f.write("\n".join(todo) + "\n")
+        self.say("· step 3 pin: %s (MERGED-TESTS-ONCE-1)" % said)
+
+    def once_lines(self, step: str) -> None:
+        """What ran beside the legs, written into the work copy's DRY RUN block (once each)."""
+        words = {"text": "- Once before the queue (George 2026-12-27 09:38 ET, JT-2): ", "merged": "- Once before the queue (George 2026-12-30 "
+                 "10:47 ET, D-S7CORE101-07): "}
+        text = self.copy.read_text(encoding="utf-8")
+        add = [words[k] + v for k, v in self.once.items() if v and words[k] + v not in text]
+        if not add:
+            return
+        new = with_dry_lines(text, add)
+        if new is None:
+            self.say("· step %s: the brief has no '## DRY RUN (pasted)' block to say in: %s" % (step, " | ".join(add)[:300]))
+            return
+        self.copy.write_text(new, encoding="utf-8")
+
+    # -- [PREDECESSOR-RETIRED-1] -----------------------------------------------------------------------------------
+    def was_queued(self) -> str:
+        """Where the queue has seen this brief's name, or ""."""
+        name = self.s["brief"]
+        for p in [self.orch / "queue" / name, *sorted((self.orch / "queue").glob("**/" + name))]:
+            if p.exists():
+                return str(p)
+        if name in self.env.enqueued(self.orch):
+            return "state/queue-enqueued.json"
+        log = next(iter(sorted((self.orch / "logs").glob("*/orch-%s-[0-9]*.log" % Path(name).stem))), None)
+        return str(log) if log else ""
+
+    def draft_before_mint(self) -> None:
+        """A file of this name in briefs_dir, looked at before the rows are minted (step 7 met it after)."""
+        dest = Path(self.s["briefs_dir"]) / self.s["brief"]
+        if self.given_rows or os.environ.get(RETIRE_VAR, "").strip().lower() == "off" or not dest.exists():
+            return
+        if self.once_file(RENDERED_NAME).get("path") == str(dest):
+            return                                              # this finisher's own render: step 7 judges it, as before
+        seen = self.was_queued()
+        if seen:
+            raise Red("7 enqueue", "%s exists with other text — a re-cut gets its own name; looked at before the mint, nothing minted (%s)"
+                      % (dest, seen))
+        to = dest.with_name("%s.never-queued-%s" % (dest.name, datetime.now().strftime("%Y%m%d%H%M%S")))
+        if self.dry:
+            self.say("· step 5 mint: %s lies there and was never queued; a full run sets it aside (PREDECESSOR-RETIRED-1)" % dest)
+            return
+        os.rename(dest, to)
+        self.say("· step 5 mint: %s lay there and was never queued: set aside as %s (PREDECESSOR-RETIRED-1)" % (dest, to.name))
+
+    def retire_first_cut(self, nums: list) -> None:
+        """The parked brief of the cut before this one goes to _superseded with its reason. Never a red: the brief is in the queue."""
+        if os.environ.get(RETIRE_VAR, "").strip().lower() == "off":
+            return
+        try:
+            pf, own = self.prefire_mod(), Path(self.s["briefs_dir"]) / self.s["brief"]
+            tray, to = self.orch / "queue" / "held" / "parked", self.orch / "queue" / "held" / "_superseded"
+            rows, named = set(pf.kanban_rows(own)) | set(nums), {str(s).split("@")[0] for s in self.s.get("supersedes") or []}
+            for p in sorted(tray.glob("*.md")) if tray.is_dir() else []:
+                its = set(pf.kanban_rows(p))
+                if p.name == own.name or pf.queue_header(p).get("repo") != pf.queue_header(own).get("repo") or not (
+                        p.stem in named or (its and its <= rows)):
+                    continue
+                to.mkdir(parents=True, exist_ok=True)
+                if (to / p.name).exists():
+                    self.say("· step 7 enqueue: %s lies in %s already: the parked one stays where it is, move it by hand" % (p.name, to))
+                    continue
+                reason = p.with_suffix(".reason")
+                old = reason.read_text(encoding="utf-8", errors="replace").rstrip("\n") if reason.exists() else "%s: no reason was kept" % p.name
+                (to / reason.name).write_text("%s\n%s %s: %s%s, its next cut, which lies in the queue; moved by the finisher "
+                                              "(PREDECESSOR-RETIRED-1). It still counts as an attempt.\n"
+                                              % (old, datetime.now().isoformat(timespec="seconds"), p.name, SUPERSEDED_MARK, own.stem), encoding="utf-8")
+                os.rename(p, to / p.name)
+                reason.unlink(missing_ok=True)
+                self.say("· step 7 enqueue: the first cut %s went from queue/held/parked to queue/held/_superseded with its reason "
+                         "(rows %s; PREDECESSOR-RETIRED-1)" % (p.name, ", ".join(sorted(its)) or "named in `supersedes`"))
+        except Exception as e:  # noqa: BLE001 — the second cut is in the queue
+            self.say("· step 7 enqueue: the first cut was not moved (%s: %s): move it by hand, else the queue may wait for it" % (type(e).__name__, e))
 
     def step_legs(self) -> None:
         if not self.no_legs:
@@ -1201,6 +1583,7 @@ class Finisher:
         if later and not self.no_legs:
             self.say("· step 1 legs: short path — left to the route gate: %s" % ", ".join(later))
         rec = {"legs": self.leg_set(), "patches": self.patch_digests(), "short": self.short, "ran": [], "ended": False}
+        tree = self.leg_tree() if legs and not self.no_legs else None                         # [SAME-TREE-1]
         for leg, (name, cmd, cwd, expect) in [] if self.no_legs else zip(legs, rec["legs"]):
             if leg["name"] in later:
                 continue
@@ -1222,6 +1605,9 @@ class Finisher:
         if legs and not self.no_legs:
             if rec["patches"] != self.patch_digests():
                 raise Red("1 legs", "the patch or a base patch changed while the legs ran — run the legs again")
+            rec["tree"] = tree if tree and tree == self.leg_tree() else None                  # a copy cut anew in between: not told
+            self.step_text_only(rec)                                                          # [LIST-GUARDS-ONCE-1]
+            rec["once"] = dict(self.once)
             rec["ended"] = True
             self.write_legs(rec)
             mark.parent.mkdir(parents=True, exist_ok=True)
@@ -1244,6 +1630,7 @@ class Finisher:
                 raise Red("1 legs", "--no-legs, but the legs ran on patch %s and the patch is now %s — run the legs "
                           "again on this patch" % (ran_on[:8], now[:8]))
             rec = self.read_legs()
+            self.once.update({k: v for k, v in (rec.get("once") or {}).items() if isinstance(v, str)})
         self.legs_ran = rec["ran"]
         said = {r["name"]: r["said"] for r in self.legs_ran}
         for leg in legs:
@@ -1550,7 +1937,7 @@ class Finisher:
         got = "; ".join("%s exit %d%s%s" % (r["name"], r["exit"], ", as it must" if r["expect"] == "fail" else "",
                                             " — " + r["said"] if r["said"] else "") for r in self.legs_ran)
         n = len(self.older_ran)
-        older = "no older test" if not n else "no other older test; %s older safety check%s ran: %s" % (
+        older = ("no older test but those a line below names" if self.once else "no older test") if not n else "no other older test; %s older safety check%s ran: %s" % (
             "one" if n == 1 else n, "" if n == 1 else "s", ", ".join(self.older_ran))
         dry = [said + " (George 2026-12-25 09:57 ET \"q98-15 yes\", D-S7CORE98-09): the type check and the route's own new tests "
                "ran, %s (%s); scripts/pre_queue.py read the patch: %s." % (older, got, self.short_why)]
@@ -1746,6 +2133,7 @@ class Finisher:
         ran = [r["name"] for r in self.legs_ran]                # [NO-LEGS-RAN-RECORD-1] no log of a leg that did not run
         self.reuse_lines("2 autofill", ran + self.drywhen_ran)
         self.flaky_lines("2 autofill", ["guards"] + ran + self.drywhen_ran)
+        self.once_lines("2 autofill")                           # [LIST-GUARDS-ONCE-1]
         if self.short:                                          # [FINISH-SHORT-PATH-1]
             self.name_gate_tests("2 autofill", self.words(self.work / "gate-tests.txt"))
         review = self.autofill("2 autofill")
@@ -1773,6 +2161,8 @@ class Finisher:
             raise Red("3 pin", "the patch does not apply at live %s %s%s — %s (re-cut on live main)"
                       % (ref, self.main_sha[:8], " + %d base patch(es)" % len(self.s["base_patches"])
                          if self.s["base_patches"] else "", out.strip()[-200:]))
+        self.merged_tests(repo, ref)                                         # [MERGED-TESTS-ONCE-1]
+        self.once_lines("3 pin")
         review = self.autofill("3 pin")
         if review and self.short:                                            # [FINISH-SHORT-PATH-1]
             self.name_gate_tests("3 pin", review)
@@ -2082,6 +2472,7 @@ class Finisher:
         if rc != 0:
             raise Red("7 enqueue", "queue_daemon enqueue exit %d — %s" % (rc, out.strip()[-200:]))
         self.say("· step 7 enqueue: prefire --enqueue exit 0; enqueued %s (rows %s)" % (dest.name, ", ".join(nums)))
+        self.retire_first_cut(nums)                                 # [PREDECESSOR-RETIRED-1]
 
     def run(self) -> int:
         """[FINISH-SINGLE-RUN-1] the run lock first: another live run of this brief ⇒ one ⊘ line, exit 4, nothing run,
@@ -2126,6 +2517,7 @@ class Finisher:
                 self.step_draft()
                 files = self.row_files()
                 self.merged_since()                                 # [MERGED-SINCE-CUT-1]
+                self.draft_before_mint()                            # [PREDECESSOR-RETIRED-1]
                 self.say("DRY: would mint %d row(s) (%s), wait >= %d s after the newest Kanban bump, write %s, run "
                          "prefire --enqueue and enqueue — nothing minted, written or enqueued"
                          % (len(files), ", ".join(str(f) for f in files), self.s["min_gap_s"],
@@ -2136,6 +2528,7 @@ class Finisher:
             self.merged_since()                                     # [MERGED-SINCE-CUT-1]
             if not self.given_rows:
                 self.stop_check("5 mint")
+            self.draft_before_mint()                                # [PREDECESSOR-RETIRED-1]
             nums = self.step_mint()
             self.stage("minted rows %s" % ", ".join(nums))
             self.step_wait()

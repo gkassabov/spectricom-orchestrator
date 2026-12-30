@@ -1329,6 +1329,17 @@ GO_WORDS = ("go", "approve", "approved", "approves", "agree", "agreed", "agrees"
 _GO_PLACEHOLDER = re.compile(r'\b(?:%s)\b' % "|".join(
     r"\s+".join(map(re.escape, w.split())) for w in sorted(GO_PLACEHOLDERS, key=len, reverse=True)), re.IGNORECASE)
 _GO_TEMPLATE = re.compile(r'<[^<>\n]*>|\{[^{}\n]*\}')
+# [GO-LINE-HOLD-1] (list row 136; George 2026-12-26 17:33 ET, D-S7CORE100-04 "refuse any build whose approval line says "hold""; S7-CORE-99
+# Lane OR101, S7-CORE-102 Lane WV108; only adds a refusal): "HOLD — D-S7CORE93-14 …" passed as a go for its ruling id, and a build that
+# touches no protected path was never asked at all. Now a hold in the approval line refuses every build. It says "hold" when HOLD, HELD
+# or ON HOLD stands in capitals anywhere; or, in any letters, hold, held or on hold is the state of the line: at its head, or right after
+# a dash, comma, full stop, bracket or the like (with now, but, put, is … between) and followed by the end, a mark, a number, or until,
+# for, since, pending … A sentence about a hold is none ("A hold on Sign is added", "The hold is lifted", "a value on hold waits too"),
+# nor is an id that carries the word (LAB-HOLD-1), nor what stands in quotes or code marks: George's own words and names.
+_GO_HOLD = re.compile(
+    r"(?<![\w-])(?:HOLD|HELD|HOLDING|ON[ -]HOLD)(?![\w-])"
+    r"|(?i:(?:\A|[—–·,;:(.!|/]\s?|\s-\s)[\s*_]*(?:(?:now|currently|put|is|this is|this|but|still|and|to be|please|again)\s+)*"
+    r"(?:on[ -]?hold|hold|held)\b(?=[\s*_]*(?:\Z|[—–·,;:.!?)|/-]|\d|(?:until|till|for|pending|because|since|while|awaiting|it|this)\b)))")
 # [PREFIRE-ASK-NOT-GO-1] Kanban 1052, L-584, rule (p): an ask is not a go — "ASK OPX3-MN … Rec: go" passed 1050's prefire.
 # Outside George's quoted words, code spans and ids, an ask word refuses a go text that carries no timed quote of George;
 # a go that quotes George with a time ("… 12:38 "go on 690", in reply to Gemma's ask …") still passes.
@@ -1669,6 +1680,9 @@ def _go_text_problem(text: str) -> Optional[str]:
     m = _GO_TEMPLATE.search(rest)
     if m:
         return "template marker '%s'" % m.group(0)
+    held = _hold_said(text)                                             # [GO-LINE-HOLD-1]
+    if held:
+        return "it says '%s'" % held
     m = _GO_ASK.search(_GO_ID.sub(" ", rest))
     if m and not (_GO_TIME.search(t) and _GO_QUOTED.search(t)):
         return "placeholder '%s'" % m.group(0)
@@ -1691,6 +1705,28 @@ def _go_clause(line: str, start: int, end: int) -> str:
             return line[start:i]
         i += 1
     return line[start:]
+
+
+def _hold_said(text: str) -> Optional[str]:
+    """[GO-LINE-HOLD-1] the word by which an approval line says that the build is held, or None."""
+    rest = _GO_SPAN.sub(" ", text or "")
+    m = _GO_HOLD.search(rest) or _GO_HOLD.search(_GO_ID.sub(" ", rest))
+    return m.group(0).strip(" \t*_:;,.()·|/!–—-") if m else None
+
+
+def go_line_hold(filepath: Path) -> Optional[tuple[str, str]]:
+    """[GO-LINE-HOLD-1] (the approval line that says hold, the word), or None. Every '## George go:' line; when there is none, the clause of the
+    '## Briefs:' / '## Spec reference:' line that is read as his go (_judge_george_go)."""
+    text = _read(filepath)
+    lines = [(m.group(0).strip(), m.group("text")) for m in _GEORGE_GO_LINE.finditer(text)]
+    if not lines:
+        for line in _GO_HEADERS.finditer(text):
+            g = _GEORGE_GO.search(line.group(0))
+            if g:
+                span = _go_clause(line.group(0), g.start(), g.end())
+                lines = [(span.strip(), span)]
+                break
+    return next(((line, word) for line, said in lines for word in [_hold_said(said)] if word), None)
 
 
 def _judge_george_go(filepath: Path) -> tuple[Optional[str], Optional[str], Optional[str]]:
@@ -1730,7 +1766,12 @@ def george_go(filepath: Path) -> Optional[str]:
 
 
 def check_george_go(filepath: Path, paths: Optional[list[str]]) -> OpexVerdict:
-    """OPX-3. ALLOWED FILES naming a never-autonomous path ⇒ the brief carries a George go."""
+    """OPX-3. ALLOWED FILES naming a never-autonomous path ⇒ the brief carries a George go. [GO-LINE-HOLD-1] Before that, whatever the
+    paths: a brief whose approval line says hold is refused."""
+    held = go_line_hold(filepath)
+    if held:
+        return OpexVerdict(False, "OPX-3 ❌ GO-LINE-HOLD — the approval line says '%s': '%s'; a build that is held does not go "
+                                  "(D-S7CORE100-04). When it may go, the line says so without that word" % (held[1], held[0][:100]))
     early = _unjudged("OPX-3", filepath, paths)
     if early:
         return early
@@ -2910,6 +2951,9 @@ def handback_name_problems(filepath: Path) -> list[str]:
 # ended by a signal and names no failing test ([NO-VERDICT-NO-ATTEMPT-1], George 2026-12-25 20:31 ET Q98-45; the queue stops on it
 # as before, queue_daemon.KILLED_LEG). Per row, across stems (t3r1 → t3r1r → …). PREFIRE_REFIRE_CAP=off
 # skips it.
+# [PREDECESSOR-RETIRED-1] (S7-CORE-102, Kanban 2851): a parked red that finish_route.py moved to queue/held/_superseded, because its next
+# cut lies in the queue, counts as before; its reason carries SUPERSEDED_MARK. What was put there by hand never counted and does not now.
+SUPERSEDED_MARK = "SUPERSEDED by "
 REFIRE_ENV = "PREFIRE_REFIRE_CAP"
 REFIRE_CAP = 2
 REFIRE_RULING = 'REFIRE-CAP-2 (H-2), George 2026-12-10 23:49 ET "h2 2 failed attempts"'
@@ -3011,6 +3055,15 @@ def _parked_out_of_time(brief: Path) -> bool:
         return False
 
 
+def _superseded_by_next_cut(brief: Path) -> bool:
+    """[PREDECESSOR-RETIRED-1] finish_route.py moved it here when its next cut was enqueued (its reason says so)."""
+    try:
+        text = brief.with_suffix(".reason").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "%s: %s" % (brief.name, SUPERSEDED_MARK) in text
+
+
 def failed_attempts(filepath: Path) -> dict[str, list[str]]:
     """{row: [evidence, …]} — the failed attempts at each Kanban row the brief names (see REFIRE above)."""
     rows = kanban_rows(filepath)
@@ -3018,7 +3071,8 @@ def failed_attempts(filepath: Path) -> dict[str, list[str]]:
     if not rows:
         return out
     seen: set[str] = set()
-    for tray, kind in ((QUEUE_DIR / "held" / "parked", "parked"), (QUEUE_DIR / "failed", "failed")):
+    for tray, kind in ((QUEUE_DIR / "held" / "parked", "parked"), (QUEUE_DIR / "failed", "failed"),
+                       (QUEUE_DIR / "held" / "_superseded", "superseded")):
         for p in sorted(tray.glob("*.md")) if tray.is_dir() else []:
             if p.name in seen or regate_line(p) is not None:
                 continue
@@ -3029,6 +3083,10 @@ def failed_attempts(filepath: Path) -> dict[str, list[str]]:
                 if _parked_out_of_time(p):
                     continue
                 why = f"{p.stem} (parked red, queue/held/parked/)"
+            elif kind == "superseded":                                 # [PREDECESSOR-RETIRED-1]
+                if not _superseded_by_next_cut(p) or _parked_out_of_time(p):
+                    continue
+                why = f"{p.stem} (parked red, its next cut was queued: queue/held/_superseded/)"
             else:
                 final, log = last_final_status(p.stem, queue_header(p).get("repo"))
                 if not final or _PRODUCT_RED not in final:
