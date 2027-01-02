@@ -2167,6 +2167,56 @@ def red_main_unsaid(briefs: list, reason: Optional[str], red: Optional[dict]) ->
     return out
 
 
+# ── [RED-ON-MAIN-LIFTS-1] (PL-1; George 2027-01-01 10:24 ET "Tf5 pl1 : yes"; S7-CORE-102 Lane WV113) ────────────────────
+# On 2026-12-31 at 09:11 the red of 0000000dm2 (order-doors-listed-1) paused the queue; its repair was merged at 09:44, the
+# pause was lifted by hand on 2027-01-01 at 09:33, and the full test of that night was put off. Now, while the daemon is paused
+# `red-on-main:<brief>`, a main that has moved on from the commit that was red is asked once: does the test the pause
+# names run there, alone, and pass? Then the pause lifts itself, with one line in the log and one push to George. It stays
+# when no test is named, the test is red or was not run there, main does not hold the red commit, no finished full test
+# is on record, or the last full test found another new red: a unit test among them is asked on the new main too; a live
+# one counts as mended when a build merged since ran that very file green in its own gate, on record by name and commit
+# (sit-archive/orchestrator-sit-log.json `green`), and keeps the pause until the next full test else. Only this pause: two-product-reds, safety-red,
+# stop-on-failure, executor-auth, an operator's pause and the consecutive cap are as they were.
+# The nightly full test runs through a red-on-main pause. ORCH_RED_MAIN_LIFTS=off ⇒ neither.
+RED_MAIN_LIFTS_VAR = "ORCH_RED_MAIN_LIFTS"
+RED_MAIN_LIFTED_KIND = "red-main-lifted"
+NAMED_TESTS_WALL_S = 1800
+_RED_MAIN_SAYS = re.compile(r"already-red-on-main \((?P<files>[^()]+?) fail\(s\) at merge-base (?P<sha>[0-9a-f]{7,40}) too\b")
+
+
+def red_main_lifts_off() -> bool:
+    return os.environ.get(RED_MAIN_LIFTS_VAR, "").strip().lower() == "off"
+
+
+def red_main_named(red: Optional[dict]) -> tuple:
+    """(the test files the red verdict names, the commit they were red on), from the gate's own words; ([], "") else."""
+    m = _RED_MAIN_SAYS.search(str((red or {}).get("error") or ""))
+    files = [f.strip() for f in m.group("files").split(",")] if m else []
+    return (files, m.group("sha")) if files and all(prefire.is_test_path(f) for f in files) else ([], "")
+
+
+def red_main_others(state: dict, named: list) -> tuple:
+    """The new reds of the last full test that the pause does not name: (live ones, unit ones, why it cannot be told)."""
+    if not state.get("finished_at") or state.get("outcome") not in ("PASS", "NEW FAILURES"):
+        return [], [], "no finished full test is on record"
+    sit, unit = (sorted({str(f) for f in ((state.get(leg) or {}).get("new") or [])} - set(named)) for leg in ("sit", "unit"))
+    return sit, unit, ""
+
+
+def red_main_mended(entries, live: list, tested: str, tip: str, holds: Callable) -> dict:
+    """{live red: the commit on which a build's own gate ran that file green}, from the gate's log: a commit that holds the
+    one the full test ran on, is not that one, and is held by the main of now. holds(a, b): does commit b hold commit a?"""
+    out = {}
+    for e in reversed(entries if isinstance(entries, list) else []):
+        green = e.get("green") if isinstance(e, dict) and e.get("passed") is True else None
+        if not isinstance(green, dict) or not green.get("sha") or not isinstance(green.get("files"), list):
+            continue
+        new = [f for f in live if f not in out and f in green["files"]]
+        if new and tested and green["sha"] != tested and holds(tested, green["sha"]) and holds(green["sha"], tip):
+            out.update({f: green["sha"] for f in new})
+    return out
+
+
 def red_main_unsaid_line(names: list) -> str:
     return ("⚠ main is red and %s (tests only, P0 / P1) waits for want of its line `## Red-on-main fix: <the red test file>`"
             % ", ".join(names)) if names else ""
@@ -3412,6 +3462,7 @@ class QueueDaemon:
         # [RED-MAIN-LANE-1] the red-on-main verdict the queue is paused on ({brief, repo, error, at}; persisted), the
         # brief firing through that pause (None when none), and the briefs already said not to qualify.
         self.red_on_main = None
+        self._lift_asked, self._lift_green = None, None     # [RED-ON-MAIN-LIFTS-1] what was judged last; the green main
         self.red_lane = None
         self._red_lane_said = {}
         # [ORCH-RESUME-GUARD-1] each George-only pause lifted by owner-resume: {id, pause, stop, by, words, requested_at,
@@ -4137,6 +4188,89 @@ class QueueDaemon:
                 self._red_lane_said[brief.name] = problems
         return False
 
+    def _red_main_lift_step(self) -> bool:
+        """[RED-ON-MAIN-LIFTS-1] (PL-1) while paused red-on-main: True when the pause has lifted itself. Judged once for
+        each new main, and again when a full test has finished since; a reason to stay is said once."""
+        reason, rom = self.paused_reason or "", self.red_on_main or {}
+        if (red_main_lifts_off() or self.status != "paused" or not reason.startswith(RED_ON_MAIN_PREFIX)
+                or rom.get("brief") != reason[len(RED_ON_MAIN_PREFIX):]):
+            return False
+        name, since = str(rom.get("repo") or ""), self.paused_at
+        repo = repo_route(name) if name else None
+        named, was = red_main_named(rom)
+        tip = _ca_git(repo.path, "rev-parse", f"refs/heads/{repo.merge_target}") if repo else None
+        if not tip or (was and tip.startswith(was)):
+            return False                             # main has not moved: nothing to ask
+        full = _read_json(ORCH_DIR / "state" / f"{FULL_GATE_PREFIX}{_marker_slug(name)}.json")
+        asked = (reason, since, tip, full.get("finished_at"))
+        if asked == self._lift_asked or self._fire_locks(name):
+            return False
+
+        def stays(why: str) -> bool:
+            self._lift_asked = asked
+            print(f"[QUEUE] ⏸ {reason}: {name} {repo.merge_target} is {tip[:7]} now, and the pause stays — {why}")
+            return False
+
+        if not named:
+            return stays("the verdict names no test file")
+        def holds(a: str, b: str) -> bool:
+            at = _ca_git(repo.path, "rev-parse", f"{a}^{{commit}}")
+            return bool(at) and _ca_git(repo.path, "merge-base", at, b) == at
+
+        if not holds(was, tip):
+            return stays(f"{tip[:7]} does not hold {was}, where the test was red")
+        live, unit, unknown = red_main_others(full, named)
+        mended = {}
+        if live:
+            try:
+                entries = json.loads((ORCH_DIR / "sit-archive" / "orchestrator-sit-log.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                entries = []
+            mended = red_main_mended(entries, live, str(full.get("sha") or ""), tip, holds)
+            live = [f for f in live if f not in mended]
+        if live or unknown:
+            return stays(unknown or f"the full test of {str(full.get('finished_at'))[:16]} found another new red, a live "
+                                    f"test: {', '.join(live[:3])}" + (f" +{len(live) - 3} more" if len(live) > 3 else "")
+                         + "; no gate of a build merged since has it on record as green")
+        ask = tuple(named + unit)
+        if self._lift_green != (tip, ask):
+            print(f"[QUEUE] 🔎 {reason}: main moved from {was} to {tip[:7]} — {', '.join(ask)} runs there, alone")
+            rc, said = self._run_named_tests(name, tip, list(ask))
+            if rc != 0:
+                return stays(said)
+            self._lift_green = (tip, ask)
+            print(f"[QUEUE] 🔎 {said}")
+        self._poll_control()                         # a pause or a stop given meanwhile wins
+        if (self.status, self.paused_reason, self.paused_at) != ("paused", reason, since):
+            return False
+        if _ca_git(repo.path, "rev-parse", f"refs/heads/{repo.merge_target}") != tip:
+            return False                             # main moved again: the next pass asks the new one
+        with self.lock:
+            self.status = "running"
+            self.paused_reason = self.paused_at = None
+            self.red_on_main = None
+            self._clear_pause_notice()
+            self._save_state()
+        line = (f"The pause {reason} (since {str(since)[:16]}) lifted itself: {', '.join(named)} was red on {was} and is green "
+                f"on {name} {repo.merge_target} {tip[:7]}."
+                + "".join(f" {f}, red in the last full test, was green in the gate of {s[:7]}." for f, s in sorted(mended.items()))
+                + f" The queue runs again ({len(self._scan_queue())} waiting)")
+        print(f"[QUEUE] ▶ {line}")
+        print(f"[QUEUE] 🔔 {owner_push(RED_MAIN_LIFTED_KIND, line, key=f'{RED_MAIN_LIFTED_KIND}:{reason}:{since}')}")
+        return True
+
+    def _run_named_tests(self, repo: str, sha: str, files: list) -> tuple:
+        """[RED-ON-MAIN-LIFTS-1] `orchestrator.py named-tests`: (its exit code, its last line)."""
+        env = {k: v for k, v in os.environ.items() if k != "ANTHROPIC_API_KEY"}
+        try:
+            r = subprocess.run([sys.executable, "-u", str(ORCH_DIR / "orchestrator.py"), "named-tests", "--repo", repo, "--sha",
+                                sha, *files], cwd=str(ORCH_DIR), env=env, capture_output=True, text=True,
+                               timeout=NAMED_TESTS_WALL_S)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 2, f"the named test was not run there ({type(e).__name__})"
+        said = [x for x in (r.stdout or "").splitlines() if x.startswith("named-tests ")]
+        return (r.returncode, said[-1]) if said else (r.returncode or 2, f"the named test was not run there (exit {r.returncode})")
+
     def _end_red_lane(self, batch_name: Optional[str] = None, exit_code: Optional[int] = None):
         """[RED-MAIN-LANE-1] The lane brief ended (or left queue/): the queue is paused again — with the reason its own
         red gave, else the red-on-main reason it fired through. Resuming stays a person's act."""
@@ -4651,6 +4785,8 @@ class QueueDaemon:
             self._dry_step()                                         # [QUEUE-DRY-LINE-1]
             self._finish_red_step()                                  # [FINISH-RED-WAKE-1]
             self._empty_after_red_step()                             # [QUEUE-EMPTY-AFTER-RED-1]
+            if self._red_main_lift_step():                           # [RED-ON-MAIN-LIFTS-1]
+                continue
             if self.status == "paused" and not self._red_lane_step():   # [RED-MAIN-LANE-1]
                 self._full_gate_step()   # [ORCH-GATE-COST-1] D4: says a window missed while paused; never runs one
                 time.sleep(PAUSED_POLL_S)
@@ -4999,8 +5135,11 @@ class QueueDaemon:
 
     def _nightly_through_pause(self) -> bool:
         """[EXECUTOR-AUTH-WATCH-1] George 2026-12-10 15:55 ET G-1: the nightly full gate needs no executor, so a pause
-        on executor-auth:<brief> does not skip it (12-10 02:30 was skipped "daemon paused"). Every other pause still
-        defers it. ORCH_NIGHTLY_ON_AUTH_PAUSE=off ⇒ as before."""
+        on executor-auth:<brief> does not skip it (12-10 02:30 was skipped "daemon paused"). ORCH_NIGHTLY_ON_AUTH_PAUSE=off
+        ⇒ as before. [RED-ON-MAIN-LIFTS-1] (PL-1) nor does a red-on-main pause: what is red on main is what it shows.
+        Every other pause still defers it."""
+        if self.status == "paused" and str(self.paused_reason or "").startswith(RED_ON_MAIN_PREFIX):
+            return not red_main_lifts_off()
         if os.environ.get(NIGHTLY_ON_AUTH_PAUSE_VAR, "").strip().lower() == "off":
             return False
         return self.status == "paused" and str(self.paused_reason or "").startswith("executor-auth:")
@@ -5215,7 +5354,9 @@ class QueueDaemon:
             rec.update(ran_day=today, deferred_day=None, deferred=None, deferred_kind=None)
             if self.status != "running":   # [EXECUTOR-AUTH-WATCH-1] only _nightly_through_pause lets a pause get here
                 print(f"[QUEUE] 🌙 full-gate {repo}: running through the pause ({self.paused_reason}) — the full gate "
-                      f"needs no executor; nothing else fires ({NIGHTLY_ON_AUTH_PAUSE_VAR}=off stops this)")
+                      f"needs no executor; nothing else fires "
+                      f"({RED_MAIN_LIFTS_VAR if self.paused_reason.startswith(RED_ON_MAIN_PREFIX) else NIGHTLY_ON_AUTH_PAUSE_VAR}"
+                      f"=off stops this)")
             self._stranded_prestep()                     # [LANE-STRANDED-LINE-1]
             self._run_full_gate(repo, hhmm)
             return True

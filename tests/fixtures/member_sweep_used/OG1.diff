@@ -1,0 +1,48 @@
+diff --git a/src/lib/clinical/clinician-reasons.ts b/src/lib/clinical/clinician-reasons.ts
+index eb536c28..27e0d298 100644
+--- a/src/lib/clinical/clinician-reasons.ts
++++ b/src/lib/clinical/clinician-reasons.ts
+@@ -132,13 +132,16 @@ export interface OverrideIssueInput {
+   finding?: string;
+   /** Passed by a press alone (OVERRIDE_NO_REASON_EXTENSION). */
+   noReason?: boolean;
++  /** The order on file the reason is about, which is not the one it let through (`MedicationRequest/<id>`). */
++  about?: string;
+ }
+ 
+ /** The carrier of one override. Its identifier is the decision's key, so writing it twice finds the same issue. */
+ export async function overrideIssue(input: OverrideIssueInput): Promise<DetectedIssue> {
+   const { annotation } = input;
+   const author = annotation.authorReference as Reference<Practitioner> | undefined;
+-  const material = clinicianReasonKeyMaterial(input.patient, annotation.text, author?.reference, annotation.time);
++  // Two orders on file and one wording: two reasons.
++  const material = clinicianReasonKeyMaterial(input.patient, input.about ? `${annotation.text} ${input.about}` : annotation.text, author?.reference, annotation.time);
+   return {
+     resourceType: 'DetectedIssue',
+     identifier: [{ system: CLINICIAN_REASON_IDENTIFIER_SYSTEM, value: await clinicianReasonKey(material) }],
+@@ -149,6 +152,7 @@ export async function overrideIssue(input: OverrideIssueInput): Promise<Detected
+     ...(annotation.time ? { identifiedDateTime: annotation.time } : {}),
+     ...(author ? { author } : {}),
+     implicated: input.implicated,
++    ...(input.about ? { evidence: [{ detail: [{ reference: input.about }] }] } : {}),
+     detail: overridePrefix(input.alert),
+     mitigation: [
+       {
+@@ -194,6 +198,8 @@ export interface OrderOverride {
+   finding?: string;
+   /** Passed by a press alone (OVERRIDE_NO_REASON_EXTENSION). */
+   noReason?: boolean;
++  /** The order on file the reason is about (OverrideIssueInput.about). */
++  about?: string;
+ }
+ 
+ /** The reasons of one order, stored; `link` names the order on each once it is there, and can be asked again. */
+@@ -211,7 +217,7 @@ export async function storeReasons(medplum: MedplumClient, patient: string, over
+   if (overrides.length === 0) return { issues: () => [], link: async () => undefined };
+   const entries: BundleEntry[] = await Promise.all(
+     overrides.map(async (o) => {
+-      const { implicated: _none, ...issue } = await overrideIssue({ alert: o.alert, annotation: o.annotation, patient, implicated: [], ...(o.finding ? { finding: o.finding } : {}), ...(o.noReason ? { noReason: true } : {}) });
++      const { implicated: _none, ...issue } = await overrideIssue({ alert: o.alert, annotation: o.annotation, patient, implicated: [], ...(o.finding ? { finding: o.finding } : {}), ...(o.noReason ? { noReason: true } : {}), ...(o.about ? { about: o.about } : {}) });
+       const key = issue.identifier?.[0];
+       return {
+         fullUrl: `urn:uuid:${crypto.randomUUID()}`,

@@ -70,6 +70,7 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
          "route-died": "Spectricom: a route died with its process",
          "build-red": "Spectricom: a build ended red (Gemma's step)",
          "queue-empty": "Spectricom: the queue is empty after a red build and a cleared brief waits (Gemma's step)",
+         "red-main-lifted": "Spectricom: main is green again, the queue runs",
          "test": "Spectricom: owner alert test"}
 # [CAP-STALL-ALERT-1] kinds that are a Gemma step, not a George-only stop: recorded for Gemma's tick, never toasted on
 # George's desktop (rule #6: the max-consecutive reset is Gemma's; only named-go items reach George).
@@ -87,6 +88,7 @@ KINDS = {"owner-stop": "Spectricom: a stop only you can lift",
 # the queue was dead about 7 h and nobody was told, because nightly-missed was record only and no Gemma was running to
 # read it. outage, nightly-missed and route-died are shown on the desktop; OUTAGE_PUSH=off makes nightly-missed record
 # only again (the other two are then not pushed at all).
+# [RED-ON-MAIN-LIFTS-1] (PL-1) red-main-lifted: a red-on-main pause lifted itself; shown on the desktop, as George asked.
 OUTAGE_VAR = "OUTAGE_PUSH"
 # [QUEUE-EMPTY-AFTER-RED-1] S7-CORE-102: build-red / queue-empty are the main session's to act on, record only.
 RECORD_ONLY_KINDS = frozenset({"lane-silent", "lane-gap", "gemma-step", "gate-new-kind", "clock-step", "safety-parked",

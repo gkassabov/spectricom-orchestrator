@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright Spectricom
+
+// RM-I-048 · PROTOCOL-STATE-1a (F-01, F-02) — the member's view of her care plan, derived at read.
+//
+// Each step reads as one state — done · in progress · upcoming · waiting · needs consent — and the plan as paused or
+// not, from facts already stored on the plan: the steps' statuses, the plan's status, a step's `phase-gate` and its
+// tier-consent hold. A waiting step names what it waits on (ruleConditionInput: her test, her questionnaire, or her
+// clinician's review) and its review date. Nothing here judges a condition: the gate's verdict is reached on the
+// clinician's client, against results she may not have been released, so she is given the gate's structure and
+// never its verdict (SDLC D2). Nothing is written back: the stored plan stays the one owner (D1).
+//
+// MEMBER-PORTAL-TRUTH-2 (D-S7CORE45-07) — a step reads `ordered` when the order the caller's link found for it is placed:
+// active, intent `order`, not a decline (ordersAStep). A plan's own `plan` request never is; a done step stays done.
+//
+// projectCarePlanForMember is that view on the way out. The member BFF sends every CarePlan and PlanDefinition it
+// returns through it (server/fhir-proxy.ts), so the clinician's gate conditions, stop rules and hold detail, and a
+// legacy deviation reason, never reach her browser (D-S7CORE21-02, D-S7CORE23-07).
+
+import type { CarePlan, CarePlanActivityDetail, Extension, PlanDefinition, PlanDefinitionAction, Resource, ServiceRequest } from '@medplum/fhirtypes';
+import { isDoNotPerform } from '../../fhir/do-not-perform';
+import { stripClinicianReasons, type ClinicianReasonKind } from '../clinician-reasons';
+import { ruleConditionInput, type RuleConditionInput } from '../longevity/prompt-rules';
+import type { LongevityTier } from '../longevity/types';
+import { isHrtRegimenLine } from '../../cds/hrt-followup-plan-codes';
+import { hrtPlanMemberStep, type HRT_REVIEW_DELTA } from './hrt-plan-member-step';
+import { PHASE_GATE_EXTENSION, readPhaseGate, readTierConsentHold, TIER_CONSENT_HOLD_EXTENSION, type PhaseGate } from './types';
+
+export const MEMBER_STEP_STATES = ['done', 'in-progress', 'upcoming', 'waiting', 'consent-needed', 'ordered'] as const;
+
+export type MemberStepStateKind = (typeof MEMBER_STEP_STATES)[number];
+
+export interface MemberStepState {
+  state: MemberStepStateKind;
+  /** What a waiting step waits on, de-duplicated, in its gate's order; empty in every other state. */
+  waitsOn: RuleConditionInput[];
+  /** A waiting step's review date (YYYY-MM-DD), when its gate carries one. */
+  reviewOn?: string;
+  /** The tier whose consent a step that needs consent waits on. */
+  consentTier?: LongevityTier;
+  /** When an ordered step's order was written (its authoredOn): the day it was ordered, never a day it is due. */
+  orderedOn?: string;
+}
+
+export interface MemberPlanState {
+  /** The plan is on hold. Never why. */
+  paused: boolean;
+  steps: MemberStepState[];
+}
+
+const STATES_WITHOUT_WHY: readonly string[] = ['done', 'in-progress', 'ordered'] satisfies MemberStepStateKind[];
+
+/**
+ * RM-I-048 Inc 2 (AC-048-15) — the states a "why" sentence may explain: every step state but done, in progress and ordered
+ * (US-05: those need none; "Ordered <date>" explains itself, 341n15b R-2), then the plan's paused. Derived from the enum, so a state added to it grows the explanation carrier's
+ * `step-state:` key family with no edit there. Nothing here is member text: the sentences are configured records.
+ */
+export function memberStatesWithWhy(stepStates: readonly string[] = MEMBER_STEP_STATES): string[] {
+  return [...stepStates.filter((state) => !STATES_WITHOUT_WHY.includes(state)), 'paused' satisfies keyof MemberPlanState];
+}
+
+/** What a step's gate becomes on the way to her: `waitsOn` (one per input, JSON) and `reviewOn`. Never a condition. */
+export const MEMBER_STEP_STATE_EXTENSION = 'http://spectricom.com/fhir/StructureDefinition/member-step-state';
+
+export type MemberProjectionWithheld = ClinicianReasonKind | 'phase-gate' | 'tier-consent-hold' | typeof HRT_REVIEW_DELTA;
+
+function memberStepStateExtension(gate: PhaseGate): Extension[] {
+  const keys = [...new Set(gate.gateCondition.map((c) => JSON.stringify(ruleConditionInput(c))))];
+  const parts: Extension[] = [
+    ...keys.map((valueString) => ({ url: 'waitsOn', valueString })),
+    ...(gate.reviewAt ? [{ url: 'reviewOn', valueDate: gate.reviewAt }] : []),
+  ];
+  return parts.length ? [{ url: MEMBER_STEP_STATE_EXTENSION, extension: parts }] : [];
+}
+
+function readMemberStepState(detail: CarePlanActivityDetail | undefined): Pick<MemberStepState, 'waitsOn' | 'reviewOn'> | undefined {
+  const ext = detail?.extension?.find((e) => e.url === MEMBER_STEP_STATE_EXTENSION);
+  if (!ext) return undefined;
+  const parts = ext.extension ?? [];
+  const waitsOn = parts
+    .filter((p) => p.url === 'waitsOn')
+    .flatMap((p): RuleConditionInput[] => {
+      try {
+        const input: unknown = JSON.parse(p.valueString ?? '');
+        return input && typeof input === 'object' && typeof (input as { input?: unknown }).input === 'string' ? [input as RuleConditionInput] : [];
+      } catch {
+        return [];
+      }
+    });
+  const reviewOn = parts.find((p) => p.url === 'reviewOn')?.valueDate;
+  return { waitsOn, ...(reviewOn ? { reviewOn } : {}) };
+}
+
+// One step as she is sent it: its gate replaced by the member-step-state, its hold reduced to the tier. The same
+// object when it carries neither; `withheld` gains one entry per part taken off.
+function memberStep(detail: CarePlanActivityDetail, withheld: MemberProjectionWithheld[]): CarePlanActivityDetail {
+  const gate = readPhaseGate(detail);
+  const holdDetail = !!detail.extension?.some((e) => e.url === TIER_CONSENT_HOLD_EXTENSION && (e.extension ?? []).some((p) => p.url !== 'tier'));
+  if (!gate && !holdDetail) return detail;
+  if (gate) withheld.push('phase-gate');
+  if (holdDetail) withheld.push('tier-consent-hold');
+  const kept = (detail.extension ?? []).flatMap((e): Extension[] => {
+    if (e.url === PHASE_GATE_EXTENSION || (gate && e.url === MEMBER_STEP_STATE_EXTENSION)) return [];
+    if (e.url !== TIER_CONSENT_HOLD_EXTENSION) return [e];
+    const tier = (e.extension ?? []).filter((p) => p.url === 'tier');
+    return tier.length ? [{ ...e, extension: tier }] : [];
+  });
+  const extension = [...kept, ...(gate ? memberStepStateExtension(gate) : [])];
+  const out: CarePlanActivityDetail = { ...detail, extension };
+  if (!extension.length) delete out.extension;
+  return out;
+}
+
+function withoutGate(action: PlanDefinitionAction, withheld: MemberProjectionWithheld[]): PlanDefinitionAction {
+  const before = withheld.length;
+  const nested = action.action?.map((a) => withoutGate(a, withheld));
+  if (action.extension?.some((e) => e.url === PHASE_GATE_EXTENSION)) withheld.push('phase-gate');
+  if (withheld.length === before) return action;
+  const extension = (action.extension ?? []).filter((e) => e.url !== PHASE_GATE_EXTENSION);
+  const out: PlanDefinitionAction = { ...action, extension, ...(nested ? { action: nested } : {}) };
+  if (!extension.length) delete out.extension;
+  return out;
+}
+
+/**
+ * AC-048-05 — a CarePlan or PlanDefinition as a member is sent it. A CarePlan: stripClinicianReasons, then each
+ * step's `phase-gate` replaced by one member-step-state (`waitsOn`, `reviewOn`) and its tier-consent hold reduced to
+ * its `tier`; an HRT follow-up plan's regimen line in her words, less the clinician's review delta (hrtPlanMemberStep). A PlanDefinition: `phase-gate` dropped from every action. Pure and idempotent; the input is never
+ * changed; anything else, or a resource with nothing to take off, is returned as it came.
+ */
+export function projectCarePlanForMember<T extends Resource>(resource: T): { resource: T; withheld: MemberProjectionWithheld[] } {
+  if (resource.resourceType === 'CarePlan') {
+    const stripped = stripClinicianReasons(resource as CarePlan);
+    const withheld: MemberProjectionWithheld[] = [...stripped.withheld];
+    // HPM1 (RM-I-229 Inc-C C2): an HRT follow-up plan's regimen line in her words, never the clinician's review delta.
+    const activity = stripped.resource.activity?.map((a) => {
+      const detail = a.detail && hrtPlanMemberStep(memberStep(a.detail, withheld), withheld);
+      return detail === a.detail ? a : { ...a, detail };
+    });
+    const changed = activity?.some((a, i) => a !== stripped.resource.activity?.[i]) ?? false;
+    const plan = changed ? { ...stripped.resource, activity } : stripped.resource;
+    return { resource: plan as unknown as T, withheld };
+  }
+  if (resource.resourceType === 'PlanDefinition') {
+    const withheld: MemberProjectionWithheld[] = [];
+    const action = (resource as PlanDefinition).action?.map((a) => withoutGate(a, withheld));
+    return { resource: (withheld.length ? { ...resource, action } : resource) as T, withheld };
+  }
+  return { resource, withheld: [] };
+}
+
+/** D-S7CORE45-07 — a request that can order a step: active, intent `order`, not a decline. A `plan` request never does. */
+export function ordersAStep(sr: ServiceRequest): boolean {
+  return sr.intent === 'order' && sr.status === 'active' && !isDoNotPerform(sr);
+}
+
+function stepState(detail: CarePlanActivityDetail | undefined, current: boolean, order: ServiceRequest | undefined): MemberStepState {
+  const status = detail?.status;
+  if (status === 'completed' || status === 'cancelled') return { state: 'done', waitsOn: [] };
+  if (order && ordersAStep(order)) return { state: 'ordered', waitsOn: [], ...(order.authoredOn ? { orderedOn: order.authoredOn } : {}) };
+  if (!current) return { state: 'upcoming', waitsOn: [] };
+  const consentTier = readTierConsentHold(detail)?.tier;
+  if (consentTier) return { state: 'consent-needed', waitsOn: [], consentTier };
+  const gate = readMemberStepState(detail);
+  if (gate && gate.waitsOn.length > 0) return { state: 'waiting', ...gate };
+  return { state: status === 'in-progress' ? 'in-progress' : 'upcoming', waitsOn: [] };
+}
+
+/**
+ * AC-048-01 — the plan's steps as the member reads them. `done` = completed or cancelled; then `ordered` when the step's
+ * order (`stepOrders[i]`, as the caller's link found it) is placed (ordersAStep); the step the plan is in
+ * (its first open step, as phase-gates.ts currentPhaseIndex picks it, a medicine skipped) is `consent-needed` when it carries a hold, else `waiting` when its gate has a condition, else
+ * `in-progress` or `upcoming` from its own status; every later step is `upcoming`. `paused` = the plan is on hold.
+ * HRT-PLAN-MEMBER-STEP-STATE-1 (bundle HUB1) — a regimen line of her HRT plan (isHrtRegimenLine: a medicine she takes, never
+ * completed) is never the step the plan is in, so her monitoring step reads its own state; the line itself reads `upcoming`
+ * here and her card shows it no state (CarePlanMemberCard).
+ * Read from a raw or an already projected plan alike (the same answer).
+ */
+export function memberStepStates(carePlan: CarePlan, stepOrders: readonly (ServiceRequest | undefined)[] = []): MemberPlanState {
+  const plan = projectCarePlanForMember(carePlan).resource;
+  const current = (plan.activity ?? []).findIndex(
+    (a) => a.detail?.status !== 'completed' && a.detail?.status !== 'cancelled' && !isHrtRegimenLine(a.detail),
+  );
+  return { paused: plan.status === 'on-hold', steps: (plan.activity ?? []).map((a, i) => stepState(a.detail, i === current, stepOrders[i])) };
+}

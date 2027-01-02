@@ -237,6 +237,7 @@ repos:
       - "src/lib/cache/__tests__/write-invalidation-invariants.test.ts"
       - "src/lib/cds/__tests__/interrupt-floor-guard.test.ts"
       - "src/lib/cds/__tests__/meds-surface-invariants.test.ts"
+      - "src/lib/cds/__tests__/order-doors-listed-1.test.tsx"
       - "src/lib/cds/care-gaps/__tests__/longevity-programme-surfaces.test.tsx"
       - "src/lib/clinical/__tests__/clinician-reasons.test.ts"
       - "src/lib/clinical/__tests__/previsit-yorsie-retired.test.ts"
@@ -446,6 +447,9 @@ repos:
              "src/lib/fhir/member-*.ts", "docs/portal-read-map.md", "docs/portal-release-map.md",
              "scripts/gen-member-allowlist.ts", "scripts/gen-member-release-map.ts"]
       from: ["server/fhir-proxy.ts"]
+      # TF-5 (George 2027-01-01 10:24 ET "Tf5 pl1 : yes"): a file that is here only because the proxy imports it sweeps when
+      # the change reaches code the proxy uses, or when that cannot be told. ORCH_MEMBER_READ_USED=off = every change does.
+      from_used_only: true
       markers: ["member-sit-views", "Spectricom Member", "buildMemberAccessPolicy"]
     # PREFIRE-MEMBER-POLICY-SIT-SWEEP-1 (L-847; George 2026-12-16 21:41 ET "agree with all recs"; RA-3): a patch changing
     # the member policy source (these globs, or a non-test file holding `symbol` at main) shows in its DRY RUN a

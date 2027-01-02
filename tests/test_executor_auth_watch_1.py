@@ -242,7 +242,7 @@ class TestW5Nightly:
         assert night.d.status == "paused" and night.d.paused_reason == AUTH_PAUSE, "the pause itself stands"
 
     @pytest.mark.parametrize("reason", ["operator", "executor-check:x.md — BLOCKED(environment)",
-                                        "red-on-main:x.md", "safety-red:demotion-self-merge:cmp:main"])
+                                        "two-product-reds:x.md,y.md", "safety-red:demotion-self-merge:cmp:main"])
     def test_every_other_pause_still_defers_it(self, night, reason):
         assert night.paused(reason) is False and night.events == []
 

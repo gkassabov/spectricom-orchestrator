@@ -1,0 +1,59 @@
+diff --git a/src/lib/clinical/clinician-reasons.ts b/src/lib/clinical/clinician-reasons.ts
+index 27e0d2980982f1a15ff4907c95d791e1c01d2136..7dc413861d27f66dde8a508f30fe7f6475b35853 100644
+--- a/src/lib/clinical/clinician-reasons.ts
++++ b/src/lib/clinical/clinician-reasons.ts
+@@ -84,6 +84,8 @@ export const CLINICIAN_REASON_IDENTIFIER_SYSTEM = 'urn:spectricom:clinician-reas
+ export const OVERRIDE_FINDING_EXTENSION = 'urn:spectricom:ext:override-finding';
+ /** Beside it: the finding was passed by a press alone, as its check allows; no reason was asked or typed. */
+ export const OVERRIDE_NO_REASON_EXTENSION = 'urn:spectricom:ext:override-no-reason-asked';
++/** REASON-FACTS-1: beside the finding, what it said when it was answered (cds/finding-facts.ts): the key names records, and a record can change. */
++export const OVERRIDE_FACTS_EXTENSION = 'urn:spectricom:ext:override-facts';
+ 
+ export type OverrideAlert = 'drug-interaction' | LegacyAlert;
+ 
+@@ -130,6 +132,8 @@ export interface OverrideIssueInput {
+   implicated: Reference[];
+   /** The key of the finding it answers; absent on a door that keeps none. */
+   finding?: string;
++  /** What the finding said then (OVERRIDE_FACTS_EXTENSION). */
++  facts?: string;
+   /** Passed by a press alone (OVERRIDE_NO_REASON_EXTENSION). */
+   noReason?: boolean;
+   /** The order on file the reason is about, which is not the one it let through (`MedicationRequest/<id>`). */
+@@ -146,7 +150,7 @@ export async function overrideIssue(input: OverrideIssueInput): Promise<Detected
+     resourceType: 'DetectedIssue',
+     identifier: [{ system: CLINICIAN_REASON_IDENTIFIER_SYSTEM, value: await clinicianReasonKey(material) }],
+     status: 'final',
+-    ...(input.finding ? { extension: [{ url: OVERRIDE_FINDING_EXTENSION, valueString: input.finding }, ...(input.noReason ? [{ url: OVERRIDE_NO_REASON_EXTENSION, valueBoolean: true }] : [])] } : {}),
++    ...(input.finding ? { extension: [{ url: OVERRIDE_FINDING_EXTENSION, valueString: input.finding }, ...(input.facts ? [{ url: OVERRIDE_FACTS_EXTENSION, valueString: input.facts }] : []), ...(input.noReason ? [{ url: OVERRIDE_NO_REASON_EXTENSION, valueBoolean: true }] : [])] } : {}),
+     code: { coding: [{ system: OVERRIDE_ALERT_SYSTEM, code: input.alert }] },
+     patient: { reference: input.patient },
+     ...(annotation.time ? { identifiedDateTime: annotation.time } : {}),
+@@ -173,6 +177,9 @@ export function findingOf(issue: DetectedIssue): string | undefined {
+   return isOverrideIssue(issue) && issue.status !== 'entered-in-error' ? issue.extension?.find((e) => e.url === OVERRIDE_FINDING_EXTENSION)?.valueString : undefined;
+ }
+ 
++/** What the finding said when it was answered; undefined: the door kept it not, or there was none to keep then. */
++export const factsKept = (issue: DetectedIssue): string | undefined => issue.extension?.find((e) => e.url === OVERRIDE_FACTS_EXTENSION)?.valueString;
++
+ /** Was the finding passed by a press alone? */
+ export const answeredWithoutReason = (issue: DetectedIssue): boolean => issue.extension?.some((e) => e.url === OVERRIDE_NO_REASON_EXTENSION && e.valueBoolean === true) ?? false;
+ 
+@@ -196,6 +203,8 @@ export interface OrderOverride {
+   annotation: Annotation;
+   /** The key of the finding it answers (OVERRIDE_FINDING_EXTENSION). */
+   finding?: string;
++  /** What the finding said then (OVERRIDE_FACTS_EXTENSION). */
++  facts?: string;
+   /** Passed by a press alone (OVERRIDE_NO_REASON_EXTENSION). */
+   noReason?: boolean;
+   /** The order on file the reason is about (OverrideIssueInput.about). */
+@@ -217,7 +226,7 @@ export async function storeReasons(medplum: MedplumClient, patient: string, over
+   if (overrides.length === 0) return { issues: () => [], link: async () => undefined };
+   const entries: BundleEntry[] = await Promise.all(
+     overrides.map(async (o) => {
+-      const { implicated: _none, ...issue } = await overrideIssue({ alert: o.alert, annotation: o.annotation, patient, implicated: [], ...(o.finding ? { finding: o.finding } : {}), ...(o.noReason ? { noReason: true } : {}), ...(o.about ? { about: o.about } : {}) });
++      const { implicated: _none, ...issue } = await overrideIssue({ alert: o.alert, annotation: o.annotation, patient, implicated: [], ...(o.finding ? { finding: o.finding } : {}), ...(o.facts ? { facts: o.facts } : {}), ...(o.noReason ? { noReason: true } : {}), ...(o.about ? { about: o.about } : {}) });
+       const key = issue.identifier?.[0];
+       return {
+         fullUrl: `urn:uuid:${crypto.randomUUID()}`,

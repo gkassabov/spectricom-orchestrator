@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright Spectricom
+
+// CLINICIAN-REASONS-INTERNAL-1 (George 2026-10-08 15:42: "This should remain for internal use only!") —
+// a clinician's reason for overriding a safety alert, declining an intervention or deviating from a plan
+// template is kept for clinicians only. The member policy grants her every resource in her compartment,
+// so a reason written ON her order or plan is hers. Each reason is written instead, verbatim and with
+// its author and time, on a provider-only carrier in the same transaction as the order or plan it
+// explains:
+//   • override  → a DetectedIssue (code in OVERRIDE_ALERT_SYSTEM, the clinician's reason as its
+//                 mitigation, implicating every order the override let through; stored before the order goes in
+//                 force, ORDER-REASON-FIRST-1, and `preliminary` until it names the order). The member policy's
+//                 DetectedIssue entry refuses that code (member-access-policy.ts PROVIDER_ONLY_CODES), so
+//                 every DetectedIssue written here carries it (overrideIssue is the only builder).
+//   • decline   → the decline's own `decline-intervention` Provenance (reason), targeting the
+//                 do-not-perform order. The order carries no note.
+//   • deviation → one `record-care-plan-deviation` Provenance targeting the plan, one extension per
+//                 deviation (by index). The plan's customization keeps what changed, never why.
+// A Provenance that targets an order or a plan is in no patient's compartment.
+//
+// The decision log (longevity/decision-log.ts) is the one clinician reader. Every member reader passes
+// what it read through withholdClinicianReasons, so a reason left on a record written before the
+// migration (scripts/migrate-clinician-reasons-internal.ts) never reaches her.
+//
+// MEDREC-COMMENT-INTERNAL-1 (George 2026-10-12 on route 248's R-2: "Strip from patient export") — a
+// clinician's reconciliation comment (route 248: an Annotation on her MedicationRequest or MedicationStatement,
+// marked MED_REC_COMMENT_URL → the visit) is the clinician's too. It stays on the record, where the Meds tab,
+// the signed record and the reconciliation rows read it; every member reader, and the member BFF on every
+// order and statement it sends her, takes it off through the same strip (`medrec-comment`).
+//
+// SCA-CONSENT-NOTE-MEMBER-1 (Gemma, D-S7CORE23-07: strip at the BFF) — the note a clinician records on her Longevity tier
+// consent (LONGEVITY_CONSENT_NOTE_EXTENSION, L-CONSENT-TRUTH-1) is the clinician's too: the consent card reads it, and the
+// member BFF takes it off every Consent it sends her through the same strip (`consent-note`).
+//
+// This module builds and reads; the only writes it makes are storeReasons' and createOrderWithOverrides'.
+
+import type { MedplumClient } from '@medplum/core';
+import type {
+  Annotation,
+  BundleEntry,
+  CarePlan,
+  Coding,
+  Consent,
+  DetectedIssue,
+  Extension,
+  MedicationRequest,
+  MedicationStatement,
+  Practitioner,
+  Provenance,
+  Reference,
+  Resource,
+  ServiceRequest,
+} from '@medplum/fhirtypes';
+import { buildProvenance } from '../audit/write-provenance';
+import { notByThePatient } from '../audit/by-the-team';
+import {
+  INTERACTION_OVERRIDE_PREFIX,
+  LEGACY_ALERT_OVERRIDE_PREFIXES,
+  alertOverrideNotes,
+  interactionOverrideNotes,
+  type LegacyAlert,
+} from '../cds/prescribe-safety-gate';
+import { isDoNotPerform } from '../fhir/do-not-perform';
+import { PAST_CACHE } from '../fhir/on-version-read';
+import { sendSignStep } from '../fhir/write-steps';
+import {
+  CARE_PLAN_CUSTOMIZATION_EXTENSION,
+  CARE_PLAN_DEVIATION_REASON_EXTENSION,
+  type CarePlanDeviation,
+  type StepOverrideOp,
+} from './care-plans/types';
+import { LONGEVITY_CONSENT_NOTE_EXTENSION } from './longevity/tiered-consent';
+import { OFF_LABEL_BASIS_EXTENSION } from './longevity/interventions/off-label-basis';
+import { MED_REC_COMMENT_URL } from './med-reconciliation/types';
+import { createOrder, ReasonNotStored, saveRecords, type RecordWrite } from './order-steps';
+
+/** The alert a DetectedIssue records an override of (record identifiers, not values). */
+export const OVERRIDE_ALERT_SYSTEM = 'http://spectricom.com/fhir/CodeSystem/override-alert';
+
+/** One decision's identity, shared by the writer, the decision log's dedupe and the migration. */
+export const CLINICIAN_REASON_IDENTIFIER_SYSTEM = 'urn:spectricom:clinician-reason';
+
+/** ORDER-ONE-GATE-1: the finding an override answered (the check's key: the alert, the name and what was matched), for a later look at the same order. */
+export const OVERRIDE_FINDING_EXTENSION = 'urn:spectricom:ext:override-finding';
+/** Beside it: the finding was passed by a press alone, as its check allows; no reason was asked or typed. */
+export const OVERRIDE_NO_REASON_EXTENSION = 'urn:spectricom:ext:override-no-reason-asked';
+
+export type OverrideAlert = 'drug-interaction' | LegacyAlert;
+
+export type Order = MedicationRequest | ServiceRequest;
+
+// ── the one identity ─────────────────────────────────────────────────────────
+
+/** The key route 146 (B3) lists a decision once by: (patient, text, author, time). */
+export function clinicianReasonKeyMaterial(patient: string | undefined, text: string | undefined, author: string | undefined, time: string | undefined): string {
+  return JSON.stringify([patient, text, author, time]);
+}
+
+/** sha256 (hex) of the key material — the DetectedIssue's identifier value. */
+export async function clinicianReasonKey(material: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(material));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ── override → DetectedIssue ─────────────────────────────────────────────────
+
+function overridePrefix(alert: OverrideAlert): string {
+  return alert === 'drug-interaction' ? INTERACTION_OVERRIDE_PREFIX : LEGACY_ALERT_OVERRIDE_PREFIXES[alert];
+}
+
+/** The override Annotations a record written before this route carries (interaction first, then the legacy alerts). */
+export function legacyOverrideNotes(notes: Annotation[] | undefined): Annotation[] {
+  return [...interactionOverrideNotes(notes), ...alertOverrideNotes(notes)];
+}
+
+/** Which alert a legacy override Annotation overrode, read off its prefix; undefined for any other note. */
+export function overrideAlertOf(note: Annotation): OverrideAlert | undefined {
+  if (interactionOverrideNotes([note]).length > 0) return 'drug-interaction';
+  if (alertOverrideNotes([note]).length === 0) return undefined;
+  return (Object.keys(LEGACY_ALERT_OVERRIDE_PREFIXES) as LegacyAlert[]).find((a) => (note.text ?? '').startsWith(`${LEGACY_ALERT_OVERRIDE_PREFIXES[a]}:`));
+}
+
+export interface OverrideIssueInput {
+  alert: OverrideAlert;
+  /** The Annotation buildInteractionOverrideAnnotation / buildAlertOverrideAnnotation made — its text is the reason, verbatim. */
+  annotation: Annotation;
+  /** `Patient/<id>`. */
+  patient: string;
+  /** Every order the override let through: a urn:uuid inside the transaction, or `Type/<id>`. */
+  implicated: Reference[];
+  /** The key of the finding it answers; absent on a door that keeps none. */
+  finding?: string;
+  /** Passed by a press alone (OVERRIDE_NO_REASON_EXTENSION). */
+  noReason?: boolean;
+  /** The order on file the reason is about, which is not the one it let through (`MedicationRequest/<id>`). */
+  about?: string;
+}
+
+/** The carrier of one override. Its identifier is the decision's key, so writing it twice finds the same issue. */
+export async function overrideIssue(input: OverrideIssueInput): Promise<DetectedIssue> {
+  const { annotation } = input;
+  const author = annotation.authorReference as Reference<Practitioner> | undefined;
+  // Two orders on file and one wording: two reasons.
+  const material = clinicianReasonKeyMaterial(input.patient, input.about ? `${annotation.text} ${input.about}` : annotation.text, author?.reference, annotation.time);
+  return {
+    resourceType: 'DetectedIssue',
+    identifier: [{ system: CLINICIAN_REASON_IDENTIFIER_SYSTEM, value: await clinicianReasonKey(material) }],
+    status: 'final',
+    ...(input.finding ? { extension: [{ url: OVERRIDE_FINDING_EXTENSION, valueString: input.finding }, ...(input.noReason ? [{ url: OVERRIDE_NO_REASON_EXTENSION, valueBoolean: true }] : [])] } : {}),
+    code: { coding: [{ system: OVERRIDE_ALERT_SYSTEM, code: input.alert }] },
+    patient: { reference: input.patient },
+    ...(annotation.time ? { identifiedDateTime: annotation.time } : {}),
+    ...(author ? { author } : {}),
+    implicated: input.implicated,
+    ...(input.about ? { evidence: [{ detail: [{ reference: input.about }] }] } : {}),
+    detail: overridePrefix(input.alert),
+    mitigation: [
+      {
+        action: { text: annotation.text },
+        ...(annotation.time ? { date: annotation.time } : {}),
+        ...(author ? { author } : {}),
+      },
+    ],
+  };
+}
+
+export function isOverrideIssue(issue: DetectedIssue): boolean {
+  return (issue.code?.coding ?? []).some((c) => c.system === OVERRIDE_ALERT_SYSTEM);
+}
+
+/** The finding an override answered, or undefined (written by a door that keeps none, or before there was one). */
+export function findingOf(issue: DetectedIssue): string | undefined {
+  return isOverrideIssue(issue) && issue.status !== 'entered-in-error' ? issue.extension?.find((e) => e.url === OVERRIDE_FINDING_EXTENSION)?.valueString : undefined;
+}
+
+/** Was the finding passed by a press alone? */
+export const answeredWithoutReason = (issue: DetectedIssue): boolean => issue.extension?.some((e) => e.url === OVERRIDE_NO_REASON_EXTENSION && e.valueBoolean === true) ?? false;
+
+/** The reason the clinician typed, verbatim (the Annotation text the builder made), or null. */
+export function overrideReasonOf(issue: DetectedIssue): string | null {
+  return issue.mitigation?.[0]?.action?.text ?? null;
+}
+
+/** The persisted override as the Annotation S4 judges: text, author and time, read off the carrier. */
+export function overrideAnnotationOf(issue: DetectedIssue): Annotation {
+  const mitigation = issue.mitigation?.[0];
+  return {
+    text: mitigation?.action?.text ?? '',
+    ...(mitigation?.author ? { authorReference: mitigation.author as Reference<Practitioner> } : {}),
+    ...(mitigation?.date ? { time: mitigation.date } : {}),
+  };
+}
+
+export interface OrderOverride {
+  alert: OverrideAlert;
+  annotation: Annotation;
+  /** The key of the finding it answers (OVERRIDE_FINDING_EXTENSION). */
+  finding?: string;
+  /** Passed by a press alone (OVERRIDE_NO_REASON_EXTENSION). */
+  noReason?: boolean;
+  /** The order on file the reason is about (OverrideIssueInput.about). */
+  about?: string;
+}
+
+/** The reasons of one order, stored; `link` names the order on each once it is there, and can be asked again. */
+export interface StoredReasons {
+  readonly issues: () => DetectedIssue[];
+  readonly link: (orders: readonly string[]) => Promise<void>;
+}
+
+/**
+ * ORDER-REASON-FIRST-1 (SAFETY) — the reasons typed over the warnings, stored before the order they let through. A refused one throws
+ * ReasonNotStored and the caller orders nothing. Until it names its order a reason is `preliminary`: the decision log leaves it out.
+ * A second press finds the reason of the first by its key, and stores no second one.
+ */
+export async function storeReasons(medplum: MedplumClient, patient: string, overrides: readonly OrderOverride[], context: string): Promise<StoredReasons> {
+  if (overrides.length === 0) return { issues: () => [], link: async () => undefined };
+  const entries: BundleEntry[] = await Promise.all(
+    overrides.map(async (o) => {
+      const { implicated: _none, ...issue } = await overrideIssue({ alert: o.alert, annotation: o.annotation, patient, implicated: [], ...(o.finding ? { finding: o.finding } : {}), ...(o.noReason ? { noReason: true } : {}), ...(o.about ? { about: o.about } : {}) });
+      const key = issue.identifier?.[0];
+      return {
+        fullUrl: `urn:uuid:${crypto.randomUUID()}`,
+        resource: { ...issue, status: 'preliminary' as const },
+        request: { method: 'POST' as const, url: 'DetectedIssue', ifNoneExist: `identifier=${key?.system}|${key?.value}` },
+      };
+    }),
+  );
+  let issues: DetectedIssue[];
+  try {
+    issues = (await sendSignStep(medplum, entries, new Map(), `${context}: the reasons`)).map((e) => e.resource as DetectedIssue);
+    if (issues.length !== entries.length || issues.some((i) => !i?.id)) throw new Error('a reason came back without its record');
+  } catch (err) {
+    throw new ReasonNotStored(err);
+  }
+  let again = false;
+  const link = async (orders: readonly string[]): Promise<void> => {
+    if (again) issues = await Promise.all(issues.map((i) => medplum.readResource('DetectedIssue', i.id as string, PAST_CACHE)));
+    again = true;
+    const missing = (i: DetectedIssue): string[] => orders.filter((o) => !i.implicated?.some((r) => r.reference === o));
+    const open = issues.filter((i) => missing(i).length > 0);
+    const answers = await sendSignStep(
+      medplum,
+      open.map((i) => ({
+        request: { method: 'PUT', url: `DetectedIssue/${i.id}`, ...(i.meta?.versionId ? { ifMatch: `W/"${i.meta.versionId}"` } : {}) },
+        resource: { ...i, status: 'final', implicated: [...(i.implicated ?? []), ...missing(i).map((reference) => ({ reference }))] },
+      })),
+      new Map(),
+      `${context}: the reasons name the order`,
+    );
+    issues = issues.map((i) => (answers[open.indexOf(i)]?.resource as DetectedIssue | undefined) ?? i);
+    medplum.invalidateSearches('DetectedIssue');
+  };
+  return { issues: () => issues, link };
+}
+
+/**
+ * The one write of an order an override let through. No override ⇒ the order is created exactly as before. Else
+ * (ORDER-REASON-FIRST-1) the reasons are stored first, then the order naming them (a MedicationRequest, on `detectedIssue`), then each
+ * reason names the order. A refused reason or a refused order throws, and nothing is ordered. `left`: the order stands and its reasons,
+ * which are stored, do not name it yet: the caller says so and saves it again. `ifNoneExist` (HRT-REGIMEN-ORDER-IS-MEDICINE-1): the search
+ * by which this order is known; when it finds one, that one is returned and none is made.
+ */
+export async function createOrderWithOverrides<T extends Order>(
+  medplum: MedplumClient,
+  order: T,
+  overrides: readonly OrderOverride[],
+  context: string,
+  ifNoneExist?: string,
+): Promise<{ order: T; issues: DetectedIssue[]; left: RecordWrite[] }> {
+  if (overrides.length === 0) return { order: await createOrder<T>(medplum, order, ifNoneExist), issues: [], left: [] };
+  const reasons = await storeReasons(medplum, order.subject?.reference as string, overrides, context);
+  const named =
+    order.resourceType === 'MedicationRequest'
+      ? { ...order, detectedIssue: [...(order.detectedIssue ?? []), ...reasons.issues().map((i) => ({ reference: `DetectedIssue/${i.id}` }))] }
+      : order;
+  const created = await createOrder<T>(medplum, named, ifNoneExist);
+  const left = await saveRecords([() => reasons.link([`${created.resourceType}/${created.id}`])]);
+  return { order: created, issues: reasons.issues(), left };
+}
+
+// ── decline → the decline's own Provenance ──────────────────────────────────
+
+// The `decline-intervention` activity exactly as write-provenance's ACTIVITY_CODINGS names it (pinned
+// equal to buildProvenance(…, 'decline-intervention', …) by clinician-reasons.test.ts). Built here, not
+// through buildProvenance, so the decline writes without reaching the audit module.
+const DECLINE_ACTIVITY: Coding = {
+  system: 'http://terminology.hl7.org/CodeSystem/v3-DataOperation',
+  code: 'CREATE',
+  display: 'Longevity intervention declined',
+};
+
+/** The decline's one Provenance, carrying the reason: written in the decline's transaction, targeting the order. */
+export function declineReasonProvenance(input: {
+  target: Reference;
+  requester: Reference<Practitioner>;
+  reason: string;
+  /** When the decision was made (the order's authoredOn). */
+  at: string;
+}): Provenance {
+  return {
+    resourceType: 'Provenance',
+    target: [input.target],
+    recorded: input.at,
+    activity: { coding: [{ ...DECLINE_ACTIVITY }] },
+    agent: [
+      {
+        type: { coding: [{ system: 'http://terminology.hl7.org/CodeSystem/provenance-participant-type', code: 'author' }] },
+        who: input.requester,
+      },
+    ],
+    reason: [{ text: input.reason }],
+  };
+}
+
+export function isDeclineProvenance(provenance: Provenance): boolean {
+  return (provenance.activity?.coding ?? []).some((c) => c.system === DECLINE_ACTIVITY.system && c.display === DECLINE_ACTIVITY.display);
+}
+
+/** The reason a decline Provenance carries, verbatim, or null (a decline written before this route). */
+export function declineReasonOf(provenance: Provenance): string | null {
+  return isDeclineProvenance(provenance) ? (provenance.reason?.[0]?.text ?? null) : null;
+}
+
+// ── deviation → one Provenance per materialization ──────────────────────────
+
+export interface DeviationReason {
+  /** The deviation's position in the plan's customization list. */
+  index: number;
+  op: StepOverrideOp;
+  actionId: string;
+  reason: string;
+}
+
+/** The carrier of a plan's deviation reasons; undefined when no deviation carries one (nothing to write). */
+export function deviationReasonProvenance(input: {
+  target: Reference<CarePlan>;
+  agent: Reference<Practitioner>;
+  deviations: readonly CarePlanDeviation[];
+}): Provenance | undefined {
+  const extension: Extension[] = input.deviations.flatMap((d, index) =>
+    d.reason === null
+      ? []
+      : [
+          {
+            url: CARE_PLAN_DEVIATION_REASON_EXTENSION,
+            extension: [
+              { url: 'index', valueInteger: index },
+              { url: 'op', valueCode: d.op },
+              { url: 'actionId', valueString: d.actionId },
+              { url: 'reason', valueString: d.reason },
+            ],
+          },
+        ],
+  );
+  return extension.length > 0 ? buildProvenance([input.target], 'record-care-plan-deviation', input.agent, { extension }) : undefined;
+}
+
+export function isDeviationReasonProvenance(provenance: Provenance): boolean {
+  return (provenance.extension ?? []).some((e) => e.url === CARE_PLAN_DEVIATION_REASON_EXTENSION);
+}
+
+/** Every deviation reason a carrier holds. */
+export function deviationReasonsOf(provenance: Provenance): DeviationReason[] {
+  return (provenance.extension ?? [])
+    .filter((e) => e.url === CARE_PLAN_DEVIATION_REASON_EXTENSION)
+    .flatMap((e) => {
+      const read = (url: string): Extension | undefined => e.extension?.find((x) => x.url === url);
+      const index = read('index')?.valueInteger;
+      const op = read('op')?.valueCode as StepOverrideOp | undefined;
+      const actionId = read('actionId')?.valueString;
+      const reason = read('reason')?.valueString;
+      return index !== undefined && op && actionId && reason ? [{ index, op, actionId, reason }] : [];
+    });
+}
+
+/**
+ * A plan's carrier reasons by deviation index, for readCarePlanCustomization. A carrier entry counts only
+ * where the plan's own deviation at that index has the same op and actionId — a mismatch reads as no carrier.
+ */
+export function deviationReasonMap(carePlan: CarePlan, provenances: readonly Provenance[]): Map<number, string> {
+  const out = new Map<number, string>();
+  const ref = `CarePlan/${carePlan.id}`;
+  const stored = (carePlan.extension?.find((e) => e.url === CARE_PLAN_CUSTOMIZATION_EXTENSION)?.extension ?? [])
+    .filter((e) => e.url === 'deviation')
+    .map((d) => ({
+      op: d.extension?.find((x) => x.url === 'op')?.valueCode,
+      actionId: d.extension?.find((x) => x.url === 'actionId')?.valueString,
+    }));
+  // ACTS-BY-THE-TEAM-1 (new-bugs 510): the clinician's reason, never one the patient's own login wrote.
+  for (const p of notByThePatient(provenances)) {
+    if (!(p.target ?? []).some((t) => t.reference === ref)) continue;
+    for (const r of deviationReasonsOf(p)) {
+      const d = stored[r.index];
+      if (d && d.op === r.op && d.actionId === r.actionId && !out.has(r.index)) out.set(r.index, r.reason);
+    }
+  }
+  return out;
+}
+
+// ── the member strip ─────────────────────────────────────────────────────────
+
+export type ClinicianReasonKind = 'override' | 'decline' | 'deviation' | 'medrec-comment' | 'consent-note' | 'off-label-basis';
+
+/** MEDREC-COMMENT-INTERNAL-1 — a reconciliation comment: the Annotation route 248 marks MED_REC_COMMENT_URL. */
+function isMedRecComment(note: Annotation): boolean {
+  return (note.extension ?? []).some((e) => e.url === MED_REC_COMMENT_URL);
+}
+
+/**
+ * The resource less every clinician reason a record written before this route carries — an override
+ * Annotation, any note on a do-not-perform order, a deviation's `reason` sub-extension — and every
+ * reconciliation comment on an order or a statement, the off-label basis on a drug order (the catalogue's clinician-register
+ * Regulatory cell, OFFLABEL-MEMBER-STRIP-1), and the clinician's note on a consent, with one entry per note or
+ * reason taken off. Every other field is as it came; a resource carrying none is returned as it came. `keep` names the kinds a
+ * clinician's own copy carries forward (MEDREC-COMMENT-INTERNAL-1 R-1: Adjust Dose keeps the comments).
+ */
+export function stripClinicianReasons<T extends Resource>(resource: T, keep: readonly ClinicianReasonKind[] = []): { resource: T; withheld: ClinicianReasonKind[] } {
+  if (resource.resourceType === 'MedicationRequest' || resource.resourceType === 'ServiceRequest' || resource.resourceType === 'MedicationStatement') {
+    const notes = stripOrderNotes(resource, keep);
+    const basis = stripOffLabelBasis(notes.resource, keep);
+    return { resource: basis.resource, withheld: [...notes.withheld, ...basis.withheld] };
+  }
+  return stripOtherReasons(resource, keep);
+}
+
+/** OFFLABEL-MEMBER-STRIP-1 (947) — a drug order less the off-label basis extension; one entry per extension taken off. */
+function stripOffLabelBasis<T extends Resource>(resource: T, keep: readonly ClinicianReasonKind[]): { resource: T; withheld: ClinicianReasonKind[] } {
+  if (resource.resourceType !== 'MedicationRequest' || keep.includes('off-label-basis')) return { resource, withheld: [] };
+  const order = resource as unknown as MedicationRequest;
+  const kept = (order.extension ?? []).filter((e) => e.url !== OFF_LABEL_BASIS_EXTENSION);
+  const taken = (order.extension?.length ?? 0) - kept.length;
+  if (taken === 0) return { resource, withheld: [] };
+  const copy: MedicationRequest = { ...order, extension: kept };
+  if (kept.length === 0) delete copy.extension;
+  return { resource: copy as unknown as T, withheld: Array.from({ length: taken }, () => 'off-label-basis' as const) };
+}
+
+/** An order or a statement less a clinician's reason or reconciliation comment (the notes; unchanged by 947). */
+function stripOrderNotes<T extends Resource>(resource: T, keep: readonly ClinicianReasonKind[]): { resource: T; withheld: ClinicianReasonKind[] } {
+  const record = resource as Order | MedicationStatement;
+  if (!record.note?.length) return { resource, withheld: [] };
+  const order = record.resourceType === 'MedicationStatement' ? undefined : record;
+  const decline = !!order && isDoNotPerform(order);
+  const overrides = new Set(order && !decline ? legacyOverrideNotes(order.note) : []);
+  const kindOf = (n: Annotation): ClinicianReasonKind | undefined => {
+    if (record.resourceType !== 'ServiceRequest' && isMedRecComment(n)) return 'medrec-comment';
+    if (decline) return 'decline';
+    return overrides.has(n) ? 'override' : undefined;
+  };
+  const taken = (n: Annotation): ClinicianReasonKind | undefined => {
+    const kind = kindOf(n);
+    return kind && !keep.includes(kind) ? kind : undefined;
+  };
+  const withheld = record.note.flatMap((n) => taken(n) ?? []);
+  if (withheld.length === 0) return { resource, withheld };
+  const kept = record.note.filter((n) => taken(n) === undefined);
+  const copy: Order | MedicationStatement = { ...record, note: kept };
+  if (kept.length === 0) delete copy.note;
+  return { resource: copy as unknown as T, withheld };
+}
+
+/** A plan, a consent, or any other resource less its clinician reasons (unchanged by 947). */
+function stripOtherReasons<T extends Resource>(resource: T, keep: readonly ClinicianReasonKind[]): { resource: T; withheld: ClinicianReasonKind[] } {
+  if (resource.resourceType === 'CarePlan' && !keep.includes('deviation')) {
+    const plan = resource as CarePlan;
+    let stripped = 0;
+    const extension = (plan.extension ?? []).map((e) => {
+      if (e.url !== CARE_PLAN_CUSTOMIZATION_EXTENSION) return e;
+      return {
+        ...e,
+        extension: (e.extension ?? []).map((part) => {
+          if (part.url !== 'deviation' || !part.extension?.some((x) => x.url === 'reason')) return part;
+          stripped += part.extension.filter((x) => x.url === 'reason').length;
+          return { ...part, extension: part.extension.filter((x) => x.url !== 'reason') };
+        }),
+      };
+    });
+    if (stripped === 0) return { resource, withheld: [] };
+    return { resource: { ...plan, extension } as unknown as T, withheld: Array.from({ length: stripped }, () => 'deviation' as const) };
+  }
+  if (resource.resourceType === 'Consent' && !keep.includes('consent-note')) {
+    const consent = resource as Consent;
+    const kept = (consent.extension ?? []).filter((e) => e.url !== LONGEVITY_CONSENT_NOTE_EXTENSION);
+    const taken = (consent.extension?.length ?? 0) - kept.length;
+    if (taken === 0) return { resource, withheld: [] };
+    const copy: Consent = { ...consent, extension: kept };
+    if (kept.length === 0) delete copy.extension;
+    return { resource: copy as unknown as T, withheld: Array.from({ length: taken }, () => 'consent-note' as const) };
+  }
+  return { resource, withheld: [] };
+}
+
+/**
+ * A member reader's guard (belt and braces beside the move): the resource as read, less any clinician
+ * reason a record written before the migration still carries and any reconciliation comment
+ * (stripClinicianReasons). One line is logged per one withheld. A resource carrying none is returned as it came.
+ */
+export function withholdClinicianReasons<T extends Resource>(resource: T): T {
+  const { resource: kept, withheld } = stripClinicianReasons(resource);
+  for (const kind of withheld) console.warn(`[member-read] withheld clinician reason on ${resource.resourceType}/${resource.id}: ${kind}`);
+  return kept;
+}

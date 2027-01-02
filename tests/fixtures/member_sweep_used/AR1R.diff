@@ -1,0 +1,39 @@
+diff --git a/src/lib/clinical/care-plans/member-step-state.ts b/src/lib/clinical/care-plans/member-step-state.ts
+index 1a6faf92..47bdaa21 100644
+--- a/src/lib/clinical/care-plans/member-step-state.ts
++++ b/src/lib/clinical/care-plans/member-step-state.ts
+@@ -24,7 +24,7 @@ import { ruleConditionInput, type RuleConditionInput } from '../longevity/prompt
+ import type { LongevityTier } from '../longevity/types';
+ import { isHrtRegimenLine } from '../../cds/hrt-followup-plan-codes';
+ import { hrtPlanMemberStep, type HRT_REVIEW_DELTA } from './hrt-plan-member-step';
+-import { PHASE_GATE_EXTENSION, readPhaseGate, readTierConsentHold, TIER_CONSENT_HOLD_EXTENSION, type PhaseGate } from './types';
++import { PHASE_GATE_EXTENSION, readPhaseGate, readTierConsentHold, STEP_REVIEW_EXTENSION, TIER_CONSENT_HOLD_EXTENSION, type PhaseGate } from './types';
+ 
+ export const MEMBER_STEP_STATES = ['done', 'in-progress', 'upcoming', 'waiting', 'consent-needed', 'ordered'] as const;
+ 
+@@ -62,7 +62,7 @@ export function memberStatesWithWhy(stepStates: readonly string[] = MEMBER_STEP_
+ /** What a step's gate becomes on the way to her: `waitsOn` (one per input, JSON) and `reviewOn`. Never a condition. */
+ export const MEMBER_STEP_STATE_EXTENSION = 'http://spectricom.com/fhir/StructureDefinition/member-step-state';
+ 
+-export type MemberProjectionWithheld = ClinicianReasonKind | 'phase-gate' | 'tier-consent-hold' | typeof HRT_REVIEW_DELTA;
++export type MemberProjectionWithheld = ClinicianReasonKind | 'phase-gate' | 'tier-consent-hold' | 'step-review' | typeof HRT_REVIEW_DELTA;
+ 
+ function memberStepStateExtension(gate: PhaseGate): Extension[] {
+   const keys = [...new Set(gate.gateCondition.map((c) => JSON.stringify(ruleConditionInput(c))))];
+@@ -96,11 +96,14 @@ function readMemberStepState(detail: CarePlanActivityDetail | undefined): Pick<M
+ function memberStep(detail: CarePlanActivityDetail, withheld: MemberProjectionWithheld[]): CarePlanActivityDetail {
+   const gate = readPhaseGate(detail);
+   const holdDetail = !!detail.extension?.some((e) => e.url === TIER_CONSENT_HOLD_EXTENSION && (e.extension ?? []).some((p) => p.url !== 'tier'));
+-  if (!gate && !holdDetail) return detail;
++  // LIFESTYLE-REVIEW-DAY-1: when her clinician looks at a lifestyle step again is the clinician's, not a date for her.
++  const review = !!detail.extension?.some((e) => e.url === STEP_REVIEW_EXTENSION);
++  if (!gate && !holdDetail && !review) return detail;
++  if (review) withheld.push('step-review');
+   if (gate) withheld.push('phase-gate');
+   if (holdDetail) withheld.push('tier-consent-hold');
+   const kept = (detail.extension ?? []).flatMap((e): Extension[] => {
+-    if (e.url === PHASE_GATE_EXTENSION || (gate && e.url === MEMBER_STEP_STATE_EXTENSION)) return [];
++    if (e.url === PHASE_GATE_EXTENSION || e.url === STEP_REVIEW_EXTENSION || (gate && e.url === MEMBER_STEP_STATE_EXTENSION)) return [];
+     if (e.url !== TIER_CONSENT_HOLD_EXTENSION) return [e];
+     const tier = (e.extension ?? []).filter((p) => p.url === 'tier');
+     return tier.length ? [{ ...e, extension: tier }] : [];

@@ -44,6 +44,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import prefire  # HOOK-1: pre-fire assertions (SESSION-BOOT A1/A2/A8)
 import admission  # [ORCH-CAPACITY-1] C1: whether a route may start now — the daemon's fire loop asks it too
 import executor_auth  # [ORCH-EXECUTOR-AUTH-PROBE-1] G-C3/G-C4: is the executor logged in (called through the module)
+import ts_used_code  # [MEMBER-SWEEP-USED-CODE-1] did a change reach code of a file that another one uses?
 import ledger_chain  # [ORCH-LEDGER-CHAIN-1] (623): every gate verdict, hold and merge appends to logs/ledger.jsonl
 # ORCH-STALEBASE-1: the branch-side invariant, asserted at the branch cut. One implementation,
 # shared with the tests; canon_assert imports nothing from here.
@@ -2941,7 +2942,8 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     (d) [SIT-DATA-MAP-1] sit_related_extra from repos.yaml — the declared map; said only when a rule applies.
     (e) [GATE-RELATED-LINKS-1] related_helper_links — SIT files sharing a mock / fixture helper with the change.
     (f) [GATE-RELATED-LINKS-1] sit_member_policy_links — the member-token SITs for a member AccessPolicy change.
-    (g) [MEMBER-SIT-SWEEP-GATE-1] sit_member_read_links — every member-token SIT for a member read-path change.
+    (g) [MEMBER-SIT-SWEEP-GATE-1] sit_member_read_links — every member-token SIT for a member read-path change;
+        [MEMBER-SWEEP-USED-CODE-1] of a file the read proxy only imports: when code it uses changed or it cannot be told.
     (h) [GATE-NAMED-TESTS-1] the SIT files the route's own brief names under `## GATE TESTS`.
     A diff that changes the SIT config named by `--config` is said; the nightly full gate runs the whole suite on it."""
     if diff is None or diff.paths is None or not diff.base:
@@ -2968,7 +2970,7 @@ def _sit_related_files(repo_path: Path, plan: SitPlan, diff: "BranchDiff") -> tu
     chosen |= links
     policy, policy_said = _sit_policy_links(repo_path, plan.files, changed, chosen)   # (f) [GATE-RELATED-LINKS-1]
     chosen |= policy
-    reads, reads_said = _sit_member_read_links(repo_path, plan.files, changed, chosen)   # (g) [MEMBER-SIT-SWEEP-GATE-1]
+    reads, reads_said = _sit_member_read_links(repo_path, plan.files, changed, chosen, diff.base)   # (g) [MEMBER-SIT-SWEEP-GATE-1]
     chosen |= reads
     named, named_said = _gate_named_tests(repo_path, changed, suite, chosen, "SIT")   # (h) [GATE-NAMED-TESTS-1]
     chosen |= named
@@ -3584,7 +3586,9 @@ def run_sit_post_merge(repo_path: Path, archive_path: Optional[Path] = None,
             error_excerpt = (r.stderr or r.stdout or "")[-1000:].strip() or None
 
         # Log to orchestrator-sit-log.json
-        _log_sit_outcome(archive, repo_path, passed, r.returncode, duration, report_path,
+        green = (_sit_green_record(repo_path, plan.files, counts, tallies)     # [RED-ON-MAIN-LIFTS-1] by name, on a commit
+                 if passed and leg == SIT_RELATED_BATCH_LEG and not (plan is None or error) else None)
+        _log_sit_outcome(archive, repo_path, passed, r.returncode, duration, report_path, green=green,
                          error=error, error_excerpt=error_excerpt, tests_failed=tests_failed,
                          batches=batches, isolation=None if isolation is None else isolation.as_log(),
                          scope=scope, enumeration=enum_note, **counts)
@@ -4315,8 +4319,8 @@ def _run_unit_suite(cmd: str, cwd: Path, ref: str, timeout: Optional[int] = None
                             error=str(e), output=str(e), clocks=(c0, _leg_clocks()))
 
 
-def _run_unit_baseline(repo_path: Path, sha: str, cmd: str) -> UnitSuiteRun:
-    """Measure the baseline on `sha` in a DETACHED worktree.
+def _run_unit_baseline(repo_path: Path, sha: str, cmd: str, timeout: Optional[int] = None) -> UnitSuiteRun:
+    """Measure the baseline on `sha` in a DETACHED worktree. `timeout`: _run_unit_suite's (None: the leg's own budget).
 
     brief §4 STOP trigger 1: a clinical-mp route may be live in that repo while this runs.
     `git worktree add --detach` touches neither the live working tree nor any branch — it
@@ -4340,7 +4344,7 @@ def _run_unit_baseline(repo_path: Path, sha: str, cmd: str) -> UnitSuiteRun:
             if not ISOLATED_DEPS:
                 log.info(f"🧬 Unit baseline: measuring {ref} in a detached worktree "
                          f"({len(links)} dependency path(s) linked)")
-                return _run_unit_suite(cmd, wt, ref)
+                return _run_unit_suite(cmd, wt, ref, **({"timeout": timeout} if timeout else {}))
             # [ORCH-PREFIRE-RUNTIME-1] D3: the merge base's own trees, from its own lockfile — never the route's.
             built, why = _install_unit_deps(repo_path, wt)
             if why:
@@ -4348,7 +4352,7 @@ def _run_unit_baseline(repo_path: Path, sha: str, cmd: str) -> UnitSuiteRun:
                 return UnitSuiteRun(ref=ref, exit_code=-1, error="baseline-deps-install-failed", output=why[-2000:])
             log.info(f"🧬 Unit baseline: measuring {ref} in a detached worktree "
                      f"(isolated deps — built its own {_describe_built(wt, built)})")
-            return _run_unit_suite(cmd, wt, ref)
+            return _run_unit_suite(cmd, wt, ref, **({"timeout": timeout} if timeout else {}))
         finally:
             _unit_links_forget(wt)
             for d in links:
@@ -6447,13 +6451,19 @@ def _sit_policy_links(repo_path: Path, files, changed: set, chosen: set) -> tupl
 # and it adds every suite SIT file whose text holds a marker (the member SIT views, the live `Spectricom Member`
 # policy, a member probe built from buildMemberAccessPolicy). Test-only diffs are not a read-path change. Absent ⇒
 # nothing; a malformed value or a failed read is one warning and nothing added. ORCH_MEMBER_READ_LINKS=off turns it off.
+# [MEMBER-SWEEP-USED-CODE-1] (TF-5; George 2027-01-01 10:24 ET "Tf5 pl1 : yes"; S7-CORE-102 Lane WV113): `from_used_only:
+# true` ⇒ a changed file that is on the read path ONLY because a `from` file imports it sweeps when the change reaches code
+# the `from` file really uses (the names it imports and all that those call in that file; ts_used_code.py), or when that
+# cannot be told. Is another part of the file changed alone, the SIT files that directly import a changed non-test file
+# run instead. A `when` path sweeps as ever. Key absent or ORCH_MEMBER_READ_USED=off ⇒ every change of such a file sweeps.
 SIT_MEMBER_READ_LINKS_KEY = "sit_member_read_links"
 SIT_MEMBER_READ_LINKS_VAR = "ORCH_MEMBER_READ_LINKS"
+SIT_MEMBER_READ_USED_VAR = "ORCH_MEMBER_READ_USED"
 _MEMBER_READ_TEST_PATH_RE = re.compile(r"(?:^|/)(?:__tests__|__mocks__|__fixtures__)/|\.(?:test|spec)\.[cm]?[jt]sx?$|^sit/")
 
 
 def _member_read_cfg() -> Optional[dict]:
-    """sit_member_read_links as {when, from, markers}; None when absent, off or malformed (one warning)."""
+    """sit_member_read_links as {when, from, markers, from_used_only}; None when absent, off or malformed (one warning)."""
     raw = ACTIVE_REPO_CONFIG.get(SIT_MEMBER_READ_LINKS_KEY)
     if raw is None or os.environ.get(SIT_MEMBER_READ_LINKS_VAR, "").strip().lower() == "off":
         return None
@@ -6461,13 +6471,15 @@ def _member_read_cfg() -> Optional[dict]:
     def strs(v, need):
         return isinstance(v, list) and (bool(v) or not need) and all(isinstance(x, str) and x.strip() for x in v)
 
-    ok = (isinstance(raw, dict) and {"when", "markers"} <= set(raw) <= {"when", "from", "markers"}
+    ok = (isinstance(raw, dict) and {"when", "markers"} <= set(raw) <= {"when", "from", "markers", "from_used_only"}
+          and isinstance(raw.get("from_used_only", False), bool)
           and strs(raw.get("when"), True) and strs(raw.get("markers"), True) and strs(raw.get("from", []), False))
     if not ok:
         log.warning(f"⚠️  SIT gate: repos.yaml {SIT_MEMBER_READ_LINKS_KEY} is malformed ({{when: [globs], from: "
                     f"[files], markers: [text]}} expected; got {str(raw)[:120]!r}) — ignored; the related set is as before")
         return None
-    return {k: [x.strip() for x in raw.get(k, [])] for k in ("when", "from", "markers")}
+    return {**{k: [x.strip() for x in raw.get(k, [])] for k in ("when", "from", "markers")},
+            "from_used_only": raw.get("from_used_only", False)}
 
 
 def _member_read_hits(repo_path: Path, cfg: dict, changed: set) -> list:
@@ -6480,9 +6492,58 @@ def _member_read_hits(repo_path: Path, cfg: dict, changed: set) -> list:
     return sorted(hit)
 
 
-def _sit_member_read_links(repo_path: Path, files, changed: set, chosen: set) -> tuple:
+def _member_read_used(repo_path: Path, cfg: dict, path: str, base: str) -> tuple:
+    """[MEMBER-SWEEP-USED-CODE-1] (answer, why): does the change of `path` since `base` reach code that a `from` file uses?
+    True, False, or None: it cannot be told. `path` is read from the branch's own tree and from `base`."""
+    def at_base(p: str) -> str:
+        r = subprocess.run(["git", "-C", str(repo_path), "show", f"{base}:{p}"], capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise ts_used_code.CannotTell(f"{p} is not at {base[:7]}")
+        return r.stdout
+
+    why = "no file was asked"
+    try:
+        before, after = at_base(path), (repo_path / path).read_text(encoding="utf-8")
+        for f in cfg["from"]:
+            if path not in _direct_imports(repo_path, f, frozenset({path})):
+                continue
+
+            def is_it(spec: str, here=posixpath.dirname(f)) -> bool:
+                p = posixpath.normpath(posixpath.join(here, spec.split("?", 1)[0]))
+                stem = p.rsplit(".", 1)[0] if p.endswith((".js", ".jsx")) else p
+                return path in (p, *(stem + e for e in _IMPORT_EXTS), *(f"{p}/index{e}" for e in _IMPORT_EXTS))
+
+            want = (ts_used_code.wanted((repo_path / f).read_text(encoding="utf-8"), is_it)
+                    | ts_used_code.wanted(at_base(f), is_it))
+            answer, why = ts_used_code.used(want, before, after)
+            if answer is not False:
+                return answer, why
+            why = f"{why}; {posixpath.basename(f)} uses {', '.join(sorted(want)[:3])}" + (" ..." if len(want) > 3 else "")
+    except ts_used_code.CannotTell as e:
+        return None, f"it cannot be told: {e}"
+    except Exception as e:                           # whatever it is: nothing was judged, so it sweeps
+        return None, f"it cannot be told: {type(e).__name__}: {e}"
+    return (None, why) if why == "no file was asked" else (False, why)
+
+
+def _member_read_judged(repo_path: Path, cfg: dict, changed: set, hit: list, base: Optional[str]) -> tuple:
+    """[MEMBER-SWEEP-USED-CODE-1] (the paths of `hit` that sweep, how that is said, why none does). All of `hit` and ""
+    unless the repo says from_used_only, every one is on the read path by import alone, and none reaches used code."""
+    if (not cfg.get("from_used_only") or os.environ.get(SIT_MEMBER_READ_USED_VAR, "").strip().lower() == "off"
+            or any(_unit_trigger_hit(p, g) for p in hit for g in cfg["when"])):
+        return hit, "", ""
+    if not base:
+        return hit, "; the merge base is not known", ""
+    said = {p: _member_read_used(repo_path, cfg, p, base) for p in hit}
+    sweeps = [p for p in hit if said[p][0] is not False]
+    if sweeps:
+        return sweeps, "; " + said[sweeps[0]][1], ""
+    return [], "", "; ".join(f"{p}: {said[p][1]}" for p in hit)
+
+
+def _sit_member_read_links(repo_path: Path, files, changed: set, chosen: set, base: Optional[str] = None) -> tuple:
     """(g) (the SIT files not yet chosen that hold a member-token marker, when the diff touches the member read path;
-    how said). Never raises: a failure is one warning and nothing added."""
+    how said). Never raises: a failure is one warning and nothing added. `base`: the merge base, for from_used_only."""
     cfg = _member_read_cfg()
     if cfg is None:
         return set(), ""
@@ -6490,6 +6551,16 @@ def _sit_member_read_links(repo_path: Path, files, changed: set, chosen: set) ->
         hit = _member_read_hits(repo_path, cfg, changed)
         if not hit:
             return set(), ""
+        on_path, near = hit, set()
+        try:                                         # [MEMBER-SWEEP-USED-CODE-1] an error here never loses the sweep
+            hit, used_said, spared = _member_read_judged(repo_path, cfg, changed, on_path, base)
+            if not hit:
+                near = _direct_importers(repo_path, files, {p for p in changed if not _MEMBER_READ_TEST_PATH_RE.search(p)})
+        except Exception as e:
+            hit, used_said, spared = on_path, f"; it cannot be told: {type(e).__name__}: {e}", ""
+        if not hit:                                  # what the read path uses is as it was
+            return near - set(chosen), (f"; no member-token sweep ({SIT_MEMBER_READ_LINKS_KEY}: from_used_only; {spared}); "
+                                        f"+ {len(near - set(chosen))} that directly import a changed file")
         added, holding = set(), 0
         for f in files:
             try:
@@ -6502,7 +6573,7 @@ def _sit_member_read_links(repo_path: Path, files, changed: set, chosen: set) ->
                     added.add(f)
         return added, (f"; + {len(added)} member-token SIT(s) for a member read-path change ({holding} hold a marker; "
                        f"{SIT_MEMBER_READ_LINKS_KEY}: touched {hit[0]}" + (f" +{len(hit) - 1} more" if len(hit) > 1
-                                                                          else "") + "; rule #21, never capped)")
+                                                                          else "") + f"{used_said}; rule #21, never capped)")
     except Exception as e:
         log.warning(f"⚠️  SIT gate: {SIT_MEMBER_READ_LINKS_KEY} not applied ({type(e).__name__}: {e}) — the related "
                     f"set is as before")
@@ -6642,6 +6713,41 @@ def _unit_related_extra(repo_path: Path, changed: set, member: set, chosen: set)
         log.warning(f"⚠️  Unit gate: {UNIT_RELATED_EXTRA_KEY} not applied ({type(e).__name__}: {e}) — the related "
                     f"set is vitest's alone")
         return set(), ""
+
+
+NAMED_TESTS_EXIT = {"green": 0, "red": 1, "not measured": 2}
+# The run's own wall: it ends the whole process tree and takes the worktree away. Well under the daemon's
+# (queue_daemon.NAMED_TESTS_WALL_S, 1800 s), which would end this process alone and leave both behind.
+NAMED_TESTS_TIMEOUT_S = 900
+
+
+def named_tests(sha: str, files: list) -> int:
+    """[RED-ON-MAIN-LIFTS-1] (PL-1) the `named-tests` subcommand for the active repo: `files` alone, on `sha`, in a detached
+    worktree, as the gate asks the merge base (_unit_red_at_base). Exit 0: every file was collected, nothing was
+    skipped and nothing failed; 1: something failed; 2: not measured (a file is not there, a run without a count, fewer
+    files collected than asked, a test skipped). Merges nothing, records nothing, takes no lock."""
+    test_cmd = (ACTIVE_REPO_CONFIG.get("test_cmd") or "").strip()
+    files = tuple(dict.fromkeys(_norm_test_path(f) for f in files))
+
+    def said(answer: str, why: str) -> int:
+        print(f"named-tests {ACTIVE_REPO_NAME} @ {sha[:7]}: {answer} — {why}")
+        return NAMED_TESTS_EXIT[answer]
+
+    if not test_cmd or not files:
+        return said("not measured", "the repo declares no test_cmd" if not test_cmd else "no file is named")
+    gone = [f for f in files if subprocess.run(["git", "-C", str(PROJECT_ROOT), "cat-file", "-e", f"{sha}:{f}"],
+                                               capture_output=True).returncode != 0]
+    if gone:
+        return said("not measured", f"{gone[0]} is not there")
+    run = _run_unit_baseline(PROJECT_ROOT, sha, _unit_confirm_cmd(test_cmd, files), NAMED_TESTS_TIMEOUT_S)
+    if not _unit_is_measurement(run) or run.failures is None or getattr(run, "load_denied", None):
+        return said("not measured", run.error or run.collection or "no summary")
+    if run.failures or run.failing_files or run.exit_code != 0:
+        return said("red", f"{', '.join(run.failing_files) or 'the run failed'} ({run.failures} failed, exit {run.exit_code})")
+    if run.test_files_total != len(files) or not run.tests_passed or run.tests_skipped:
+        return said("not measured", f"{run.test_files_total} of {len(files)} file(s) collected, {run.tests_passed or 0} "
+                                    f"passed, {run.tests_skipped or 0} skipped")
+    return said("green", f"{', '.join(files)}: {run.tests_passed} passed in {run.duration_s:.0f}s")
 
 
 KNOWN_REDS_SOURCE = "known-reds"   # [ORCH-LEAN-GATE-1] the per-route unit leg's baseline_source
@@ -8237,6 +8343,30 @@ def gate_prelist(brief: Path, proj: Path) -> Optional[str]:
     return block
 
 
+def _sit_green_record(repo_path: Path, files: list, counts: dict, tallies: dict) -> Optional[dict]:
+    """[RED-ON-MAIN-LIFTS-1] {"sha", "files"} of a related live run in which every file named was collected and every test
+    passed on a commit as it stands; None when that cannot be said (a count that differs or is not stated, a test skipped,
+    a file beside the handback that is not committed). The daemon reads it: was a live red of the last full test mended by a
+    build since? Evidence only: never raises, no verdict reads it."""
+    try:
+        if (counts.get("test_files_total") != len(files) or counts.get("test_files_passed") != len(files)
+                or not counts.get("tests_total") or counts.get("tests_passed") != counts["tests_total"]
+                or any(tallies.get(k) for k in ("skipped", "todo"))):
+            return None
+        sha = _git_read("git rev-parse HEAD", repo_path)
+        if not sha:
+            return None
+        st = subprocess.run(["git", "-C", str(repo_path), "--no-optional-locks", "status", "--porcelain",
+                             "--untracked-files=all"], capture_output=True, text=True, timeout=120)
+        briefs = (_active_briefs_subdir() or "briefs").rstrip("/") + "/"
+        if st.returncode != 0 or any(not x[3:].startswith(briefs) for x in st.stdout.splitlines() if x):
+            return None
+        return {"sha": sha, "files": sorted(_norm_test_path(f) for f in files)}
+    except Exception as e:
+        log.warning(f"⚠️  SIT gate: the green files were not recorded ({type(e).__name__}: {e})")
+        return None
+
+
 def _log_sit_outcome(archive: Path, repo_path: Path, passed: bool, exit_code: int,
                      duration: float, report_path: Optional[str], error: Optional[str] = None,
                      error_excerpt: Optional[str] = None,
@@ -8246,14 +8376,15 @@ def _log_sit_outcome(archive: Path, repo_path: Path, passed: bool, exit_code: in
                      isolation: Optional[dict] = None, scope: Optional[str] = None,
                      not_applicable: Optional[str] = None, enumeration: Optional[str] = None,
                      reused: Optional[str] = None, preflight_at: Optional[str] = None,
-                     preflight_tip: Optional[str] = None):
+                     preflight_tip: Optional[str] = None, green: Optional[dict] = None):
     """Append SIT outcome to orchestrator-sit-log.json. [ORCH-2] carries the four collection
     counts (null when the summary did not parse) so "was the gate ever thin?" is answerable
     historically. Old-shape entries without them still load.
     [GATE-SIT-2] `isolation` (SitIsolation.as_log()) is written only when the leg was owed;
     entries without the key are runs where it was not.
     [ORCH-GATE-COST-1] D3: `scope` ("related 2/113" | "full 113" | "none") and, for a leg declared not
-    applicable, its sentence — written only when the per-merge leg selected its files."""
+    applicable, its sentence — written only when the per-merge leg selected its files.
+    [RED-ON-MAIN-LIFTS-1] `green` (_sit_green_record): the files a build's own gate ran green, by name, and the commit."""
     log_file = archive / "orchestrator-sit-log.json"
     entries = []
     if log_file.exists():
@@ -8289,6 +8420,8 @@ def _log_sit_outcome(archive: Path, repo_path: Path, passed: bool, exit_code: in
         entry["enumeration"] = enumeration
     if reused is not None:        # [ORCH-ROUTE-TIME-1] T-1: nothing ran; the executor's preflight record vouched
         entry.update(reused=reused, preflight_at=preflight_at, preflight_tip=preflight_tip)
+    if green is not None:
+        entry["green"] = green
     entries.append(entry)
     log_file.write_text(json.dumps(entries, indent=2))
     _gate_fingerprint_note("sit", entries, archive)      # [GATE-FAILURE-FINGERPRINT-1] HX-2
@@ -10664,7 +10797,7 @@ EXECUTOR_CMDS = ("run", "queue", "parallel", "watch")   # the subcommands that f
 # the brief's own header — or refused: there is no default to fall back to. The rest (deps, sit:report,
 # flaky, handback-scan) read orchestrator state only and run without one.
 # [ORCH-GATE-COST-1] D4: `full-gate` runs one repo's suites — named with --repo, or refused.
-REPO_CMDS = EXECUTOR_CMDS + ("status", "branches", "full-gate", "preflight")
+REPO_CMDS = EXECUTOR_CMDS + ("status", "branches", "full-gate", "preflight", "named-tests")
 
 
 def _named_repo(a) -> tuple[str, Optional[str]]:
@@ -10775,6 +10908,13 @@ def main():
     # [ORCH-FULLGATE-CACHE-1] 1c (D-S7CORE33-36): an on-demand full gate is George's — who asked is required
     fgp.add_argument("--requested-by", default="", help="who asked for this on-demand run (required unless "
                                                           "--trigger nightly or --dry-run); recorded in the state file")
+
+    # [RED-ON-MAIN-LIFTS-1] the queue daemon's: is the test a red-on-main pause names green on the new main?
+    ntp = sp.add_parser("named-tests", help="Run the named unit test files alone on a commit in a detached worktree; exit "
+                                            "0 all green, 1 red, 2 not measured; never merges or records")
+    ntp.add_argument("--repo", default="", help="Target repo (from config/repos.yaml) — required")
+    ntp.add_argument("--sha", required=True)
+    ntp.add_argument("files", nargs="+")
 
     # [ORCH-RELIABILITY-1] Brief 1: the executor's own run of the gate's related SIT + unit set, in its checkout
     pfp = sp.add_parser("preflight", help="Run the SIT and unit files the gate relates to this checkout's branch "
@@ -10907,6 +11047,9 @@ def main():
         sys.exit(full_gate(a.ref, a.dry_run, a.log_file, a.trigger,
                            **({"requested_by": who} if who and a.trigger == "on-demand" else {}),
                            **({"due": a.due} if a.due and a.trigger == "nightly" else {})))
+
+    elif a.cmd == "named-tests":
+        sys.exit(named_tests(a.sha, a.files))
 
     elif a.cmd == "preflight":
         top = _git_read("git rev-parse --show-toplevel", Path.cwd())
